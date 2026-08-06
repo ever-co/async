@@ -1,0 +1,40 @@
+[package]
+name = "ever-async-cli"
+description = "The `everasync` binary: assembles plugins from config + features, runs the server."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "everasync"
+path = "src/main.rs"
+
+[features]
+default = ["slack", "discord", "github", "jira", "gauzy", "anthropic", "novu"]
+slack = ["dep:ever-async-channel-slack"]
+discord = ["dep:ever-async-channel-discord"]
+github = ["dep:ever-async-connector-github"]
+jira = ["dep:ever-async-connector-jira"]
+gauzy = ["dep:ever-async-connector-gauzy"]
+anthropic = ["dep:ever-async-llm-anthropic"]
+novu = ["dep:ever-async-notify-novu"]
+
+[dependencies]
+ever-async-core = { workspace = true }
+ever-async-server = { workspace = true }
+ever-async-channel-slack = { workspace = true, optional = true }
+ever-async-channel-discord = { workspace = true, optional = true }
+ever-async-connector-github = { workspace = true, optional = true }
+ever-async-connector-jira = { workspace = true, optional = true }
+ever-async-connector-gauzy = { workspace = true, optional = true }
+ever-async-llm-anthropic = { workspace = true, optional = true }
+ever-async-notify-novu = { workspace = true, optional = true }
+anyhow = { workspace = true }
+clap = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }

@@ -1,0 +1,98 @@
+# Cargo.toml — Ever Async workspace manifest.
+#
+# Layout mirrors ever-co/ever-os conventions: tiered members compiled in
+# dependency order, with everything beyond the minimal core living in
+# crates/plugins/<name>/. Principle: the core knows about *traits*, never
+# about Slack, Jira, or any concrete platform.
+
+[workspace]
+resolver = "2"
+members = [
+    # ── Tier 0: Foundation (no internal deps) ─────────────────────────
+    # Domain types, errors, plugin traits, pipeline engine, registry,
+    # policy, storage. The ONLY crate plugins are allowed to depend on.
+    "crates/core",
+
+    # ── Tier 1: Plugins (depend only on core) ─────────────────────────
+    # Channels move messages in/out of a platform; connectors resolve
+    # references into context; providers supply LLM + notification
+    # capabilities. Each is feature-gated in the CLI and swappable.
+    "crates/plugins/channel-slack",
+    "crates/plugins/channel-discord",
+    "crates/plugins/connector-github",
+    "crates/plugins/connector-jira",
+    "crates/plugins/connector-gauzy",
+    "crates/plugins/llm-anthropic",
+    "crates/plugins/notify-novu",
+
+    # ── Tier 2: Binary surface (depend on core + plugins) ─────────────
+    # server = axum HTTP ingress/egress + dashboard API (library),
+    # cli = the single `everasync` entry point that assembles the
+    # registry from config + enabled features.
+    "crates/server",
+    "crates/cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/ever-co/ever-async"
+homepage = "https://everasync.co"
+authors = ["Ever Co. LTD <ever@ever.co>"]
+rust-version = "1.85"
+
+[workspace.dependencies]
+# ── Internal crates ───────────────────────────────────────────────────
+ever-async-core = { path = "crates/core", version = "0.1.0" }
+ever-async-channel-slack = { path = "crates/plugins/channel-slack", version = "0.1.0" }
+ever-async-channel-discord = { path = "crates/plugins/channel-discord", version = "0.1.0" }
+ever-async-connector-github = { path = "crates/plugins/connector-github", version = "0.1.0" }
+ever-async-connector-jira = { path = "crates/plugins/connector-jira", version = "0.1.0" }
+ever-async-connector-gauzy = { path = "crates/plugins/connector-gauzy", version = "0.1.0" }
+ever-async-llm-anthropic = { path = "crates/plugins/llm-anthropic", version = "0.1.0" }
+ever-async-notify-novu = { path = "crates/plugins/notify-novu", version = "0.1.0" }
+ever-async-server = { path = "crates/server", version = "0.1.0" }
+
+# ── Async runtime + HTTP ──────────────────────────────────────────────
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "signal", "sync"] }
+axum = "0.8"
+tower = "0.5"
+tower-http = { version = "0.6", features = ["fs", "cors", "trace"] }
+http = "1"
+bytes = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+futures = "0.3"
+
+# ── Serialization + config ────────────────────────────────────────────
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+
+# ── Errors + ergonomics ───────────────────────────────────────────────
+thiserror = "2"
+anyhow = "1"
+async-trait = "0.1"
+
+# ── Observability ─────────────────────────────────────────────────────
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# ── Utilities ─────────────────────────────────────────────────────────
+chrono = { version = "0.4", features = ["serde"] }
+regex = "1"
+dashmap = "6"
+uuid = { version = "1", features = ["v4", "serde"] }
+url = "2"
+base64 = "0.22"
+hex = "0.4"
+hmac = "0.12"
+sha2 = "0.10"
+urlencoding = "2"
+clap = { version = "4", features = ["derive"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

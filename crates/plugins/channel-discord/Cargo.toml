@@ -1,0 +1,18 @@
+[package]
+name = "ever-async-channel-discord"
+description = "Ever Async channel plugin: Discord (interactions webhook ingress; MVP stub proving channel swappability)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+ever-async-core = { workspace = true }
+async-trait = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }

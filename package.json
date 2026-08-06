@@ -1,0 +1,24 @@
+{
+  "name": "ever-async",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Ever Async — the open-source context layer for async work. Source → Ever Async → Target.",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ever-co/ever-async.git"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "packageManager": "pnpm@10.33.3",
+  "scripts": {
+    "build": "turbo run build",
+    "dev": "turbo run dev",
+    "lint": "turbo run lint",
+    "typecheck": "turbo run typecheck"
+  },
+  "devDependencies": {
+    "turbo": "^2.5.0"
+  }
+}

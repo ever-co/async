@@ -1,0 +1,7 @@
+# Normalize everything to LF in the repo — CRLF breaks TOML/YAML tooling
+# and produces phantom diffs across the fleet's mixed environments.
+* text=auto eol=lf
+*.png binary
+*.jpg binary
+*.ico binary
+*.woff2 binary

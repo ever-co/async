@@ -1,0 +1,65 @@
+//! Plugin registry — maps plugin ids to live instances. Assembled once at
+//! startup by the CLI from config + enabled cargo features.
+
+use dashmap::DashMap;
+use std::sync::{Arc, RwLock};
+
+use crate::plugin::{ChannelPlugin, ConnectorPlugin, LlmProvider, NotifyProvider, PluginInfo};
+
+#[derive(Default)]
+pub struct PluginRegistry {
+    channels: DashMap<String, Arc<dyn ChannelPlugin>>,
+    connectors: DashMap<String, Arc<dyn ConnectorPlugin>>,
+    llm: RwLock<Option<Arc<dyn LlmProvider>>>,
+    notifiers: DashMap<String, Arc<dyn NotifyProvider>>,
+}
+
+impl PluginRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn register_channel(&self, plugin: Arc<dyn ChannelPlugin>) {
+        self.channels.insert(plugin.info().id, plugin);
+    }
+
+    pub fn register_connector(&self, plugin: Arc<dyn ConnectorPlugin>) {
+        self.connectors.insert(plugin.info().id, plugin);
+    }
+
+    pub fn set_llm(&self, provider: Arc<dyn LlmProvider>) {
+        *self.llm.write().expect("llm lock poisoned") = Some(provider);
+    }
+
+    pub fn register_notifier(&self, provider: Arc<dyn NotifyProvider>) {
+        self.notifiers.insert(provider.info().id, provider);
+    }
+
+    pub fn channel(&self, id: &str) -> Option<Arc<dyn ChannelPlugin>> {
+        self.channels.get(id).map(|e| Arc::clone(&e))
+    }
+
+    pub fn connectors(&self) -> Vec<Arc<dyn ConnectorPlugin>> {
+        self.connectors.iter().map(|e| Arc::clone(&e)).collect()
+    }
+
+    pub fn llm(&self) -> Option<Arc<dyn LlmProvider>> {
+        self.llm.read().expect("llm lock poisoned").clone()
+    }
+
+    pub fn notifiers(&self) -> Vec<Arc<dyn NotifyProvider>> {
+        self.notifiers.iter().map(|e| Arc::clone(&e)).collect()
+    }
+
+    /// Everything registered, for `/api/v1/status` and `everasync doctor`.
+    pub fn inventory(&self) -> Vec<PluginInfo> {
+        let mut out: Vec<PluginInfo> = Vec::new();
+        out.extend(self.channels.iter().map(|e| e.info()));
+        out.extend(self.connectors.iter().map(|e| e.info()));
+        if let Some(llm) = self.llm() {
+            out.push(llm.info());
+        }
+        out.extend(self.notifiers.iter().map(|e| e.info()));
+        out
+    }
+}

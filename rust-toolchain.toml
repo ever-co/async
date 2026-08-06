@@ -1,0 +1,9 @@
+# Pins the workspace toolchain so CI, rust-analyzer, and local builds agree.
+# Channel matches ever-co/ever-os (1.88); MSRV in Cargo.toml stays 1.85 —
+# same MSRV-vs-toolchain split ever-os uses (toolchain bumps may track
+# transitive-dependency needs without the crates adopting newer language
+# features).
+[toolchain]
+channel = "1.88"
+components = ["clippy", "rustfmt", "rust-src", "rust-analyzer"]
+profile = "default"

@@ -1,0 +1,19 @@
+[package]
+name = "ever-async-connector-github"
+description = "Ever Async connector plugin: GitHub (resolves 'the PR' via author's recent pull requests)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+ever-async-core = { workspace = true }
+async-trait = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+urlencoding = { workspace = true }

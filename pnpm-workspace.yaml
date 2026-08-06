@@ -1,0 +1,4 @@
+# pnpm workspace manifest — two-level glob mirroring ever-co/ever-os
+# (kit/, apps/, ... tiers stay visible in the path).
+packages:
+  - "packages/*/*"
