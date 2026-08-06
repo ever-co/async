@@ -1,0 +1,9 @@
+# Keep the build context small and secrets out of the image.
+target/
+**/node_modules/
+.git/
+*.db
+*.db-journal
+.env
+.env.*
+!.env.example

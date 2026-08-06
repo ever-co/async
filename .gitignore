@@ -16,6 +16,9 @@ dist/
 *.db-journal
 *.sqlite
 
+# Tooling caches
+.cache/
+
 # Editor / OS noise
 .DS_Store
 Thumbs.db

@@ -1,0 +1,57 @@
+# CI — fmt + clippy + tests for the Rust workspace, typecheck + build for the
+# dashboard. Branch model: develop → stage → main (see CONTRIBUTING.md).
+name: CI
+
+on:
+  push:
+    branches: [develop, stage, main]
+  pull_request:
+
+jobs:
+  rust:
+    # Org standard is self-hosted ARC runners (runs-on: ${{ vars.RUNNER_LINUX_X64_8 }});
+    # switch to that once this repo joins the runner group. ubuntu-latest until then.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # No explicit toolchain input: rustup honors rust-toolchain.toml (1.88),
+      # which overrides the action's default and pins CI to the same toolchain
+      # as local builds.
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Format
+        run: cargo fmt --all --check
+
+      # Advisory for now — no `-D warnings` while the MVP churns. Tighten to
+      # `cargo clippy --workspace --all-features -- -D warnings` post-MVP.
+      - name: Clippy
+        run: cargo clippy --workspace --all-features
+
+      - name: Test
+        run: cargo test --workspace --all-features
+
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Reads the pnpm version from package.json#packageManager.
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      # Switch to --frozen-lockfile once pnpm-lock.yaml stabilizes.
+      - name: Install
+        run: pnpm install --no-frozen-lockfile
+
+      - name: Typecheck
+        run: pnpm --filter @ever-async/dashboard typecheck
+
+      - name: Build
+        run: pnpm --filter @ever-async/dashboard build

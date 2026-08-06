@@ -26,8 +26,7 @@ pub trait Storage: Send + Sync {
         since: DateTime<Utc>,
     ) -> Result<bool>;
 
-    async fn get_policy(&self, channel: &str, conversation: &str)
-        -> Result<Option<ChannelPolicy>>;
+    async fn get_policy(&self, channel: &str, conversation: &str) -> Result<Option<ChannelPolicy>>;
     async fn set_policy(
         &self,
         channel: &str,
@@ -63,7 +62,9 @@ impl MemoryStorage {
     }
 
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, MemoryInner>> {
-        self.inner.lock().map_err(|_| AsyncError::Storage("memory storage poisoned".into()))
+        self.inner
+            .lock()
+            .map_err(|_| AsyncError::Storage("memory storage poisoned".into()))
     }
 }
 
@@ -87,17 +88,16 @@ impl Storage for MemoryStorage {
                 && e.conversation == conversation
                 && e.author.id == author_id
                 && e.received_at > since
-                && (e.thread_root.as_deref() == Some(root)
-                    || (e.is_edit && e.message_id == root))
+                && (e.thread_root.as_deref() == Some(root) || (e.is_edit && e.message_id == root))
         }))
     }
 
-    async fn get_policy(
-        &self,
-        channel: &str,
-        conversation: &str,
-    ) -> Result<Option<ChannelPolicy>> {
-        Ok(self.lock()?.policies.get(&(channel.to_string(), conversation.to_string())).cloned())
+    async fn get_policy(&self, channel: &str, conversation: &str) -> Result<Option<ChannelPolicy>> {
+        Ok(self
+            .lock()?
+            .policies
+            .get(&(channel.to_string(), conversation.to_string()))
+            .cloned())
     }
 
     async fn set_policy(
@@ -106,26 +106,35 @@ impl Storage for MemoryStorage {
         conversation: &str,
         policy: &ChannelPolicy,
     ) -> Result<()> {
-        self.lock()?
-            .policies
-            .insert((channel.to_string(), conversation.to_string()), policy.clone());
+        self.lock()?.policies.insert(
+            (channel.to_string(), conversation.to_string()),
+            policy.clone(),
+        );
         Ok(())
     }
 
     async fn record_nudge(&self, message_key: &str, author_id: &str) -> Result<()> {
-        self.lock()?.nudges.push((message_key.to_string(), author_id.to_string(), Utc::now()));
+        self.lock()?
+            .nudges
+            .push((message_key.to_string(), author_id.to_string(), Utc::now()));
         Ok(())
     }
 
     async fn record_context_attached(&self, message_key: &str, items: u32) -> Result<()> {
-        self.lock()?.contexts.push((message_key.to_string(), items, Utc::now()));
+        self.lock()?
+            .contexts
+            .push((message_key.to_string(), items, Utc::now()));
         Ok(())
     }
 
     async fn counters_since(&self, since: DateTime<Utc>) -> Result<DigestCounters> {
         let inner = self.lock()?;
         Ok(DigestCounters {
-            events_seen: inner.events.iter().filter(|e| e.received_at > since).count() as u64,
+            events_seen: inner
+                .events
+                .iter()
+                .filter(|e| e.received_at > since)
+                .count() as u64,
             nudges_sent: inner.nudges.iter().filter(|(_, _, at)| *at > since).count() as u64,
             context_items_attached: inner
                 .contexts
@@ -184,11 +193,15 @@ mod sqlite {
                 );",
             )
             .map_err(|e| AsyncError::Storage(format!("migrate: {e}")))?;
-            Ok(Self { conn: Mutex::new(conn) })
+            Ok(Self {
+                conn: Mutex::new(conn),
+            })
         }
 
         fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>> {
-            self.conn.lock().map_err(|_| AsyncError::Storage("sqlite lock poisoned".into()))
+            self.conn
+                .lock()
+                .map_err(|_| AsyncError::Storage("sqlite lock poisoned".into()))
         }
     }
 

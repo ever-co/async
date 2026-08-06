@@ -196,7 +196,10 @@ impl Pipeline {
         }
 
         // Low-context and unfixable by us → schedule the private nudge.
-        let quiet = policy.quiet_hours.map(|q| q.is_quiet_now()).unwrap_or(false);
+        let quiet = policy
+            .quiet_hours
+            .map(|q| q.is_quiet_now())
+            .unwrap_or(false);
         if actionable && !quiet {
             self.clone().schedule_nudge(event, classification, policy);
         }
@@ -280,7 +283,9 @@ impl Pipeline {
         });
         let mut items: Vec<ContextItem> = join_all(futs).await.into_iter().flatten().collect();
         items.sort_by(|a, b| {
-            b.confidence.partial_cmp(&a.confidence).unwrap_or(std::cmp::Ordering::Equal)
+            b.confidence
+                .partial_cmp(&a.confidence)
+                .unwrap_or(std::cmp::Ordering::Equal)
         });
         items.truncate(3);
         items
@@ -309,8 +314,11 @@ impl Pipeline {
     /// platform (Slack shows slash-command responses ephemerally).
     pub async fn handle_command(&self, cmd: SlashCommand) -> Result<String> {
         let mut policy = self.policy_for(&cmd.channel, &cmd.conversation).await;
-        let parts: Vec<String> =
-            cmd.text.split_whitespace().map(|s| s.to_lowercase()).collect();
+        let parts: Vec<String> = cmd
+            .text
+            .split_whitespace()
+            .map(|s| s.to_lowercase())
+            .collect();
         let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
 
         let reply = match parts.as_slice() {
@@ -373,7 +381,9 @@ impl Pipeline {
     }
 
     async fn save_policy(&self, cmd: &SlashCommand, policy: &ChannelPolicy) -> Result<()> {
-        self.storage.set_policy(&cmd.channel, &cmd.conversation, policy).await
+        self.storage
+            .set_policy(&cmd.channel, &cmd.conversation, policy)
+            .await
     }
 
     pub async fn digest(&self, days: i64) -> Result<DigestCounters> {

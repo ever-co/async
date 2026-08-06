@@ -1,0 +1,26 @@
+# Ever Async — one-service compose deployment.
+#
+#   cp .env.example .env       # fill in the secrets
+#   everasync init             # or hand-write everasync.toml (see docs/self-hosting.md)
+#   docker compose up -d
+#
+# In everasync.toml, point storage at the mounted volume so the SQLite file
+# survives container rebuilds:
+#
+#   [storage]
+#   path = "/app/data/everasync.db"
+
+services:
+  everasync:
+    build: .
+    ports:
+      - "8100:8100"
+    # Secret values only — everasync.toml names the variables (*_env keys).
+    env_file: .env
+    volumes:
+      # Persistent state: the embedded SQLite DB lives here (mount comment
+      # above — [storage] path = "/app/data/everasync.db").
+      - ./data:/app/data
+      # Config is read from the working directory (/app).
+      - ./everasync.toml:/app/everasync.toml:ro
+    restart: unless-stopped

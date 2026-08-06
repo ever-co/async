@@ -81,7 +81,10 @@ pub fn extract_refs(text: &str) -> Vec<ExtractedRef> {
         }
     }
 
-    if out.iter().all(|r| r.kind != ArtifactKind::Issue && r.kind != ArtifactKind::Task) {
+    if out
+        .iter()
+        .all(|r| r.kind != ArtifactKind::Issue && r.kind != ArtifactKind::Task)
+    {
         if let Some(m) = vague_task_re().find(text) {
             out.push(ExtractedRef {
                 kind: ArtifactKind::Task,
@@ -116,7 +119,9 @@ mod tests {
     #[test]
     fn extracts_vague_task() {
         let refs = extract_refs("finished my last task, what's next?");
-        assert!(refs.iter().any(|r| r.kind == ArtifactKind::Task && r.key.is_none()));
+        assert!(refs
+            .iter()
+            .any(|r| r.kind == ArtifactKind::Task && r.key.is_none()));
     }
 
     #[test]

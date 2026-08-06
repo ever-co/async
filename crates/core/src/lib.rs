@@ -47,9 +47,9 @@ pub use policy::{ChannelPolicy, QuietHours, Sensitivity};
 pub use refs::{extract_refs, ExtractedRef};
 pub use registry::PluginRegistry;
 pub use scheduler::NudgeScheduler;
-pub use storage::{MemoryStorage, Storage};
 #[cfg(feature = "sqlite")]
 pub use storage::SqliteStorage;
+pub use storage::{MemoryStorage, Storage};
 
 // Re-export foundational deps so plugins need only `ever-async-core`.
 pub use async_trait::async_trait;

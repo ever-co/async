@@ -46,16 +46,18 @@ pub fn render_context_card(items: &[ContextItem]) -> String {
         } else {
             format!(" — {}", item.status)
         };
-        out.push_str(&format!("• <{}|{}>{} _(via {})_\n", item.url, item.title, status, item.source));
+        out.push_str(&format!(
+            "• <{}|{}>{} _(via {})_\n",
+            item.url, item.title, status, item.source
+        ));
     }
     out
 }
 
 /// Render the private nudge text shown to a message author.
 pub fn render_nudge(reasons: &[String], rewrite: Option<&str>) -> String {
-    let mut out = String::from(
-        "👋 Your message may be missing context for others to act on it async.\n",
-    );
+    let mut out =
+        String::from("👋 Your message may be missing context for others to act on it async.\n");
     for r in reasons {
         out.push_str(&format!("• {r}\n"));
     }

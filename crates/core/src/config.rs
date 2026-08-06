@@ -25,7 +25,9 @@ fn default_bind() -> String {
 
 impl Default for ServerConfig {
     fn default() -> Self {
-        Self { bind: default_bind() }
+        Self {
+            bind: default_bind(),
+        }
     }
 }
 
@@ -48,7 +50,10 @@ fn default_db_path() -> String {
 
 impl Default for StorageConfig {
     fn default() -> Self {
-        Self { driver: default_driver(), path: default_db_path() }
+        Self {
+            driver: default_driver(),
+            path: default_db_path(),
+        }
     }
 }
 
@@ -92,7 +97,10 @@ impl AppConfig {
 
 /// Read a plain string key from a plugin section.
 pub fn section_str(section: &PluginSection, key: &str) -> Option<String> {
-    section.get(key).and_then(|v| v.as_str()).map(|s| s.to_string())
+    section
+        .get(key)
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
 }
 
 /// Read a boolean key from a plugin section.

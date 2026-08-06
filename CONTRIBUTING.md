@@ -1,0 +1,103 @@
+# Contributing to Ever Async
+
+Thanks for helping build the open-source context layer for async work. Before
+anything else, read [ARCHITECTURE.md](ARCHITECTURE.md) — it explains the design
+priorities that every change is judged against (speed, modularity, politeness).
+
+## Dev setup
+
+- **Rust** — install [rustup](https://rustup.rs); `rust-toolchain.toml` pins the
+  workspace to **1.88** and rustup picks it up automatically on the first
+  `cargo` command. No manual toolchain selection needed.
+- **Node** — Node 22+ with **pnpm 10** (`corepack enable` provisions the exact
+  version pinned in `package.json#packageManager`).
+- **just** (optional, recommended) — task runner for the common commands below.
+  On Windows install it explicitly (`winget install Casey.Just` or
+  `cargo install just`); recipes run through `sh`, which Git Bash provides.
+
+```bash
+just            # list recipes
+just check      # cargo check --workspace --all-features
+just test       # cargo test  --workspace --all-features
+just fmt        # cargo fmt --all
+just lint       # cargo clippy --workspace --all-features
+just serve      # cargo run -p ever-async-cli -- serve
+just dashboard-dev
+```
+
+Copy `.env.example` to `.env` for any secrets your local run needs — secrets
+never live in `everasync.toml`, only environment-variable names do (`*_env`
+keys).
+
+## Branch model: develop → stage → main
+
+Every change follows the three-branch promotion cascade:
+
+1. Branch from **`develop`**, open a PR back into `develop`.
+2. Promotion to **`stage`** and then **`main`** happens by merging the branch
+   below it (PR from `develop` → `stage`, then `stage` → `main`).
+3. **No cherry-picks.** Promote the whole branch or wait — cherry-picking
+   diverges the branches and manufactures merge conflicts later. If `develop`
+   carries unfinished work, finish or gate it; do not pick around it.
+
+`main` is the released state; CI runs on pushes and PRs to all three branches.
+
+## Commit messages
+
+Conventional Commits: `type(scope): summary` — e.g.
+`feat(channel-slack): verify request signatures`,
+`fix(core): cancel nudge on thread reply`, `docs: slack app manifest`.
+Common types: `feat`, `fix`, `docs`, `refactor`, `test`, `chore`, `ci`.
+
+## Architecture rule: plugins depend only on core
+
+This is the one non-negotiable dependency rule:
+
+- `crates/core` (**ever-async-core**) never names a platform and never depends
+  on a plugin.
+- Every crate under `crates/plugins/` depends **only** on `ever-async-core`
+  (plus external crates from `[workspace.dependencies]`).
+- `crates/cli` is the sole composition root — the only place plugins meet.
+
+A PR that makes core aware of Slack, or a plugin aware of another plugin, will
+be declined regardless of how convenient it is.
+
+## Adding a channel or connector plugin
+
+Use the Discord stub (`crates/plugins/channel-discord`) as the template — it is
+the minimal, complete shape of a channel plugin.
+
+1. **Create the crate** at `crates/plugins/channel-<name>/` (or
+   `connector-<name>/`), package name `ever-async-channel-<name>`. Depend on
+   `ever-async-core = { workspace = true }` and nothing else internal.
+2. **Implement the trait** — `ChannelPlugin` (`ingest` + `act`) or
+   `ConnectorPlugin` (`resolve`). `ingest` MUST verify the platform signature
+   and return `AsyncError::Verification` on failure before parsing anything.
+3. **Register the workspace member** — add the crate to `[workspace] members`
+   and `[workspace.dependencies]` in the root `Cargo.toml`.
+4. **Feature-gate it in the CLI** — in `crates/cli/Cargo.toml`, add the crate
+   as an `optional = true` dependency plus a feature
+   (`<name> = ["dep:ever-async-channel-<name>"]`), and add it to the `default`
+   feature list if it should ship by default.
+5. **Wire assembly** — register the plugin in `crates/cli/src/assemble.rs`
+   behind `#[cfg(feature = "<name>")]`, constructing it from its config section
+   (`[channels.<name>]` / `[connectors.<name>]`).
+6. **Config + secrets** — the plugin deserializes its own raw TOML section;
+   secrets go through `ever_async_core::section_secret` (`<key>_env = "VAR"`
+   in config, value in the environment). Never log a secret. Add the variable
+   to `.env.example` and document the section in `docs/self-hosting.md`.
+7. **Docs + tests** — a setup guide under `docs/channels/` (or
+   `docs/integrations/`) and unit tests for signature verification and
+   normalization.
+
+The result must compile out cleanly: `cargo check -p ever-async-cli
+--no-default-features` must still build without your crate.
+
+## Before you push
+
+```bash
+just fmt && just lint && just test
+```
+
+CI enforces `cargo fmt --check`; clippy is advisory during the MVP but will
+become `-D warnings` — treat new warnings as bugs.

@@ -44,7 +44,12 @@ pub struct Classification {
 
 impl Classification {
     pub fn clear(confidence: f32) -> Self {
-        Self { verdict: Verdict::Clear, missing: vec![], reasons: vec![], confidence }
+        Self {
+            verdict: Verdict::Clear,
+            missing: vec![],
+            reasons: vec![],
+            confidence,
+        }
     }
 }
 
@@ -132,11 +137,19 @@ pub fn heuristic_classify(event: &InboundEvent) -> HeuristicResult {
 
     // Rule 3 — clearly fine: has links, or is substantial.
     if has_links || word_count >= 30 {
-        return HeuristicResult { classification: Classification::clear(0.9), certain: true, refs };
+        return HeuristicResult {
+            classification: Classification::clear(0.9),
+            certain: true,
+            refs,
+        };
     }
 
     // The ambiguous middle: short-ish, no links, no strong pattern.
-    HeuristicResult { classification: Classification::clear(0.55), certain: false, refs }
+    HeuristicResult {
+        classification: Classification::clear(0.55),
+        certain: false,
+        refs,
+    }
 }
 
 #[cfg(test)]
@@ -152,7 +165,11 @@ mod tests {
             conversation: "c".into(),
             message_id: "1".into(),
             thread_root: None,
-            author: UserRef { id: "u1".into(), display_name: "U".into(), is_bot: false },
+            author: UserRef {
+                id: "u1".into(),
+                display_name: "U".into(),
+                is_bot: false,
+            },
             text: text.into(),
             links,
             mentions: vec![],
