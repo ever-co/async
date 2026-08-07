@@ -217,10 +217,13 @@ fn parse_entry(entry: &str, position: usize) -> Result<TokenEntry> {
         .unwrap_or_default();
 
     Ok(TokenEntry {
+        // `..Principal::new` rather than a full literal: a static token names
+        // no tenant, so it authenticates into the implicit single tenant the
+        // constructor supplies. A SaaS deployment issues sessions through an
+        // SSO provider instead, which is where a real tenant comes from.
         principal: Principal {
-            user_id: user_id.to_string(),
-            roles: vec![role],
             workspaces,
+            ..Principal::new(user_id, vec![role])
         },
         secret: TokenSecret(secret.as_bytes().to_vec()),
     })

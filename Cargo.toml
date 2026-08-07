@@ -38,6 +38,12 @@ members = [
     # in local_trusted mode, which is the right default for a private network.
     "crates/plugins/auth-token",
     "crates/plugins/auth-local",
+    "crates/plugins/auth-oauth",
+    # Storage backends beyond the built-in SQLite/memory. Postgres is what a
+    # SaaS deployment — or any self-host that wants more than one replica —
+    # needs; it implements the same `Storage` trait, so nothing above the
+    # storage layer knows which backend it is talking to.
+    "crates/plugins/storage-postgres",
 
     # ── Tier 2: Binary surface (depend on core + plugins) ─────────────
     # server = axum HTTP ingress/egress + dashboard API (library),
@@ -75,6 +81,8 @@ ever-async-llm-compat = { path = "crates/plugins/llm-compat", version = "0.1.0" 
 ever-async-notify-novu = { path = "crates/plugins/notify-novu", version = "0.1.0" }
 ever-async-auth-token = { path = "crates/plugins/auth-token", version = "0.1.0" }
 ever-async-auth-local = { path = "crates/plugins/auth-local", version = "0.1.0" }
+ever-async-auth-oauth = { path = "crates/plugins/auth-oauth", version = "0.1.0" }
+ever-async-storage-postgres = { path = "crates/plugins/storage-postgres", version = "0.1.0" }
 ever-async-server = { path = "crates/server", version = "0.1.0" }
 
 # ── Async runtime + HTTP ──────────────────────────────────────────────
@@ -119,6 +127,10 @@ argon2 = "0.5"
 rand = "0.9"
 subtle = "2.6"
 rusqlite = { version = "0.32", features = ["bundled"] }
+# Postgres: pure-Rust driver + connection pool, for SaaS and any multi-replica
+# self-host. No OpenSSL and no libpq — same static-friendly story as the rest.
+tokio-postgres = "0.7"
+deadpool-postgres = "0.14"
 
 [profile.release]
 lto = "thin"

@@ -1,0 +1,1700 @@
+//! OAuth 2.0 / OpenID Connect single sign-on — Slack, Discord, GitHub, Google.
+//!
+//! This is the auth provider a **SaaS** deployment runs: people sign in with an
+//! account they already have, and each login arrives carrying a verified email
+//! and — for Slack — the id of the workspace they came from, which is how a
+//! login resolves to a tenant with no picker in the way.
+//!
+//! Like every auth provider here it is **optional and off by default**. A
+//! company self-hosting on a private network configures nothing, stays in
+//! [`ever_async_core::AuthMode::LocalTrusted`], and never meets any of this.
+//!
+//! ## Configuration
+//!
+//! ```toml
+//! [auth]
+//! mode = "authenticated"
+//! provider = "oauth"
+//!
+//! [auth.providers.oauth]
+//! base_url = "https://async.ever.co"        # used to build the callback URLs
+//! allowed_domains = ["ever.co"]             # see the warning below
+//! session_ttl_secs = 604800                 # optional, 7 days, clamped 300..=2592000
+//! # enabled = ["slack", "google"]           # optional; default is "all configured"
+//!
+//! [auth.providers.oauth.slack]
+//! client_id = "1234.5678"
+//! client_secret_env = "EVERASYNC_SLACK_CLIENT_SECRET"
+//!
+//! [auth.providers.oauth.google]
+//! client_id = "…apps.googleusercontent.com"
+//! client_secret_env = "EVERASYNC_GOOGLE_CLIENT_SECRET"
+//! ```
+//!
+//! Each identity provider is configured and enabled on its own: a section turns
+//! one on, `enabled = false` inside a section turns it back off without losing
+//! the credentials, and the top-level `enabled` list — when present — restricts
+//! the set further. Client **secrets** are never written in the file; the
+//! `client_secret_env` key names the environment variable holding one, exactly
+//! like every other plugin.
+//!
+//! ## ⚠ `allowed_domains`, and why an empty list is a real decision
+//!
+//! With no allowlist, "Sign in with Google" means **anyone on earth with a
+//! Google account can complete the flow**. There is no misconfiguration
+//! involved — that is what a public identity provider is.
+//!
+//! Whether that is correct depends entirely on whether tenancy is doing its
+//! job:
+//!
+//! - **SaaS: an empty list is the intended setting.** A stranger who signs up
+//!   lands in their own empty tenant and can reach nothing but their own rows,
+//!   because isolation is enforced in the storage layer. Open registration is
+//!   the product.
+//! - **Single-tenant self-hosted: an empty list is almost certainly a mistake.**
+//!   If every successful login is mapped into the one existing tenant, an open
+//!   allowlist hands a stranger the charter and the channel policies. Set
+//!   `allowed_domains = ["your-company.example"]`.
+//!
+//! This crate does not guess which shape it is in. It applies the allowlist if
+//! there is one, allows every domain if there is not, and logs a warning at
+//! startup when the list is empty so the choice is at least visible. Matching
+//! is on the full domain after the `@`, case-insensitively; subdomains are not
+//! implied (`ever.co` does not admit `mail.ever.co`).
+//!
+//! ## Where the tenant comes from — and where it must not
+//!
+//! [`OAuthProvider::exchange`] returns an [`OAuthIdentity`] and stops. It does
+//! **not** decide a tenant, because a tenant is not something an identity
+//! provider knows: the server resolves one by looking up the
+//! [`ever_async_core::WorkspaceBinding`] for `identity.workspace` in storage,
+//! or by creating a fresh tenant on first signup, then builds the
+//! [`Principal`] and calls [`OAuthProvider::mint_session`].
+//!
+//! A tenant id must never be read from a request parameter, header or body on
+//! the way through — a caller who can name their tenant can name someone
+//! else's, which is an authorization bug rather than a feature.
+//!
+//! ## What is deliberately not leaked
+//!
+//! Every failure in the whole flow — unknown state, replayed state, expired
+//! state, refused code, unreachable identity provider, unverified email,
+//! disallowed domain, unknown session token — returns one
+//! [`AsyncError::Unauthorized`] carrying the same generic message. Which one it
+//! really was goes to `tracing` and nowhere else. Authorization codes, access
+//! tokens, client secrets, session tokens and PKCE verifiers are never logged,
+//! never formatted into an error, and never rendered by `Debug`.
+//!
+//! ## Sessions are per-process
+//!
+//! The session and pending-state stores are in-memory maps, like `auth-local`'s:
+//! a restart logs everyone out and a second replica does not see the first
+//! one's sessions. That is fine while Ever Async runs a single writer; when it
+//! stops being, both move into [`ever_async_core::Storage`] and the surface
+//! here does not have to change.
+
+use std::collections::HashMap;
+use std::time::Duration;
+
+use chrono::Utc;
+use dashmap::DashMap;
+use ever_async_core::{
+    async_trait, section_bool, section_int, section_secret, section_str, AsyncError, AuthProvider,
+    Credential, IssuedSession, PluginInfo, PluginKind, PluginSection, Principal, Result,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+mod crypto;
+mod providers;
+
+pub use providers::{ProviderKind, SLACK_TEAM_ID_CLAIM};
+
+/// Registry id of this provider, as written in `[auth] provider = "…"`.
+pub const PROVIDER_ID: &str = "oauth";
+
+/// Prefix on every session token this crate mints, so one is recognisable in a
+/// bug report without revealing anything. Shared with `auth-local`, because a
+/// session token means the same thing whichever provider issued it.
+pub const TOKEN_PREFIX: &str = "evasess_";
+
+/// How long an unused `state` stays valid: 10 minutes, which is long enough for
+/// a human to finish a consent screen and short enough that an abandoned login
+/// is not a lingering hole.
+pub const STATE_TTL_SECS: i64 = 600;
+
+/// Path segment the callback URLs are built under.
+const CALLBACK_PATH: &str = "/api/v1/auth/oauth";
+
+/// Entropy in a `state` value, before hex encoding.
+const STATE_BYTES: usize = 32;
+/// Entropy in a session token, before hex encoding.
+const TOKEN_BYTES: usize = 32;
+/// Entropy in a PKCE `code_verifier`, before base64url encoding.
+const PKCE_VERIFIER_BYTES: usize = 32;
+
+/// Session lifetime when the section does not set `session_ttl_secs`: 7 days.
+const DEFAULT_SESSION_TTL_SECS: i64 = 604_800;
+/// Floor for `session_ttl_secs` (5 minutes).
+const MIN_SESSION_TTL_SECS: i64 = 300;
+/// Ceiling for `session_ttl_secs` (30 days).
+const MAX_SESSION_TTL_SECS: i64 = 2_592_000;
+
+/// Ceiling on logins in flight at once.
+///
+/// Starting a login is unauthenticated by definition, so without a bound anyone
+/// could grow this map until the process dies. Expired entries are swept first,
+/// so reaching the cap means 10 000 real logins started inside 10 minutes.
+const MAX_PENDING_STATES: usize = 10_000;
+
+/// Every network call this crate makes is bounded by these.
+const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The one sentence any failure in this crate produces. Nothing about *why*.
+pub(crate) const GENERIC_FAILURE: &str = "invalid credentials";
+
+/// Record why a credential was refused, and return the answer everyone gets.
+///
+/// The reason reaches the operator's logs; the caller gets [`GENERIC_FAILURE`]
+/// and can therefore not tell a replayed state from an unverified email from a
+/// provider outage.
+pub(crate) fn reject(provider: &str, reason: &str) -> AsyncError {
+    tracing::debug!(provider, reason, "oauth: rejected");
+    AsyncError::Unauthorized(GENERIC_FAILURE.to_string())
+}
+
+/// A verified person, as the identity provider describes them.
+///
+/// This is the *output* of the login flow and the *input* to whatever the
+/// server does about tenants. It carries no tokens: the access token is used to
+/// read the profile and then dropped, because this is an identity flow and
+/// nothing here needs standing access to the platform.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OAuthIdentity {
+    /// Registry id of the identity provider: `"slack"`, `"discord"`,
+    /// `"github"`, `"google"`.
+    pub provider: String,
+    /// The provider's stable id for this person. Stable across email and
+    /// display-name changes, which is why accounts key off it.
+    pub subject: String,
+    /// A **verified** email address. An unverified one never gets this far.
+    pub email: String,
+    /// Best available human name, falling back to the email.
+    pub display_name: String,
+    /// The chat workspace this login came from — a Slack team id today.
+    ///
+    /// This is what lets a login resolve to a tenant: look it up as a
+    /// [`ever_async_core::WorkspaceBinding`]. `None` for providers that have no
+    /// such concept, and for a Slack response that carried no team claim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+}
+
+impl OAuthIdentity {
+    /// A stable user id for [`Principal::user_id`]: `"<provider>:<subject>"`.
+    ///
+    /// Namespaced by provider on purpose — GitHub user `1234567` and a Discord
+    /// snowflake could otherwise collide, and two different people signing in
+    /// through two different providers must never become one account by
+    /// accident. Linking identities is a deliberate act, not a coincidence of
+    /// numbering.
+    pub fn user_id(&self) -> String {
+        format!("{}:{}", self.provider, self.subject)
+    }
+}
+
+/// Credentials for one identity provider.
+///
+/// Implements neither `Debug` nor `Display`: it holds a client secret.
+struct ProviderCredentials {
+    client_id: String,
+    client_secret: String,
+    /// Whether to send PKCE parameters — defaults to
+    /// [`ProviderKind::supports_pkce`], overridable per deployment.
+    pkce: bool,
+}
+
+/// Everything [`OAuthProvider`] needs, separated from the running state so it
+/// can be built either from a TOML section or programmatically.
+///
+/// The programmatic path matters for SaaS: per-tenant client credentials arrive
+/// at runtime from storage when someone installs the app, long after the
+/// process read its config file.
+#[derive(Default)]
+pub struct OAuthConfig {
+    base_url: String,
+    allowed_domains: Vec<String>,
+    session_ttl_secs: Option<i64>,
+    providers: HashMap<ProviderKind, ProviderCredentials>,
+}
+
+// Manual impl: a derived one would print client secrets.
+impl std::fmt::Debug for OAuthConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut enabled: Vec<&str> = self.providers.keys().map(|kind| kind.id()).collect();
+        enabled.sort_unstable();
+        f.debug_struct("OAuthConfig")
+            .field("base_url", &self.base_url)
+            .field("allowed_domains", &self.allowed_domains)
+            .field("session_ttl_secs", &self.session_ttl_secs)
+            .field("providers", &enabled)
+            .finish()
+    }
+}
+
+impl OAuthConfig {
+    /// Start a configuration for a deployment served at `base_url`.
+    ///
+    /// `base_url` is the public origin of the API host
+    /// (`https://async.ever.co`); callback URLs are built from it by
+    /// [`OAuthProvider::callback_url`]. A trailing slash is trimmed.
+    pub fn new(base_url: impl Into<String>) -> Self {
+        Self {
+            base_url: base_url.into().trim_end_matches('/').to_string(),
+            ..Self::default()
+        }
+    }
+
+    /// Enable one identity provider with its client credentials.
+    ///
+    /// The secret is whatever the provider's developer console issued. It is
+    /// stored in memory and never logged, formatted or serialized.
+    pub fn with_provider(
+        mut self,
+        kind: ProviderKind,
+        client_id: impl Into<String>,
+        client_secret: impl Into<String>,
+    ) -> Self {
+        self.providers.insert(
+            kind,
+            ProviderCredentials {
+                client_id: client_id.into(),
+                client_secret: client_secret.into(),
+                pkce: kind.supports_pkce(),
+            },
+        );
+        self
+    }
+
+    /// Override whether PKCE parameters are sent to `kind`. No effect if that
+    /// provider is not configured.
+    pub fn with_pkce(mut self, kind: ProviderKind, pkce: bool) -> Self {
+        if let Some(credentials) = self.providers.get_mut(&kind) {
+            credentials.pkce = pkce;
+        }
+        self
+    }
+
+    /// Restrict logins to these email domains. An empty list means **no
+    /// restriction** — read the module docs before choosing that.
+    pub fn with_allowed_domains<I, S>(mut self, domains: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        self.allowed_domains = domains
+            .into_iter()
+            .map(|domain| normalize_domain(domain.as_ref()))
+            .filter(|domain| !domain.is_empty())
+            .collect();
+        self
+    }
+
+    /// Lifetime of a minted session, clamped to `300..=2_592_000` seconds.
+    pub fn with_session_ttl_secs(mut self, seconds: i64) -> Self {
+        self.session_ttl_secs = Some(seconds);
+        self
+    }
+
+    /// Reject a configuration that could not possibly work, loudly, at boot.
+    fn validate(&self) -> Result<()> {
+        if !(self.base_url.starts_with("https://") || self.base_url.starts_with("http://")) {
+            return Err(AsyncError::Config(format!(
+                "`base_url` must be an absolute http(s) URL, got `{}`",
+                self.base_url
+            )));
+        }
+        if self.providers.is_empty() {
+            return Err(AsyncError::Config(
+                "the oauth auth provider has no identity providers enabled — add at least one \
+                 `[auth.providers.oauth.<slack|discord|github|google>]` section, or every login \
+                 would be refused"
+                    .to_string(),
+            ));
+        }
+        for (kind, credentials) in &self.providers {
+            if credentials.client_id.trim().is_empty() {
+                return Err(AsyncError::Config(format!(
+                    "`[auth.providers.oauth.{kind}]` has an empty `client_id`"
+                )));
+            }
+            if credentials.client_secret.is_empty() {
+                return Err(AsyncError::Config(format!(
+                    "`[auth.providers.oauth.{kind}]` resolved an empty client secret — the \
+                     environment variable named by `client_secret_env` is set but blank"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A login that has been started but not yet completed.
+///
+/// `Debug` is implemented by hand below so the PKCE verifier — which is a
+/// secret for as long as the login is open — cannot reach a log line.
+struct PendingState {
+    provider: ProviderKind,
+    /// The callback the browser was told to come back to. Re-checked at
+    /// exchange time so a code cannot be redeemed against a different one.
+    redirect_uri: String,
+    /// PKCE verifier, when this provider uses PKCE. Never logged.
+    verifier: Option<String>,
+    expires_at: i64,
+}
+
+impl std::fmt::Debug for PendingState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingState")
+            .field("provider", &self.provider)
+            .field("redirect_uri", &self.redirect_uri)
+            .field("pkce", &self.verifier.is_some())
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+/// A live session minted after a successful exchange.
+struct Session {
+    /// Kept alongside the map key so the accept/reject comparison can be
+    /// constant-time rather than a plain hash-map hit.
+    token: String,
+    principal: Principal,
+    expires_at: i64,
+}
+
+/// [`AuthProvider`] implementing browser SSO against up to four platforms.
+///
+/// Build it from an `[auth.providers.oauth]` section with
+/// [`OAuthProvider::from_config`], or programmatically with
+/// [`OAuthProvider::new`].
+pub struct OAuthProvider {
+    config: OAuthConfig,
+    session_ttl_secs: i64,
+    http: reqwest::Client,
+    states: DashMap<String, PendingState>,
+    sessions: DashMap<String, Session>,
+}
+
+// Manual impl: a derived one would print client secrets, live session tokens
+// and PKCE verifiers.
+impl std::fmt::Debug for OAuthProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OAuthProvider")
+            .field("config", &self.config)
+            .field("session_ttl_secs", &self.session_ttl_secs)
+            .field("pending_logins", &self.states.len())
+            .field("sessions", &self.sessions.len())
+            .finish()
+    }
+}
+
+impl OAuthProvider {
+    /// Build from a validated [`OAuthConfig`].
+    pub fn new(config: OAuthConfig) -> Result<Self> {
+        config.validate()?;
+
+        let session_ttl_secs = match config.session_ttl_secs {
+            None => DEFAULT_SESSION_TTL_SECS,
+            Some(requested) => {
+                let clamped = requested.clamp(MIN_SESSION_TTL_SECS, MAX_SESSION_TTL_SECS);
+                if clamped != requested {
+                    tracing::warn!(
+                        requested,
+                        applied = clamped,
+                        "session_ttl_secs out of range, clamped"
+                    );
+                }
+                clamped
+            }
+        };
+
+        let http = reqwest::Client::builder()
+            .timeout(HTTP_TIMEOUT)
+            .connect_timeout(CONNECT_TIMEOUT)
+            // GitHub rejects API calls that arrive without a User-Agent.
+            .user_agent(concat!("ever-async/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(|e| AsyncError::Http(format!("build http client: {e}")))?;
+
+        let mut enabled: Vec<&str> = config.providers.keys().map(|kind| kind.id()).collect();
+        enabled.sort_unstable();
+        if config.allowed_domains.is_empty() {
+            // Correct for SaaS, near-certainly wrong for a single-tenant
+            // self-host. Either way the operator should have decided it, so
+            // make the decision visible in the startup log.
+            tracing::warn!(
+                providers = ?enabled,
+                "oauth sign-in is enabled with no `allowed_domains`: anyone with an account at \
+                 one of these providers can complete a login. Intended for SaaS, where a new \
+                 signup lands in its own empty tenant; set `allowed_domains` for a \
+                 single-tenant deployment."
+            );
+        } else {
+            tracing::info!(
+                providers = ?enabled,
+                domains = config.allowed_domains.len(),
+                "oauth auth provider configured"
+            );
+        }
+
+        Ok(Self {
+            config,
+            session_ttl_secs,
+            http,
+            states: DashMap::new(),
+            sessions: DashMap::new(),
+        })
+    }
+
+    /// Build from an `[auth.providers.oauth]` section.
+    ///
+    /// Reads `base_url` (required), the optional `allowed_domains`,
+    /// `session_ttl_secs` and `enabled` list, then one sub-section per identity
+    /// provider. Client secrets come from the environment via
+    /// `client_secret_env`, never from the file.
+    ///
+    /// Fails with [`AsyncError::Config`] for anything an operator can fix:
+    /// a missing `base_url`, an unknown provider name, an `enabled` entry with
+    /// no matching section, a missing `client_id`, an unset secret variable, or
+    /// no enabled provider at all.
+    pub fn from_config(section: &PluginSection) -> Result<Self> {
+        let base_url = section_str(section, "base_url").ok_or_else(|| {
+            AsyncError::Config(
+                "`[auth.providers.oauth]` needs `base_url` — the public origin of this \
+                 deployment, used to build each provider's callback URL"
+                    .to_string(),
+            )
+        })?;
+
+        let mut config = OAuthConfig::new(base_url);
+        if let Some(domains) = string_array(section, "allowed_domains")? {
+            config = config.with_allowed_domains(domains);
+        }
+        if let Some(seconds) = section_int(section, "session_ttl_secs") {
+            config = config.with_session_ttl_secs(seconds);
+        }
+
+        // An explicit `enabled` list, when present, restricts the providers
+        // that sections would otherwise switch on.
+        let allowlist = match string_array(section, "enabled")? {
+            None => None,
+            Some(names) => {
+                let mut kinds = Vec::with_capacity(names.len());
+                for name in names {
+                    let kind = ProviderKind::from_id(&name).ok_or_else(|| {
+                        AsyncError::Config(format!(
+                            "`[auth.providers.oauth] enabled` names unknown provider `{name}` — \
+                             use slack, discord, github or google"
+                        ))
+                    })?;
+                    kinds.push(kind);
+                }
+                Some(kinds)
+            }
+        };
+
+        // Catch a typo'd section (`[auth.providers.oauth.gogle]`) instead of
+        // silently serving one fewer login button than the operator expects.
+        for (key, value) in section {
+            if value.as_table().is_some() && ProviderKind::from_id(key).is_none() {
+                return Err(AsyncError::Config(format!(
+                    "`[auth.providers.oauth.{key}]` is not a known identity provider — use \
+                     slack, discord, github or google"
+                )));
+            }
+        }
+
+        for kind in ProviderKind::ALL {
+            let Some(table) = section.get(kind.id()).and_then(|value| value.as_table()) else {
+                if allowlist.as_ref().is_some_and(|list| list.contains(&kind)) {
+                    return Err(AsyncError::Config(format!(
+                        "`[auth.providers.oauth] enabled` lists `{kind}` but there is no \
+                         `[auth.providers.oauth.{kind}]` section with its client credentials"
+                    )));
+                }
+                continue;
+            };
+
+            if section_bool(table, "enabled") == Some(false) {
+                tracing::info!(provider = kind.id(), "oauth provider disabled by config");
+                continue;
+            }
+            if allowlist.as_ref().is_some_and(|list| !list.contains(&kind)) {
+                tracing::info!(
+                    provider = kind.id(),
+                    "oauth provider configured but not in the `enabled` list"
+                );
+                continue;
+            }
+
+            let client_id = section_str(table, "client_id").ok_or_else(|| {
+                AsyncError::Config(format!("`[auth.providers.oauth.{kind}]` needs `client_id`"))
+            })?;
+            let client_secret = section_secret(table, "client_secret")
+                .map_err(|e| AsyncError::Config(format!("`[auth.providers.oauth.{kind}]`: {e}")))?;
+
+            config = config.with_provider(kind, client_id, client_secret);
+            if let Some(pkce) = section_bool(table, "pkce") {
+                config = config.with_pkce(kind, pkce);
+            }
+        }
+
+        Self::new(config)
+    }
+
+    /// Providers a login button should be rendered for, in a stable order.
+    pub fn enabled_providers(&self) -> Vec<ProviderKind> {
+        ProviderKind::ALL
+            .into_iter()
+            .filter(|kind| self.config.providers.contains_key(kind))
+            .collect()
+    }
+
+    /// The callback URL for `provider`, built from the configured `base_url`.
+    ///
+    /// This is the value to register in the provider's developer console, and
+    /// the one to pass to [`OAuthProvider::authorize_url`] and
+    /// [`OAuthProvider::exchange`]. Returns [`AsyncError::NotFound`] for a
+    /// provider that is not enabled.
+    pub fn callback_url(&self, provider: &str) -> Result<String> {
+        let kind = self.enabled_kind(provider)?;
+        Ok(format!(
+            "{}{CALLBACK_PATH}/{}/callback",
+            self.config.base_url,
+            kind.id()
+        ))
+    }
+
+    /// Begin a login: returns the URL to send the browser to, and the `state`
+    /// that must come back with the code.
+    ///
+    /// The state is 32 bytes of CSPRNG output, single-use, and valid for
+    /// [`STATE_TTL_SECS`]. Where the provider supports it, a PKCE `S256`
+    /// challenge is included and the verifier is held against the state.
+    ///
+    /// The caller stores the returned state wherever it will recognise it on
+    /// the way back (a `__Host-` cookie, say) and compares it with the `state`
+    /// query parameter before calling [`OAuthProvider::exchange`] — though
+    /// `exchange` re-validates it regardless, since that check is what makes
+    /// the callback unforgeable.
+    pub fn authorize_url(&self, provider: &str, redirect_uri: &str) -> Result<(String, String)> {
+        let kind = self.enabled_kind(provider)?;
+        let credentials = self.credentials(kind)?;
+
+        self.sweep_expired_states();
+        if self.states.len() >= MAX_PENDING_STATES {
+            tracing::warn!(
+                pending = self.states.len(),
+                "oauth: too many logins in flight; refusing to start another"
+            );
+            return Err(AsyncError::Http(
+                "too many logins in flight; try again shortly".to_string(),
+            ));
+        }
+
+        let state = crypto::random_hex(STATE_BYTES);
+        let verifier = credentials
+            .pkce
+            .then(|| crypto::random_urlsafe(PKCE_VERIFIER_BYTES));
+        let challenge = verifier.as_deref().map(crypto::pkce_challenge);
+
+        let url = {
+            let mut params = vec![
+                ("client_id", credentials.client_id.as_str()),
+                ("redirect_uri", redirect_uri),
+                ("response_type", "code"),
+                ("scope", kind.scope()),
+                ("state", state.as_str()),
+            ];
+            if let Some(challenge) = challenge.as_deref() {
+                params.push(("code_challenge", challenge));
+                params.push(("code_challenge_method", "S256"));
+            }
+            format!("{}?{}", kind.authorize_endpoint(), encode_form(&params))
+        };
+
+        self.states.insert(
+            state.clone(),
+            PendingState {
+                provider: kind,
+                redirect_uri: redirect_uri.to_string(),
+                verifier,
+                expires_at: Utc::now().timestamp() + STATE_TTL_SECS,
+            },
+        );
+        tracing::debug!(
+            provider = kind.id(),
+            pkce = challenge.is_some(),
+            "oauth: login started"
+        );
+
+        Ok((url, state))
+    }
+
+    /// Finish a login: validate and consume the state, redeem the code, read
+    /// the profile, and return the verified identity.
+    ///
+    /// The state is checked **before** any network call, so a replayed or
+    /// invented callback costs nothing and reaches no upstream. It must exist,
+    /// be unexpired, belong to this provider, and carry the same
+    /// `redirect_uri`; it is consumed either way, so a code can be presented
+    /// exactly once.
+    ///
+    /// Every failure — including an identity provider being unreachable — is
+    /// the same [`AsyncError::Unauthorized`]: a caller must not be able to tell
+    /// a bad code from a broken upstream, because that difference is a probe.
+    pub async fn exchange(
+        &self,
+        provider: &str,
+        code: &str,
+        state: &str,
+        redirect_uri: &str,
+    ) -> Result<OAuthIdentity> {
+        let kind = self.enabled_kind(provider)?;
+        let pending = self.consume_state(kind, state, redirect_uri)?;
+        let credentials = self.credentials(kind)?;
+
+        let mut params = vec![
+            ("grant_type", "authorization_code"),
+            ("code", code),
+            ("redirect_uri", redirect_uri),
+            ("client_id", credentials.client_id.as_str()),
+            ("client_secret", credentials.client_secret.as_str()),
+        ];
+        if let Some(verifier) = pending.verifier.as_deref() {
+            params.push(("code_verifier", verifier));
+        }
+
+        let access_token = self.request_token(kind, &params).await?;
+        let profile = self
+            .fetch_json(kind, kind.userinfo_endpoint(), &access_token)
+            .await?;
+        let emails = match kind.emails_endpoint() {
+            Some(url) => Some(self.fetch_json(kind, url, &access_token).await?),
+            None => None,
+        };
+
+        let identity = providers::map_profile(kind, &profile, emails.as_ref())?;
+        self.enforce_domain_allowlist(&identity)?;
+
+        tracing::info!(
+            provider = kind.id(),
+            subject = %identity.subject,
+            workspace = ?identity.workspace,
+            "oauth: identity verified"
+        );
+        Ok(identity)
+    }
+
+    /// Is this email inside the configured domain allowlist?
+    ///
+    /// `true` for every address when no allowlist is configured — see the
+    /// module docs for why that is a decision and not an oversight.
+    pub fn is_email_allowed(&self, email: &str) -> bool {
+        if self.config.allowed_domains.is_empty() {
+            return true;
+        }
+        match email.rsplit_once('@') {
+            Some((local, domain)) if !local.is_empty() && !domain.is_empty() => {
+                // Both sides are normalized, so this is a whole-domain match:
+                // `ever.co` admits neither `mail.ever.co` nor `notever.co`.
+                self.config
+                    .allowed_domains
+                    .contains(&normalize_domain(domain))
+            }
+            // Not an address at all: refuse rather than guess.
+            _ => false,
+        }
+    }
+
+    /// Mint a session for a principal the caller has already decided on.
+    ///
+    /// This is the seam between "who are you" and "what may you touch". The
+    /// server calls it after [`OAuthProvider::exchange`], having resolved the
+    /// tenant from the identity's workspace binding (or created one for a new
+    /// signup) and chosen the roles. **The tenant on that `Principal` is the
+    /// one every later scoped query derives from**, so it must come from
+    /// storage — never from anything the browser sent.
+    ///
+    /// Infallible by construction: the token is CSPRNG output with a documented
+    /// fallback, so there is no failure to report.
+    pub fn mint_session(&self, principal: Principal) -> IssuedSession {
+        let token = format!("{TOKEN_PREFIX}{}", crypto::random_hex(TOKEN_BYTES));
+        let expires_at = Utc::now().timestamp() + self.session_ttl_secs;
+
+        self.sweep_expired_sessions();
+        self.sessions.insert(
+            token.clone(),
+            Session {
+                token: token.clone(),
+                principal: principal.clone(),
+                expires_at,
+            },
+        );
+
+        tracing::info!(
+            user_id = %principal.user_id,
+            tenant = %principal.tenant,
+            expires_at,
+            "oauth: session issued"
+        );
+        IssuedSession {
+            token,
+            principal,
+            expires_at: Some(expires_at),
+        }
+    }
+
+    /// Drop a session — the logout path. `true` if one was actually removed.
+    pub fn revoke_session(&self, token: &str) -> bool {
+        let removed = self.sessions.remove(token).is_some();
+        tracing::debug!(removed, "oauth: session revoke requested");
+        removed
+    }
+
+    /// How many sessions are live. For status output; reveals no token.
+    pub fn session_count(&self) -> usize {
+        self.sessions.len()
+    }
+
+    /// How many logins are part-way through. For status output.
+    pub fn pending_login_count(&self) -> usize {
+        self.states.len()
+    }
+
+    // ── internals ─────────────────────────────────────────────────────
+
+    /// Resolve a provider id, insisting it is one this deployment enabled.
+    fn enabled_kind(&self, provider: &str) -> Result<ProviderKind> {
+        ProviderKind::from_id(provider)
+            .filter(|kind| self.config.providers.contains_key(kind))
+            .ok_or_else(|| {
+                AsyncError::NotFound(format!("oauth provider `{provider}` is not enabled"))
+            })
+    }
+
+    fn credentials(&self, kind: ProviderKind) -> Result<&ProviderCredentials> {
+        self.config
+            .providers
+            .get(&kind)
+            .ok_or_else(|| AsyncError::NotFound(format!("oauth provider `{kind}` is not enabled")))
+    }
+
+    /// Validate and consume a pending state. Single-use: the entry is removed
+    /// before any of the checks, so a replay finds nothing even if the first
+    /// attempt failed later on.
+    fn consume_state(
+        &self,
+        kind: ProviderKind,
+        state: &str,
+        redirect_uri: &str,
+    ) -> Result<PendingState> {
+        let Some((_, pending)) = self.states.remove(state) else {
+            return Err(reject(
+                kind.id(),
+                "callback state is unknown, already used, or expired",
+            ));
+        };
+        if pending.expires_at <= Utc::now().timestamp() {
+            return Err(reject(kind.id(), "callback state has expired"));
+        }
+        if pending.provider != kind {
+            return Err(reject(
+                kind.id(),
+                "callback state was issued for a different provider",
+            ));
+        }
+        // Constant-time, because this comparison decides whether a code may be
+        // redeemed against a caller-supplied callback.
+        if !crypto::ct_eq(&pending.redirect_uri, redirect_uri) {
+            return Err(reject(
+                kind.id(),
+                "callback redirect_uri does not match the one the login started with",
+            ));
+        }
+        Ok(pending)
+    }
+
+    /// Refuse an identity whose email is outside the allowlist.
+    fn enforce_domain_allowlist(&self, identity: &OAuthIdentity) -> Result<()> {
+        if self.is_email_allowed(&identity.email) {
+            return Ok(());
+        }
+        Err(reject(
+            &identity.provider,
+            "email domain is not in `allowed_domains`",
+        ))
+    }
+
+    /// Redeem the authorization code. The request body carries the client
+    /// secret and the response carries the access token, so neither is ever
+    /// logged — only the status code and the provider's own error code are.
+    async fn request_token(&self, kind: ProviderKind, params: &[(&str, &str)]) -> Result<String> {
+        let response = self
+            .http
+            .post(kind.token_endpoint())
+            .header(reqwest::header::ACCEPT, "application/json")
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                "application/x-www-form-urlencoded",
+            )
+            .body(encode_form(params))
+            .send()
+            .await
+            .map_err(|e| {
+                tracing::warn!(provider = kind.id(), error = %e, "oauth: token endpoint failed");
+                unauthorized()
+            })?;
+
+        let status = response.status();
+        let body = response.text().await.map_err(|e| {
+            tracing::warn!(provider = kind.id(), error = %e, "oauth: token response unreadable");
+            unauthorized()
+        })?;
+        let body: Value = serde_json::from_str(&body).map_err(|_| {
+            // The body is not logged: on a good response it *is* the token.
+            reject(
+                kind.id(),
+                &format!("token response was not json ({status})"),
+            )
+        })?;
+
+        providers::extract_access_token(kind, &body)
+    }
+
+    /// Read a profile document with the access token.
+    async fn fetch_json(&self, kind: ProviderKind, url: &str, access_token: &str) -> Result<Value> {
+        let response = self
+            .http
+            .get(url)
+            .bearer_auth(access_token)
+            .header(reqwest::header::ACCEPT, kind.accept_header())
+            .send()
+            .await
+            .map_err(|e| {
+                tracing::warn!(provider = kind.id(), error = %e, "oauth: profile request failed");
+                unauthorized()
+            })?;
+
+        let status = response.status();
+        if !status.is_success() {
+            return Err(reject(
+                kind.id(),
+                &format!("profile request returned {status}"),
+            ));
+        }
+        response.json::<Value>().await.map_err(|e| {
+            tracing::warn!(provider = kind.id(), error = %e, "oauth: profile was not json");
+            unauthorized()
+        })
+    }
+
+    /// Resolve a presented session token to its principal.
+    fn principal_for_token(&self, presented: &str) -> Result<Principal> {
+        // Copy out and drop the guard before any mutation: holding a DashMap
+        // reference across a `remove` on the same shard deadlocks.
+        let found = self.sessions.get(presented).map(|entry| {
+            (
+                entry.token.clone(),
+                entry.principal.clone(),
+                entry.expires_at,
+            )
+        });
+
+        let Some((stored, principal, expires_at)) = found else {
+            return Err(reject(PROVIDER_ID, "unknown session token"));
+        };
+        if expires_at <= Utc::now().timestamp() {
+            // Lazy eviction: a dead session is dropped the moment anyone tries
+            // to use it, so the store does not accumulate corpses.
+            self.sessions.remove(presented);
+            return Err(reject(PROVIDER_ID, "expired session token"));
+        }
+        // The map probe above is an ordinary hash lookup. A 256-bit random
+        // token leaves nothing to guess, but the equality the decision rests on
+        // is still constant-time so it cannot be turned into an oracle.
+        if !crypto::ct_eq(presented, &stored) {
+            return Err(reject(PROVIDER_ID, "session token mismatch"));
+        }
+        Ok(principal)
+    }
+
+    fn sweep_expired_states(&self) {
+        let now = Utc::now().timestamp();
+        self.states.retain(|_, pending| pending.expires_at > now);
+    }
+
+    fn sweep_expired_sessions(&self) {
+        let now = Utc::now().timestamp();
+        self.sessions.retain(|_, session| session.expires_at > now);
+    }
+}
+
+#[async_trait]
+impl AuthProvider for OAuthProvider {
+    fn info(&self) -> PluginInfo {
+        PluginInfo::new(
+            PROVIDER_ID,
+            "OAuth SSO",
+            env!("CARGO_PKG_VERSION"),
+            PluginKind::Auth,
+        )
+    }
+
+    /// Verifies session tokens this crate minted, presented as a bearer token
+    /// or a cookie. `Basic` is refused: there is no password in this flow.
+    async fn authenticate(&self, credential: &Credential) -> Result<Principal> {
+        match credential {
+            Credential::Bearer(token) | Credential::Cookie(token) => {
+                self.principal_for_token(token)
+            }
+            Credential::Basic { .. } => Err(reject(
+                PROVIDER_ID,
+                "basic credentials are not used by the oauth provider",
+            )),
+        }
+    }
+
+    /// Always `false`: signing in is a redirect to an identity provider, not a
+    /// form this server can render. The dashboard shows one button per
+    /// [`OAuthProvider::enabled_providers`] entry instead.
+    fn supports_login(&self) -> bool {
+        false
+    }
+
+    /// Nothing to reach out to until someone actually signs in — the identity
+    /// providers have no health endpoint worth probing on a timer — so this
+    /// only reports the shape of the stores.
+    async fn health(&self) -> Result<()> {
+        tracing::debug!(
+            providers = self.config.providers.len(),
+            sessions = self.sessions.len(),
+            pending_logins = self.states.len(),
+            "oauth auth provider healthy"
+        );
+        Ok(())
+    }
+}
+
+/// The single answer every credential failure gets, when there is no extra
+/// reason worth recording beyond what has already been logged.
+fn unauthorized() -> AsyncError {
+    AsyncError::Unauthorized(GENERIC_FAILURE.to_string())
+}
+
+/// `application/x-www-form-urlencoded` rendering, also used to build the query
+/// string of an authorize URL.
+fn encode_form(params: &[(&str, &str)]) -> String {
+    params
+        .iter()
+        .map(|(key, value)| {
+            format!(
+                "{}={}",
+                urlencoding::encode(key),
+                urlencoding::encode(value)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+/// Lower-case a domain and drop a leading `@`, so `"@Ever.co"` and `"ever.co"`
+/// configure the same thing.
+fn normalize_domain(domain: &str) -> String {
+    domain
+        .trim()
+        .trim_start_matches('@')
+        .trim()
+        .to_ascii_lowercase()
+}
+
+/// Read a TOML array of strings. `Ok(None)` when the key is absent;
+/// [`AsyncError::Config`] when it is present but not an array of strings.
+fn string_array(section: &PluginSection, key: &str) -> Result<Option<Vec<String>>> {
+    let Some(value) = section.get(key) else {
+        return Ok(None);
+    };
+    let array = value.as_array().ok_or_else(|| {
+        AsyncError::Config(format!(
+            "`[auth.providers.oauth] {key}` must be an array of strings"
+        ))
+    })?;
+
+    let mut out = Vec::with_capacity(array.len());
+    for entry in array {
+        let text = entry.as_str().ok_or_else(|| {
+            AsyncError::Config(format!(
+                "`[auth.providers.oauth] {key}` must contain only strings"
+            ))
+        })?;
+        out.push(text.to_string());
+    }
+    Ok(Some(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ever_async_core::{toml, Role};
+
+    const BASE: &str = "https://async.ever.co";
+    const REDIRECT: &str = "https://async.ever.co/api/v1/auth/oauth/google/callback";
+
+    /// A provider with all four identity providers enabled and no allowlist.
+    fn provider() -> OAuthProvider {
+        let mut config = OAuthConfig::new(BASE);
+        for kind in ProviderKind::ALL {
+            config = config.with_provider(kind, format!("{kind}-client-id"), "test-secret");
+        }
+        OAuthProvider::new(config).expect("provider should build")
+    }
+
+    fn config_message(error: AsyncError) -> String {
+        match error {
+            AsyncError::Config(message) => message,
+            other => panic!("expected Config, got {other:?}"),
+        }
+    }
+
+    fn assert_generic_unauthorized(error: AsyncError) {
+        match error {
+            AsyncError::Unauthorized(detail) => assert_eq!(detail, GENERIC_FAILURE),
+            other => panic!("expected Unauthorized, got {other:?}"),
+        }
+    }
+
+    /// Split an authorize URL into its endpoint and decoded query pairs.
+    fn query_pairs(url: &str) -> (String, HashMap<String, String>) {
+        let (endpoint, query) = url
+            .split_once('?')
+            .expect("authorize url should have a query");
+        let pairs = query
+            .split('&')
+            .map(|pair| {
+                let (key, value) = pair.split_once('=').expect("k=v");
+                let decoded = urlencoding::decode(value).expect("valid percent-encoding");
+                (key.to_string(), decoded.into_owned())
+            })
+            .collect();
+        (endpoint.to_string(), pairs)
+    }
+
+    // ── authorize_url ─────────────────────────────────────────────────
+
+    #[test]
+    fn authorize_url_carries_the_right_endpoint_scopes_and_state() {
+        let p = provider();
+        for kind in ProviderKind::ALL {
+            let (url, state) = p
+                .authorize_url(kind.id(), REDIRECT)
+                .expect("authorize url should build");
+            let (endpoint, params) = query_pairs(&url);
+
+            assert_eq!(endpoint, kind.authorize_endpoint());
+            assert_eq!(params["client_id"], format!("{kind}-client-id"));
+            assert_eq!(params["redirect_uri"], REDIRECT);
+            assert_eq!(params["response_type"], "code");
+            assert_eq!(params["scope"], kind.scope());
+            assert_eq!(params["state"], state);
+
+            // 32 bytes, hex: unguessable and URL-clean.
+            assert_eq!(state.len(), STATE_BYTES * 2);
+            assert!(state.chars().all(|c| c.is_ascii_hexdigit()));
+
+            // The secret never appears in a URL the browser will see.
+            assert!(!url.contains("test-secret"), "leaked the client secret");
+            assert!(
+                !url.contains("client_secret"),
+                "sent the secret to the browser"
+            );
+        }
+    }
+
+    #[test]
+    fn pkce_is_sent_exactly_to_the_providers_that_support_it() {
+        let p = provider();
+        for kind in ProviderKind::ALL {
+            let (url, state) = p.authorize_url(kind.id(), REDIRECT).expect("authorize url");
+            let (_, params) = query_pairs(&url);
+
+            if kind.supports_pkce() {
+                let challenge = params
+                    .get("code_challenge")
+                    .unwrap_or_else(|| panic!("{kind} should send a PKCE challenge"));
+                assert_eq!(params["code_challenge_method"], "S256");
+                assert_eq!(challenge.len(), 43, "not an S256 challenge: {challenge}");
+
+                // The verifier stays on the server; only its hash goes out.
+                let pending = p.states.get(&state).expect("pending state");
+                let verifier = pending.verifier.as_deref().expect("verifier stored");
+                assert_eq!(&crypto::pkce_challenge(verifier), challenge);
+                assert!(!url.contains(verifier), "leaked the PKCE verifier");
+            } else {
+                assert!(
+                    !params.contains_key("code_challenge"),
+                    "{kind} does not support PKCE but got a challenge"
+                );
+                assert!(p
+                    .states
+                    .get(&state)
+                    .expect("pending state")
+                    .verifier
+                    .is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn pkce_can_be_forced_on_or_off_per_provider() {
+        let config = OAuthConfig::new(BASE)
+            .with_provider(ProviderKind::GitHub, "id", "secret")
+            .with_pkce(ProviderKind::GitHub, true);
+        let p = OAuthProvider::new(config).expect("provider");
+        let (url, _) = p.authorize_url("github", REDIRECT).expect("authorize url");
+        assert!(url.contains("code_challenge_method=S256"));
+
+        let config = OAuthConfig::new(BASE)
+            .with_provider(ProviderKind::Google, "id", "secret")
+            .with_pkce(ProviderKind::Google, false);
+        let p = OAuthProvider::new(config).expect("provider");
+        let (url, _) = p.authorize_url("google", REDIRECT).expect("authorize url");
+        assert!(!url.contains("code_challenge"));
+    }
+
+    #[test]
+    fn every_state_is_different() {
+        let p = provider();
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..64 {
+            let (_, state) = p.authorize_url("slack", REDIRECT).expect("authorize url");
+            assert!(seen.insert(state), "reused a state value");
+        }
+        assert_eq!(p.pending_login_count(), 64);
+    }
+
+    #[test]
+    fn a_provider_that_is_not_enabled_is_not_found() {
+        let config = OAuthConfig::new(BASE).with_provider(ProviderKind::Slack, "id", "secret");
+        let p = OAuthProvider::new(config).expect("provider");
+
+        assert_eq!(p.enabled_providers(), vec![ProviderKind::Slack]);
+        for absent in ["google", "github", "discord", "gitlab", ""] {
+            match p.authorize_url(absent, REDIRECT).unwrap_err() {
+                AsyncError::NotFound(_) => {}
+                other => panic!("expected NotFound for `{absent}`, got {other:?}"),
+            }
+        }
+    }
+
+    // ── state lifecycle ───────────────────────────────────────────────
+
+    #[test]
+    fn a_state_is_single_use() {
+        let p = provider();
+        let (_, state) = p.authorize_url("google", REDIRECT).expect("authorize url");
+
+        p.consume_state(ProviderKind::Google, &state, REDIRECT)
+            .expect("first use should succeed");
+        // A replayed callback finds nothing.
+        assert_generic_unauthorized(
+            p.consume_state(ProviderKind::Google, &state, REDIRECT)
+                .unwrap_err(),
+        );
+        assert_eq!(p.pending_login_count(), 0);
+    }
+
+    #[test]
+    fn an_unknown_state_is_refused() {
+        let p = provider();
+        for invented in ["", "not-a-state", &"0".repeat(64)] {
+            assert_generic_unauthorized(
+                p.consume_state(ProviderKind::Google, invented, REDIRECT)
+                    .unwrap_err(),
+            );
+        }
+    }
+
+    #[test]
+    fn a_state_expires() {
+        let p = provider();
+        let (_, state) = p.authorize_url("google", REDIRECT).expect("authorize url");
+
+        // Age it past the TTL rather than waiting ten minutes. The guard is
+        // dropped before `consume_state` touches the same shard.
+        {
+            let mut pending = p.states.get_mut(&state).expect("pending state");
+            pending.expires_at = Utc::now().timestamp() - 1;
+        }
+        assert_generic_unauthorized(
+            p.consume_state(ProviderKind::Google, &state, REDIRECT)
+                .unwrap_err(),
+        );
+
+        // And an expired entry is swept when the next login starts.
+        let (_, other) = p.authorize_url("google", REDIRECT).expect("authorize url");
+        {
+            let mut pending = p.states.get_mut(&other).expect("pending state");
+            pending.expires_at = Utc::now().timestamp() - 1;
+        }
+        p.authorize_url("google", REDIRECT).expect("authorize url");
+        assert!(
+            !p.states.contains_key(&other),
+            "expired state was not swept"
+        );
+    }
+
+    #[test]
+    fn a_state_is_bound_to_its_provider_and_redirect_uri() {
+        let p = provider();
+
+        let (_, state) = p.authorize_url("google", REDIRECT).expect("authorize url");
+        assert_generic_unauthorized(
+            p.consume_state(ProviderKind::GitHub, &state, REDIRECT)
+                .unwrap_err(),
+        );
+
+        let (_, state) = p.authorize_url("google", REDIRECT).expect("authorize url");
+        assert_generic_unauthorized(
+            p.consume_state(
+                ProviderKind::Google,
+                &state,
+                "https://evil.example/callback",
+            )
+            .unwrap_err(),
+        );
+    }
+
+    // ── domain allowlist ──────────────────────────────────────────────
+
+    #[test]
+    fn with_no_allowlist_every_domain_is_accepted() {
+        let p = provider();
+        for email in ["alice@acme.example", "someone@gmail.com", "x@sub.ever.co"] {
+            assert!(p.is_email_allowed(email), "{email} should be allowed");
+        }
+    }
+
+    #[test]
+    fn an_allowlist_accepts_only_its_domains() {
+        let config = OAuthConfig::new(BASE)
+            .with_provider(ProviderKind::Google, "id", "secret")
+            // Mixed case and a stray `@` are normalized away.
+            .with_allowed_domains(["Ever.co", "@acme.example"]);
+        let p = OAuthProvider::new(config).expect("provider");
+
+        for allowed in [
+            "alice@ever.co",
+            "ALICE@EVER.CO",
+            "bob@acme.example",
+            "weird+tag@ever.co",
+        ] {
+            assert!(p.is_email_allowed(allowed), "{allowed} should be allowed");
+        }
+        for refused in [
+            "alice@gmail.com",
+            // A subdomain is not the domain.
+            "alice@mail.ever.co",
+            // Nor is a suffix match.
+            "alice@notever.co",
+            "alice@ever.co.evil.example",
+            // Nor is a string that is not an address.
+            "alice",
+            "@ever.co",
+            "alice@",
+            "",
+        ] {
+            assert!(!p.is_email_allowed(refused), "{refused} should be refused");
+        }
+    }
+
+    #[test]
+    fn a_disallowed_domain_is_refused_generically() {
+        let config = OAuthConfig::new(BASE)
+            .with_provider(ProviderKind::Google, "id", "secret")
+            .with_allowed_domains(["ever.co"]);
+        let p = OAuthProvider::new(config).expect("provider");
+
+        let identity = OAuthIdentity {
+            provider: "google".to_string(),
+            subject: "1".to_string(),
+            email: "stranger@gmail.com".to_string(),
+            display_name: "Stranger".to_string(),
+            workspace: None,
+        };
+        let error = p.enforce_domain_allowlist(&identity).unwrap_err();
+        assert!(!error.to_string().contains("gmail.com"), "leaked: {error}");
+        assert_generic_unauthorized(error);
+
+        let allowed = OAuthIdentity {
+            email: "alice@ever.co".to_string(),
+            ..identity
+        };
+        assert!(p.enforce_domain_allowlist(&allowed).is_ok());
+    }
+
+    // ── sessions ──────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn a_minted_session_authenticates_as_bearer_and_cookie() {
+        let p = provider();
+        let principal = Principal::in_tenant("google:123", "acme", vec![Role::Operator]);
+        let session = p.mint_session(principal.clone());
+
+        assert!(session.token.starts_with(TOKEN_PREFIX));
+        assert_eq!(session.token.len(), TOKEN_PREFIX.len() + TOKEN_BYTES * 2);
+        assert_eq!(session.principal, principal);
+        // The tenant the caller decided on is the one the session carries.
+        assert_eq!(session.principal.tenant, "acme");
+
+        let expires_at = session.expires_at.expect("expiry");
+        let expected = Utc::now().timestamp() + DEFAULT_SESSION_TTL_SECS;
+        assert!(
+            (expected - 5..=expected).contains(&expires_at),
+            "expiry {expires_at} is not ~{expected}"
+        );
+
+        for credential in [
+            Credential::Bearer(session.token.clone()),
+            Credential::Cookie(session.token.clone()),
+        ] {
+            let verified = p.authenticate(&credential).await.expect("should verify");
+            assert_eq!(verified, principal);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unknown_or_basic_credential_is_refused() {
+        let p = provider();
+        p.mint_session(Principal::new("google:123", vec![Role::Viewer]));
+
+        let refused = [
+            Credential::Bearer(format!("{TOKEN_PREFIX}deadbeef")),
+            Credential::Bearer(String::new()),
+            Credential::Cookie("nonsense".to_string()),
+            Credential::Basic {
+                user: "alice".to_string(),
+                password: "hunter2".to_string(),
+            },
+        ];
+        for credential in refused {
+            assert_generic_unauthorized(p.authenticate(&credential).await.unwrap_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_expired_session_is_refused_and_evicted() {
+        let p = provider();
+        let session = p.mint_session(Principal::new("google:123", vec![Role::Viewer]));
+        {
+            let mut stored = p.sessions.get_mut(&session.token).expect("session stored");
+            stored.expires_at = Utc::now().timestamp() - 1;
+        }
+
+        assert_generic_unauthorized(
+            p.authenticate(&Credential::Bearer(session.token.clone()))
+                .await
+                .unwrap_err(),
+        );
+        assert!(
+            !p.sessions.contains_key(&session.token),
+            "expired session was not evicted"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_revoked_session_stops_working() {
+        let p = provider();
+        let session = p.mint_session(Principal::new("google:123", vec![Role::Board]));
+        assert_eq!(p.session_count(), 1);
+
+        assert!(p.revoke_session(&session.token));
+        assert!(!p.revoke_session(&session.token), "revoke is idempotent");
+        assert_eq!(p.session_count(), 0);
+        assert_generic_unauthorized(
+            p.authenticate(&Credential::Bearer(session.token))
+                .await
+                .unwrap_err(),
+        );
+    }
+
+    #[test]
+    fn session_ttl_is_clamped() {
+        let build = |seconds: i64| {
+            OAuthProvider::new(
+                OAuthConfig::new(BASE)
+                    .with_provider(ProviderKind::Google, "id", "secret")
+                    .with_session_ttl_secs(seconds),
+            )
+            .expect("provider")
+            .session_ttl_secs
+        };
+        assert_eq!(build(10), MIN_SESSION_TTL_SECS);
+        assert_eq!(build(999_999_999), MAX_SESSION_TTL_SECS);
+        assert_eq!(build(3_600), 3_600);
+    }
+
+    // ── configuration ─────────────────────────────────────────────────
+
+    fn section(raw: &str) -> PluginSection {
+        toml::from_str(raw).expect("section should parse")
+    }
+
+    #[test]
+    fn from_config_reads_sections_and_env_secrets() {
+        const SLACK: &str = "EVERASYNC_TEST_OAUTH_SLACK_SECRET_A1";
+        const GOOGLE: &str = "EVERASYNC_TEST_OAUTH_GOOGLE_SECRET_A1";
+        std::env::set_var(SLACK, "slack-secret");
+        std::env::set_var(GOOGLE, "google-secret");
+
+        let p = OAuthProvider::from_config(&section(&format!(
+            r#"
+            base_url = "https://async.ever.co/"
+            allowed_domains = ["Ever.co"]
+            session_ttl_secs = 3600
+
+            [slack]
+            client_id = "1234.5678"
+            client_secret_env = "{SLACK}"
+
+            [google]
+            client_id = "google-client"
+            client_secret_env = "{GOOGLE}"
+            "#
+        )))
+        .expect("provider should build");
+
+        assert_eq!(
+            p.enabled_providers(),
+            vec![ProviderKind::Slack, ProviderKind::Google]
+        );
+        assert_eq!(p.session_ttl_secs, 3600);
+        assert!(p.is_email_allowed("alice@ever.co"));
+        assert!(!p.is_email_allowed("alice@gmail.com"));
+        // The trailing slash on base_url does not become a double slash.
+        assert_eq!(
+            p.callback_url("slack").expect("callback"),
+            "https://async.ever.co/api/v1/auth/oauth/slack/callback"
+        );
+        assert!(p.callback_url("github").is_err());
+
+        std::env::remove_var(SLACK);
+        std::env::remove_var(GOOGLE);
+    }
+
+    #[test]
+    fn a_section_can_be_disabled_or_left_out_of_the_enabled_list() {
+        const A: &str = "EVERASYNC_TEST_OAUTH_SECRET_B1";
+        const B: &str = "EVERASYNC_TEST_OAUTH_SECRET_B2";
+        const C: &str = "EVERASYNC_TEST_OAUTH_SECRET_B3";
+        for var in [A, B, C] {
+            std::env::set_var(var, "secret");
+        }
+
+        let p = OAuthProvider::from_config(&section(&format!(
+            r#"
+            base_url = "https://async.ever.co"
+            enabled = ["slack", "github"]
+
+            [slack]
+            client_id = "s"
+            client_secret_env = "{A}"
+
+            [github]
+            client_id = "g"
+            client_secret_env = "{B}"
+            enabled = false
+
+            [google]
+            client_id = "goog"
+            client_secret_env = "{C}"
+            "#
+        )))
+        .expect("provider should build");
+
+        // github is switched off in its own section; google is configured but
+        // outside the `enabled` list.
+        assert_eq!(p.enabled_providers(), vec![ProviderKind::Slack]);
+
+        for var in [A, B, C] {
+            std::env::remove_var(var);
+        }
+    }
+
+    #[test]
+    fn a_configuration_that_could_not_work_fails_at_boot() {
+        const VAR: &str = "EVERASYNC_TEST_OAUTH_SECRET_C1";
+        std::env::set_var(VAR, "secret");
+
+        // No base_url.
+        let message = config_message(
+            OAuthProvider::from_config(&section(&format!(
+                "[slack]\nclient_id = \"s\"\nclient_secret_env = \"{VAR}\"\n"
+            )))
+            .unwrap_err(),
+        );
+        assert!(message.contains("base_url"), "{message}");
+
+        // A base_url that is not a URL.
+        let message = config_message(
+            OAuthProvider::from_config(&section(&format!(
+                "base_url = \"async.ever.co\"\n[slack]\nclient_id = \"s\"\nclient_secret_env = \"{VAR}\"\n"
+            )))
+            .unwrap_err(),
+        );
+        assert!(message.contains("base_url"), "{message}");
+
+        // No provider at all: every login would be refused, so say so now.
+        let message = config_message(
+            OAuthProvider::from_config(&section("base_url = \"https://async.ever.co\"\n"))
+                .unwrap_err(),
+        );
+        assert!(
+            message.contains("no identity providers enabled"),
+            "{message}"
+        );
+
+        // A typo'd section is a typo, not a silently missing button.
+        let message = config_message(
+            OAuthProvider::from_config(&section(&format!(
+                "base_url = \"https://async.ever.co\"\n[gogle]\nclient_id = \"g\"\nclient_secret_env = \"{VAR}\"\n"
+            )))
+            .unwrap_err(),
+        );
+        assert!(message.contains("gogle"), "{message}");
+
+        // `enabled` naming something unknown, or something with no section.
+        for (raw, needle) in [
+            ("enabled = [\"gitlab\"]", "gitlab"),
+            ("enabled = [\"google\"]", "google"),
+        ] {
+            let message = config_message(
+                OAuthProvider::from_config(&section(&format!(
+                    "base_url = \"https://async.ever.co\"\n{raw}\n[slack]\nclient_id = \"s\"\nclient_secret_env = \"{VAR}\"\n"
+                )))
+                .unwrap_err(),
+            );
+            assert!(message.contains(needle), "{message}");
+        }
+
+        // A section with no client_id, and one whose secret variable is unset.
+        let message = config_message(
+            OAuthProvider::from_config(&section(&format!(
+                "base_url = \"https://async.ever.co\"\n[slack]\nclient_secret_env = \"{VAR}\"\n"
+            )))
+            .unwrap_err(),
+        );
+        assert!(message.contains("client_id"), "{message}");
+
+        let message = config_message(
+            OAuthProvider::from_config(&section(
+                "base_url = \"https://async.ever.co\"\n[slack]\nclient_id = \"s\"\nclient_secret_env = \"EVERASYNC_TEST_OAUTH_DEFINITELY_UNSET\"\n",
+            ))
+            .unwrap_err(),
+        );
+        assert!(
+            message.contains("EVERASYNC_TEST_OAUTH_DEFINITELY_UNSET"),
+            "{message}"
+        );
+
+        // A malformed allowed_domains.
+        let message = config_message(
+            OAuthProvider::from_config(&section(&format!(
+                "base_url = \"https://async.ever.co\"\nallowed_domains = \"ever.co\"\n[slack]\nclient_id = \"s\"\nclient_secret_env = \"{VAR}\"\n"
+            )))
+            .unwrap_err(),
+        );
+        assert!(message.contains("allowed_domains"), "{message}");
+
+        std::env::remove_var(VAR);
+    }
+
+    #[test]
+    fn an_empty_client_secret_variable_is_a_config_error() {
+        const VAR: &str = "EVERASYNC_TEST_OAUTH_SECRET_D1";
+        std::env::set_var(VAR, "");
+        let message = config_message(
+            OAuthProvider::from_config(&section(&format!(
+                "base_url = \"https://async.ever.co\"\n[slack]\nclient_id = \"s\"\nclient_secret_env = \"{VAR}\"\n"
+            )))
+            .unwrap_err(),
+        );
+        assert!(message.contains("client secret"), "{message}");
+        std::env::remove_var(VAR);
+    }
+
+    // ── plugin surface + secrecy ──────────────────────────────────────
+
+    #[tokio::test]
+    async fn info_and_login_support_describe_the_plugin() {
+        let p = provider();
+        let info = p.info();
+        assert_eq!(info.id, PROVIDER_ID);
+        assert_eq!(info.name, "OAuth SSO");
+        assert_eq!(info.kind, PluginKind::Auth);
+        assert!(!info.version.is_empty());
+
+        // The flow is a redirect, so there is no password form to render.
+        assert!(!p.supports_login());
+        match p.login("alice", "hunter2").await.unwrap_err() {
+            AsyncError::Unauthorized(_) => {}
+            other => panic!("expected Unauthorized, got {other:?}"),
+        }
+        assert!(p.health().await.is_ok());
+    }
+
+    #[test]
+    fn debug_output_never_contains_a_secret_or_a_token() {
+        let p = provider();
+        let session = p.mint_session(Principal::new("google:123", vec![Role::Viewer]));
+        let (_, state) = p.authorize_url("google", REDIRECT).expect("authorize url");
+        let verifier = p
+            .states
+            .get(&state)
+            .expect("pending state")
+            .verifier
+            .clone()
+            .expect("google uses pkce");
+
+        let shown = format!("{p:?}");
+        assert!(
+            !shown.contains("test-secret"),
+            "leaked a client secret: {shown}"
+        );
+        assert!(
+            !shown.contains(&session.token),
+            "leaked a session token: {shown}"
+        );
+        assert!(!shown.contains(&state), "leaked a live state: {shown}");
+        assert!(
+            !shown.contains(&verifier),
+            "leaked a pkce verifier: {shown}"
+        );
+        // It should still be useful.
+        assert!(shown.contains("https://async.ever.co"), "{shown}");
+    }
+
+    #[test]
+    fn form_encoding_escapes_everything_that_matters() {
+        let encoded = encode_form(&[
+            ("redirect_uri", "https://a.example/cb?x=1&y=2"),
+            ("scope", "openid email profile"),
+        ]);
+        assert_eq!(
+            encoded,
+            "redirect_uri=https%3A%2F%2Fa.example%2Fcb%3Fx%3D1%26y%3D2\
+             &scope=openid%20email%20profile"
+        );
+    }
+}

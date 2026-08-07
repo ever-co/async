@@ -1,6 +1,17 @@
 //! Storage abstraction. Default backend is embedded SQLite (zero-dependency
 //! single file — EXTREME easy-to-run); `MemoryStorage` backs tests and
 //! ephemeral runs. Postgres can arrive later as another impl of [`Storage`].
+//!
+//! **This layer is the tenant isolation boundary.** Every scoped method takes
+//! the tenant as its first argument, and the caller derives it from the
+//! authenticated [`crate::auth::Principal`] or from a
+//! [`WorkspaceBinding`] — never from anything a client sent. Enforcing
+//! isolation here rather than in the UI is what makes open sign-up safe: a
+//! stranger lands in their own empty tenant and no query can reach out of it.
+//!
+//! Self-hosting is not a second code path. With no tenants configured every
+//! call runs with [`DEFAULT_TENANT`] and the queries are the same ones the SaaS
+//! runs, with a tenant count of one.
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -13,11 +24,21 @@ use crate::digest::DigestCounters;
 use crate::error::{AsyncError, Result};
 use crate::event::InboundEvent;
 use crate::policy::ChannelPolicy;
+use crate::tenant::{validate_slug, Membership, Tenant, WorkspaceBinding, DEFAULT_TENANT};
+
+/// Serde default for the tenant of a row written before tenancy existed.
+fn default_tenant() -> String {
+    DEFAULT_TENANT.to_string()
+}
 
 /// A nudge waiting out its grace period, persisted so a restart does not
 /// silently drop every pending nudge.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PendingNudge {
+    /// Tenant the nudge belongs to. Defaulted on decode so a row written by a
+    /// pre-tenancy build restores into the implicit single tenant.
+    #[serde(default = "default_tenant")]
+    pub tenant: String,
     pub message_key: String,
     pub channel: String,
     pub workspace: String,
@@ -39,6 +60,7 @@ impl PendingNudge {
     /// Rebuild the minimal event the LLM needs to suggest a rewrite.
     pub fn to_event(&self) -> InboundEvent {
         InboundEvent {
+            tenant: self.tenant.clone(),
             channel: self.channel.clone(),
             workspace: self.workspace.clone(),
             conversation: self.conversation.clone(),
@@ -58,18 +80,25 @@ impl PendingNudge {
     }
 }
 
+/// Persistence for everything the pipeline remembers.
+///
+/// Every method whose data belongs to a customer takes `tenant` **first**. That
+/// argument is the isolation boundary: an implementation must scope the query
+/// by it, and a caller must derive it from the authenticated principal or a
+/// workspace binding rather than from a request parameter.
 #[async_trait]
 pub trait Storage: Send + Sync {
-    async fn record_event(&self, event: &InboundEvent) -> Result<()>;
+    async fn record_event(&self, tenant: &str, event: &InboundEvent) -> Result<()>;
 
     /// Idempotency gate: `true` the first time a message key is seen,
     /// `false` for redeliveries. Platforms retry webhooks aggressively
     /// (Slack resends on any slow ack) and a double nudge is unforgivable.
-    async fn claim_event(&self, message_key: &str) -> Result<bool>;
+    async fn claim_event(&self, tenant: &str, message_key: &str) -> Result<bool>;
 
     /// Did the author add a thread reply (or edit) under `root` after `since`?
     async fn has_author_followup(
         &self,
+        tenant: &str,
         channel: &str,
         conversation: &str,
         root: &str,
@@ -77,40 +106,96 @@ pub trait Storage: Send + Sync {
         since: DateTime<Utc>,
     ) -> Result<bool>;
 
-    async fn get_policy(&self, channel: &str, conversation: &str) -> Result<Option<ChannelPolicy>>;
+    async fn get_policy(
+        &self,
+        tenant: &str,
+        channel: &str,
+        conversation: &str,
+    ) -> Result<Option<ChannelPolicy>>;
     async fn set_policy(
         &self,
+        tenant: &str,
         channel: &str,
         conversation: &str,
         policy: &ChannelPolicy,
     ) -> Result<()>;
 
-    /// Workspace charter override; `None` means "use the configured default".
-    async fn get_charter(&self) -> Result<Option<Charter>>;
-    async fn set_charter(&self, charter: &Charter) -> Result<()>;
+    /// This tenant's charter override; `None` means "use the configured
+    /// default". One charter per tenant, never one global row.
+    async fn get_charter(&self, tenant: &str) -> Result<Option<Charter>>;
+    async fn set_charter(&self, tenant: &str, charter: &Charter) -> Result<()>;
 
-    async fn save_pending_nudge(&self, nudge: &PendingNudge) -> Result<()>;
-    async fn delete_pending_nudge(&self, message_key: &str) -> Result<()>;
-    /// Every nudge still pending, for restoring the schedule after a restart.
+    async fn save_pending_nudge(&self, tenant: &str, nudge: &PendingNudge) -> Result<()>;
+    async fn delete_pending_nudge(&self, tenant: &str, message_key: &str) -> Result<()>;
+    /// Every nudge still pending **across all tenants**, for restoring the
+    /// schedule after a restart. Deliberately global: boot has no principal to
+    /// scope by, and each [`PendingNudge`] carries the tenant it belongs to.
     async fn load_pending_nudges(&self) -> Result<Vec<PendingNudge>>;
 
-    async fn record_nudge(&self, message_key: &str, author_id: &str) -> Result<()>;
-    async fn record_context_attached(&self, message_key: &str, items: u32) -> Result<()>;
+    async fn record_nudge(&self, tenant: &str, message_key: &str, author_id: &str) -> Result<()>;
+    async fn record_context_attached(
+        &self,
+        tenant: &str,
+        message_key: &str,
+        items: u32,
+    ) -> Result<()>;
 
-    async fn counters_since(&self, since: DateTime<Utc>) -> Result<DigestCounters>;
+    async fn counters_since(&self, tenant: &str, since: DateTime<Utc>) -> Result<DigestCounters>;
+
+    // ── Tenant management ────────────────────────────────────────────────
+    // Unused by a self-hosted install, which never creates a second tenant.
+
+    /// Register a new customer boundary. Fails when the id or the slug is
+    /// already taken, and rejects a slug that would be ambiguous in a URL.
+    async fn create_tenant(&self, tenant: &Tenant) -> Result<()>;
+    async fn get_tenant(&self, id: &str) -> Result<Option<Tenant>>;
+    async fn get_tenant_by_slug(&self, slug: &str) -> Result<Option<Tenant>>;
+    /// Every tenant this user belongs to — the source of a session's
+    /// memberships, and of the dashboard's tenant switcher.
+    async fn list_tenants_for_user(&self, user_id: &str) -> Result<Vec<Membership>>;
+    /// Add or replace one user's standing in one tenant.
+    async fn upsert_membership(&self, user_id: &str, membership: &Membership) -> Result<()>;
+    /// Bind a chat workspace (Slack team, Discord guild) to a tenant. This is
+    /// what an "Add to Slack" installation writes.
+    async fn bind_workspace(&self, binding: &WorkspaceBinding) -> Result<()>;
+    /// Which tenant owns this chat workspace, if any. `None` is the ordinary
+    /// self-hosted answer and the caller falls back to [`DEFAULT_TENANT`].
+    async fn workspace_binding(
+        &self,
+        channel: &str,
+        workspace: &str,
+    ) -> Result<Option<WorkspaceBinding>>;
 }
 
 // ─── In-memory backend ────────────────────────────────────────────────────
 
+/// One delivered nudge, for digest counters.
+struct NudgeRecord {
+    tenant: String,
+    at: DateTime<Utc>,
+}
+
+/// One context card attachment, for digest counters.
+struct ContextRecord {
+    tenant: String,
+    items: u32,
+    at: DateTime<Utc>,
+}
+
 #[derive(Default)]
 struct MemoryInner {
+    /// Events carry their own tenant, written from the argument rather than
+    /// from the event, so the caller's resolved tenant is always authoritative.
     events: Vec<InboundEvent>,
-    claimed: HashSet<String>,
-    policies: HashMap<(String, String), ChannelPolicy>,
-    charter: Option<Charter>,
-    pending: HashMap<String, PendingNudge>,
-    nudges: Vec<(String, String, DateTime<Utc>)>,
-    contexts: Vec<(String, u32, DateTime<Utc>)>,
+    claimed: HashSet<(String, String)>,
+    policies: HashMap<(String, String, String), ChannelPolicy>,
+    charters: HashMap<String, Charter>,
+    pending: HashMap<(String, String), PendingNudge>,
+    nudges: Vec<NudgeRecord>,
+    contexts: Vec<ContextRecord>,
+    tenants: HashMap<String, Tenant>,
+    memberships: HashMap<String, Vec<Membership>>,
+    bindings: HashMap<(String, String), WorkspaceBinding>,
 }
 
 /// Non-persistent backend for tests and `--storage memory` runs.
@@ -133,17 +218,23 @@ impl MemoryStorage {
 
 #[async_trait]
 impl Storage for MemoryStorage {
-    async fn record_event(&self, event: &InboundEvent) -> Result<()> {
-        self.lock()?.events.push(event.clone());
+    async fn record_event(&self, tenant: &str, event: &InboundEvent) -> Result<()> {
+        let mut stored = event.clone();
+        stored.tenant = tenant.to_string();
+        self.lock()?.events.push(stored);
         Ok(())
     }
 
-    async fn claim_event(&self, message_key: &str) -> Result<bool> {
-        Ok(self.lock()?.claimed.insert(message_key.to_string()))
+    async fn claim_event(&self, tenant: &str, message_key: &str) -> Result<bool> {
+        Ok(self
+            .lock()?
+            .claimed
+            .insert((tenant.to_string(), message_key.to_string())))
     }
 
     async fn has_author_followup(
         &self,
+        tenant: &str,
         channel: &str,
         conversation: &str,
         root: &str,
@@ -151,7 +242,8 @@ impl Storage for MemoryStorage {
         since: DateTime<Utc>,
     ) -> Result<bool> {
         Ok(self.lock()?.events.iter().any(|e| {
-            e.channel == channel
+            e.tenant == tenant
+                && e.channel == channel
                 && e.conversation == conversation
                 && e.author.id == author_id
                 && e.received_at > since
@@ -159,45 +251,65 @@ impl Storage for MemoryStorage {
         }))
     }
 
-    async fn get_policy(&self, channel: &str, conversation: &str) -> Result<Option<ChannelPolicy>> {
+    async fn get_policy(
+        &self,
+        tenant: &str,
+        channel: &str,
+        conversation: &str,
+    ) -> Result<Option<ChannelPolicy>> {
         Ok(self
             .lock()?
             .policies
-            .get(&(channel.to_string(), conversation.to_string()))
+            .get(&(
+                tenant.to_string(),
+                channel.to_string(),
+                conversation.to_string(),
+            ))
             .cloned())
     }
 
     async fn set_policy(
         &self,
+        tenant: &str,
         channel: &str,
         conversation: &str,
         policy: &ChannelPolicy,
     ) -> Result<()> {
         self.lock()?.policies.insert(
-            (channel.to_string(), conversation.to_string()),
+            (
+                tenant.to_string(),
+                channel.to_string(),
+                conversation.to_string(),
+            ),
             policy.clone(),
         );
         Ok(())
     }
 
-    async fn get_charter(&self) -> Result<Option<Charter>> {
-        Ok(self.lock()?.charter.clone())
+    async fn get_charter(&self, tenant: &str) -> Result<Option<Charter>> {
+        Ok(self.lock()?.charters.get(tenant).cloned())
     }
 
-    async fn set_charter(&self, charter: &Charter) -> Result<()> {
-        self.lock()?.charter = Some(charter.clone());
+    async fn set_charter(&self, tenant: &str, charter: &Charter) -> Result<()> {
+        self.lock()?
+            .charters
+            .insert(tenant.to_string(), charter.clone());
         Ok(())
     }
 
-    async fn save_pending_nudge(&self, nudge: &PendingNudge) -> Result<()> {
+    async fn save_pending_nudge(&self, tenant: &str, nudge: &PendingNudge) -> Result<()> {
+        let mut stored = nudge.clone();
+        stored.tenant = tenant.to_string();
         self.lock()?
             .pending
-            .insert(nudge.message_key.clone(), nudge.clone());
+            .insert((tenant.to_string(), nudge.message_key.clone()), stored);
         Ok(())
     }
 
-    async fn delete_pending_nudge(&self, message_key: &str) -> Result<()> {
-        self.lock()?.pending.remove(message_key);
+    async fn delete_pending_nudge(&self, tenant: &str, message_key: &str) -> Result<()> {
+        self.lock()?
+            .pending
+            .remove(&(tenant.to_string(), message_key.to_string()));
         Ok(())
     }
 
@@ -205,36 +317,119 @@ impl Storage for MemoryStorage {
         Ok(self.lock()?.pending.values().cloned().collect())
     }
 
-    async fn record_nudge(&self, message_key: &str, author_id: &str) -> Result<()> {
-        self.lock()?
-            .nudges
-            .push((message_key.to_string(), author_id.to_string(), Utc::now()));
+    async fn record_nudge(&self, tenant: &str, _message_key: &str, _author_id: &str) -> Result<()> {
+        self.lock()?.nudges.push(NudgeRecord {
+            tenant: tenant.to_string(),
+            at: Utc::now(),
+        });
         Ok(())
     }
 
-    async fn record_context_attached(&self, message_key: &str, items: u32) -> Result<()> {
-        self.lock()?
-            .contexts
-            .push((message_key.to_string(), items, Utc::now()));
+    async fn record_context_attached(
+        &self,
+        tenant: &str,
+        _message_key: &str,
+        items: u32,
+    ) -> Result<()> {
+        self.lock()?.contexts.push(ContextRecord {
+            tenant: tenant.to_string(),
+            items,
+            at: Utc::now(),
+        });
         Ok(())
     }
 
-    async fn counters_since(&self, since: DateTime<Utc>) -> Result<DigestCounters> {
+    async fn counters_since(&self, tenant: &str, since: DateTime<Utc>) -> Result<DigestCounters> {
         let inner = self.lock()?;
         Ok(DigestCounters {
             events_seen: inner
                 .events
                 .iter()
-                .filter(|e| e.received_at > since)
+                .filter(|e| e.tenant == tenant && e.received_at > since)
                 .count() as u64,
-            nudges_sent: inner.nudges.iter().filter(|(_, _, at)| *at > since).count() as u64,
+            nudges_sent: inner
+                .nudges
+                .iter()
+                .filter(|n| n.tenant == tenant && n.at > since)
+                .count() as u64,
             context_items_attached: inner
                 .contexts
                 .iter()
-                .filter(|(_, _, at)| *at > since)
-                .map(|(_, n, _)| u64::from(*n))
+                .filter(|c| c.tenant == tenant && c.at > since)
+                .map(|c| u64::from(c.items))
                 .sum(),
         })
+    }
+
+    async fn create_tenant(&self, tenant: &Tenant) -> Result<()> {
+        validate_slug(&tenant.slug)?;
+        let mut inner = self.lock()?;
+        if inner.tenants.contains_key(&tenant.id) {
+            return Err(AsyncError::Storage(format!(
+                "tenant id `{}` already exists",
+                tenant.id
+            )));
+        }
+        if inner.tenants.values().any(|t| t.slug == tenant.slug) {
+            return Err(AsyncError::Storage(format!(
+                "tenant slug `{}` is already taken",
+                tenant.slug
+            )));
+        }
+        inner.tenants.insert(tenant.id.clone(), tenant.clone());
+        Ok(())
+    }
+
+    async fn get_tenant(&self, id: &str) -> Result<Option<Tenant>> {
+        Ok(self.lock()?.tenants.get(id).cloned())
+    }
+
+    async fn get_tenant_by_slug(&self, slug: &str) -> Result<Option<Tenant>> {
+        Ok(self
+            .lock()?
+            .tenants
+            .values()
+            .find(|t| t.slug == slug)
+            .cloned())
+    }
+
+    async fn list_tenants_for_user(&self, user_id: &str) -> Result<Vec<Membership>> {
+        Ok(self
+            .lock()?
+            .memberships
+            .get(user_id)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    async fn upsert_membership(&self, user_id: &str, membership: &Membership) -> Result<()> {
+        let mut inner = self.lock()?;
+        let held = inner.memberships.entry(user_id.to_string()).or_default();
+        match held.iter_mut().find(|m| m.tenant == membership.tenant) {
+            Some(existing) => *existing = membership.clone(),
+            None => held.push(membership.clone()),
+        }
+        Ok(())
+    }
+
+    async fn bind_workspace(&self, binding: &WorkspaceBinding) -> Result<()> {
+        self.lock()?.bindings.insert(
+            (binding.channel.clone(), binding.workspace.clone()),
+            binding.clone(),
+        );
+        Ok(())
+    }
+
+    async fn workspace_binding(
+        &self,
+        channel: &str,
+        workspace: &str,
+    ) -> Result<Option<WorkspaceBinding>> {
+        Ok(self
+            .lock()?
+            .bindings
+            .get(&(channel.to_string(), workspace.to_string()))
+            .cloned())
     }
 }
 
@@ -245,6 +440,120 @@ mod sqlite {
     use super::*;
     use rusqlite::Connection;
 
+    /// One table that gained a `tenant` column when tenancy arrived.
+    ///
+    /// `body` is the column list of the *current* schema, used both to create
+    /// the table fresh and to rebuild a pre-tenancy one; `legacy_columns` is
+    /// what a pre-tenancy file holds, which is exactly what gets copied across.
+    struct ScopedTable {
+        name: &'static str,
+        body: &'static str,
+        legacy_columns: &'static str,
+    }
+
+    /// Every tenant-scoped table, newest schema.
+    ///
+    /// `tenant` is part of the PRIMARY KEY wherever there was one: without it a
+    /// single global `settings.key = 'charter'` row would mean one charter for
+    /// the whole deployment, and one tenant's policy would overwrite another's.
+    const SCOPED_TABLES: &[ScopedTable] = &[
+        ScopedTable {
+            name: "events",
+            body: "tenant TEXT NOT NULL DEFAULT 'default',
+                   channel TEXT NOT NULL,
+                   conversation TEXT NOT NULL,
+                   message_id TEXT NOT NULL,
+                   thread_root TEXT,
+                   author_id TEXT NOT NULL,
+                   is_edit INTEGER NOT NULL DEFAULT 0,
+                   received_at_ms INTEGER NOT NULL",
+            legacy_columns:
+                "channel, conversation, message_id, thread_root, author_id, is_edit, received_at_ms",
+        },
+        ScopedTable {
+            name: "seen_events",
+            body: "tenant TEXT NOT NULL DEFAULT 'default',
+                   message_key TEXT NOT NULL,
+                   at_ms INTEGER NOT NULL,
+                   PRIMARY KEY (tenant, message_key)",
+            legacy_columns: "message_key, at_ms",
+        },
+        ScopedTable {
+            name: "policies",
+            body: "tenant TEXT NOT NULL DEFAULT 'default',
+                   channel TEXT NOT NULL,
+                   conversation TEXT NOT NULL,
+                   json TEXT NOT NULL,
+                   PRIMARY KEY (tenant, channel, conversation)",
+            legacy_columns: "channel, conversation, json",
+        },
+        ScopedTable {
+            name: "settings",
+            body: "tenant TEXT NOT NULL DEFAULT 'default',
+                   key TEXT NOT NULL,
+                   json TEXT NOT NULL,
+                   PRIMARY KEY (tenant, key)",
+            legacy_columns: "key, json",
+        },
+        ScopedTable {
+            name: "pending_nudges",
+            body: "tenant TEXT NOT NULL DEFAULT 'default',
+                   message_key TEXT NOT NULL,
+                   json TEXT NOT NULL,
+                   due_at_ms INTEGER NOT NULL,
+                   PRIMARY KEY (tenant, message_key)",
+            legacy_columns: "message_key, json, due_at_ms",
+        },
+        ScopedTable {
+            name: "nudges",
+            body: "tenant TEXT NOT NULL DEFAULT 'default',
+                   message_key TEXT NOT NULL,
+                   author_id TEXT NOT NULL,
+                   at_ms INTEGER NOT NULL",
+            legacy_columns: "message_key, author_id, at_ms",
+        },
+        ScopedTable {
+            name: "contexts",
+            body: "tenant TEXT NOT NULL DEFAULT 'default',
+                   message_key TEXT NOT NULL,
+                   items INTEGER NOT NULL,
+                   at_ms INTEGER NOT NULL",
+            legacy_columns: "message_key, items, at_ms",
+        },
+    ];
+
+    /// Tables that only ever existed in the tenant-aware schema.
+    const TENANCY_TABLES: &str = "CREATE TABLE IF NOT EXISTS tenants (
+            id TEXT PRIMARY KEY,
+            slug TEXT NOT NULL UNIQUE,
+            display_name TEXT NOT NULL,
+            created_at_ms INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS memberships (
+            user_id TEXT NOT NULL,
+            tenant TEXT NOT NULL,
+            tenant_name TEXT NOT NULL,
+            roles TEXT NOT NULL,
+            PRIMARY KEY (user_id, tenant)
+        );
+        CREATE TABLE IF NOT EXISTS workspace_bindings (
+            channel TEXT NOT NULL,
+            workspace TEXT NOT NULL,
+            tenant TEXT NOT NULL,
+            label TEXT NOT NULL DEFAULT '',
+            installed_at_ms INTEGER NOT NULL,
+            PRIMARY KEY (channel, workspace)
+        );
+        CREATE INDEX IF NOT EXISTS idx_bindings_tenant
+            ON workspace_bindings (tenant);";
+
+    /// Indexes over the scoped tables. Tenant leads every one of them, so a
+    /// scoped query never scans another tenant's rows.
+    const SCOPED_INDEXES: &str = "CREATE INDEX IF NOT EXISTS idx_events_thread
+            ON events (tenant, channel, conversation, author_id, received_at_ms);
+        CREATE INDEX IF NOT EXISTS idx_nudges_tenant_at ON nudges (tenant, at_ms);
+        CREATE INDEX IF NOT EXISTS idx_contexts_tenant_at ON contexts (tenant, at_ms);";
+
     /// Embedded single-file backend. Connection access is serialized behind a
     /// mutex; statements are sub-millisecond at MVP scale.
     pub struct SqliteStorage {
@@ -252,53 +561,19 @@ mod sqlite {
     }
 
     impl SqliteStorage {
+        /// Open (creating if needed) the database at `path`, migrating a
+        /// pre-tenancy file in place.
         pub fn open(path: &str) -> Result<Self> {
             let conn = Connection::open(path)
                 .map_err(|e| AsyncError::Storage(format!("open {path}: {e}")))?;
-            conn.execute_batch(
-                "PRAGMA journal_mode=WAL;
-                CREATE TABLE IF NOT EXISTS events (
-                    channel TEXT NOT NULL,
-                    conversation TEXT NOT NULL,
-                    message_id TEXT NOT NULL,
-                    thread_root TEXT,
-                    author_id TEXT NOT NULL,
-                    is_edit INTEGER NOT NULL DEFAULT 0,
-                    received_at_ms INTEGER NOT NULL
-                );
-                CREATE INDEX IF NOT EXISTS idx_events_thread
-                    ON events (channel, conversation, author_id, received_at_ms);
-                CREATE TABLE IF NOT EXISTS seen_events (
-                    message_key TEXT PRIMARY KEY,
-                    at_ms INTEGER NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS policies (
-                    channel TEXT NOT NULL,
-                    conversation TEXT NOT NULL,
-                    json TEXT NOT NULL,
-                    PRIMARY KEY (channel, conversation)
-                );
-                CREATE TABLE IF NOT EXISTS settings (
-                    key TEXT PRIMARY KEY,
-                    json TEXT NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS pending_nudges (
-                    message_key TEXT PRIMARY KEY,
-                    json TEXT NOT NULL,
-                    due_at_ms INTEGER NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS nudges (
-                    message_key TEXT NOT NULL,
-                    author_id TEXT NOT NULL,
-                    at_ms INTEGER NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS contexts (
-                    message_key TEXT NOT NULL,
-                    items INTEGER NOT NULL,
-                    at_ms INTEGER NOT NULL
-                );",
-            )
-            .map_err(|e| AsyncError::Storage(format!("migrate: {e}")))?;
+            conn.execute_batch("PRAGMA journal_mode=WAL;")
+                .map_err(|e| AsyncError::Storage(format!("pragma: {e}")))?;
+
+            // Order matters: a legacy table has to grow its `tenant` column
+            // before an index that mentions `tenant` can be created over it.
+            migrate_tenant_column(&conn)?;
+            create_schema(&conn)?;
+
             Ok(Self {
                 conn: Mutex::new(conn),
             })
@@ -311,15 +586,114 @@ mod sqlite {
         }
     }
 
+    /// Create every table and index at the current schema. Idempotent.
+    fn create_schema(conn: &Connection) -> Result<()> {
+        for table in SCOPED_TABLES {
+            let sql = format!(
+                "CREATE TABLE IF NOT EXISTS {} ({});",
+                table.name, table.body
+            );
+            conn.execute_batch(&sql)
+                .map_err(|e| AsyncError::Storage(format!("create {}: {e}", table.name)))?;
+        }
+        conn.execute_batch(TENANCY_TABLES)
+            .map_err(|e| AsyncError::Storage(format!("create tenancy tables: {e}")))?;
+        conn.execute_batch(SCOPED_INDEXES)
+            .map_err(|e| AsyncError::Storage(format!("create indexes: {e}")))?;
+        Ok(())
+    }
+
+    /// Bring a database written before tenancy up to the current schema.
+    ///
+    /// An existing self-hosted install must keep working across the upgrade, so
+    /// this rebuilds each pre-tenancy table with the `tenant` column added and
+    /// every existing row assigned to [`DEFAULT_TENANT`] — that install *is*
+    /// the default tenant. A rebuild rather than `ALTER TABLE ADD COLUMN`
+    /// because the tenant has to join the PRIMARY KEY: leaving `settings.key`
+    /// alone as the key would cap the whole deployment at one charter.
+    ///
+    /// Each table is converted in its own transaction, and a file already at
+    /// the current schema is left completely untouched.
+    fn migrate_tenant_column(conn: &Connection) -> Result<()> {
+        for table in SCOPED_TABLES {
+            if !table_exists(conn, table.name)? || column_exists(conn, table.name, "tenant")? {
+                continue;
+            }
+            let name = table.name;
+            let tmp = format!("{name}__tenant_migration");
+            let cols = table.legacy_columns;
+            let sql = format!(
+                "BEGIN;
+                 CREATE TABLE {tmp} ({body});
+                 INSERT INTO {tmp} (tenant, {cols}) SELECT '{DEFAULT_TENANT}', {cols} FROM {name};
+                 DROP TABLE {name};
+                 ALTER TABLE {tmp} RENAME TO {name};
+                 COMMIT;",
+                body = table.body,
+            );
+            conn.execute_batch(&sql).map_err(|e| {
+                AsyncError::Storage(format!("migrate {name} to the tenant-scoped schema: {e}"))
+            })?;
+            tracing::info!(
+                table = name,
+                tenant = DEFAULT_TENANT,
+                "migrated pre-tenancy table; existing rows kept in the default tenant"
+            );
+        }
+        Ok(())
+    }
+
+    fn table_exists(conn: &Connection, name: &str) -> Result<bool> {
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                rusqlite::params![name],
+                |row| row.get(0),
+            )
+            .map_err(|e| AsyncError::Storage(format!("inspect {name}: {e}")))?;
+        Ok(count > 0)
+    }
+
+    fn column_exists(conn: &Connection, table: &str, column: &str) -> Result<bool> {
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2",
+                rusqlite::params![table, column],
+                |row| row.get(0),
+            )
+            .map_err(|e| AsyncError::Storage(format!("inspect {table}.{column}: {e}")))?;
+        Ok(count > 0)
+    }
+
+    /// Read one optional string column, mapping "no rows" to `None`.
+    fn optional_text(
+        conn: &Connection,
+        sql: &str,
+        params: &[&dyn rusqlite::ToSql],
+    ) -> Result<Option<String>> {
+        conn.query_row(sql, params, |row| row.get::<_, String>(0))
+            .map(Some)
+            .or_else(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                other => Err(AsyncError::Storage(other.to_string())),
+            })
+    }
+
+    fn millis_to_utc(ms: i64) -> DateTime<Utc> {
+        DateTime::<Utc>::from_timestamp_millis(ms).unwrap_or(DateTime::<Utc>::UNIX_EPOCH)
+    }
+
     #[async_trait]
     impl Storage for SqliteStorage {
-        async fn record_event(&self, event: &InboundEvent) -> Result<()> {
+        async fn record_event(&self, tenant: &str, event: &InboundEvent) -> Result<()> {
             self.lock()?
                 .execute(
                     "INSERT INTO events
-                     (channel, conversation, message_id, thread_root, author_id, is_edit, received_at_ms)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                     (tenant, channel, conversation, message_id, thread_root, author_id, is_edit,
+                      received_at_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                     rusqlite::params![
+                        tenant,
                         event.channel,
                         event.conversation,
                         event.message_id,
@@ -333,12 +707,13 @@ mod sqlite {
             Ok(())
         }
 
-        async fn claim_event(&self, message_key: &str) -> Result<bool> {
+        async fn claim_event(&self, tenant: &str, message_key: &str) -> Result<bool> {
             let inserted = self
                 .lock()?
                 .execute(
-                    "INSERT OR IGNORE INTO seen_events (message_key, at_ms) VALUES (?1, ?2)",
-                    rusqlite::params![message_key, Utc::now().timestamp_millis()],
+                    "INSERT OR IGNORE INTO seen_events (tenant, message_key, at_ms)
+                     VALUES (?1, ?2, ?3)",
+                    rusqlite::params![tenant, message_key, Utc::now().timestamp_millis()],
                 )
                 .map_err(|e| AsyncError::Storage(e.to_string()))?;
             Ok(inserted == 1)
@@ -346,6 +721,7 @@ mod sqlite {
 
         async fn has_author_followup(
             &self,
+            tenant: &str,
             channel: &str,
             conversation: &str,
             root: &str,
@@ -356,10 +732,11 @@ mod sqlite {
                 .lock()?
                 .query_row(
                     "SELECT COUNT(*) FROM events
-                     WHERE channel = ?1 AND conversation = ?2 AND author_id = ?3
-                       AND received_at_ms > ?4
-                       AND (thread_root = ?5 OR (is_edit = 1 AND message_id = ?5))",
+                     WHERE tenant = ?1 AND channel = ?2 AND conversation = ?3 AND author_id = ?4
+                       AND received_at_ms > ?5
+                       AND (thread_root = ?6 OR (is_edit = 1 AND message_id = ?6))",
                     rusqlite::params![
+                        tenant,
                         channel,
                         conversation,
                         author_id,
@@ -374,21 +751,17 @@ mod sqlite {
 
         async fn get_policy(
             &self,
+            tenant: &str,
             channel: &str,
             conversation: &str,
         ) -> Result<Option<ChannelPolicy>> {
-            let json: Option<String> = self
-                .lock()?
-                .query_row(
-                    "SELECT json FROM policies WHERE channel = ?1 AND conversation = ?2",
-                    rusqlite::params![channel, conversation],
-                    |row| row.get(0),
-                )
-                .map(Some)
-                .or_else(|e| match e {
-                    rusqlite::Error::QueryReturnedNoRows => Ok(None),
-                    other => Err(AsyncError::Storage(other.to_string())),
-                })?;
+            let conn = self.lock()?;
+            let json = optional_text(
+                &conn,
+                "SELECT json FROM policies
+                 WHERE tenant = ?1 AND channel = ?2 AND conversation = ?3",
+                rusqlite::params![tenant, channel, conversation],
+            )?;
             match json {
                 None => Ok(None),
                 Some(j) => serde_json::from_str(&j)
@@ -399,6 +772,7 @@ mod sqlite {
 
         async fn set_policy(
             &self,
+            tenant: &str,
             channel: &str,
             conversation: &str,
             policy: &ChannelPolicy,
@@ -407,27 +781,23 @@ mod sqlite {
                 .map_err(|e| AsyncError::Storage(format!("policy encode: {e}")))?;
             self.lock()?
                 .execute(
-                    "INSERT INTO policies (channel, conversation, json) VALUES (?1, ?2, ?3)
-                     ON CONFLICT (channel, conversation) DO UPDATE SET json = excluded.json",
-                    rusqlite::params![channel, conversation, json],
+                    "INSERT INTO policies (tenant, channel, conversation, json)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT (tenant, channel, conversation)
+                        DO UPDATE SET json = excluded.json",
+                    rusqlite::params![tenant, channel, conversation, json],
                 )
                 .map_err(|e| AsyncError::Storage(e.to_string()))?;
             Ok(())
         }
 
-        async fn get_charter(&self) -> Result<Option<Charter>> {
-            let json: Option<String> = self
-                .lock()?
-                .query_row(
-                    "SELECT json FROM settings WHERE key = 'charter'",
-                    [],
-                    |row| row.get(0),
-                )
-                .map(Some)
-                .or_else(|e| match e {
-                    rusqlite::Error::QueryReturnedNoRows => Ok(None),
-                    other => Err(AsyncError::Storage(other.to_string())),
-                })?;
+        async fn get_charter(&self, tenant: &str) -> Result<Option<Charter>> {
+            let conn = self.lock()?;
+            let json = optional_text(
+                &conn,
+                "SELECT json FROM settings WHERE tenant = ?1 AND key = 'charter'",
+                rusqlite::params![tenant],
+            )?;
             match json {
                 None => Ok(None),
                 Some(j) => serde_json::from_str(&j)
@@ -436,38 +806,46 @@ mod sqlite {
             }
         }
 
-        async fn set_charter(&self, charter: &Charter) -> Result<()> {
+        async fn set_charter(&self, tenant: &str, charter: &Charter) -> Result<()> {
             let json = serde_json::to_string(charter)
                 .map_err(|e| AsyncError::Storage(format!("charter encode: {e}")))?;
             self.lock()?
                 .execute(
-                    "INSERT INTO settings (key, json) VALUES ('charter', ?1)
-                     ON CONFLICT (key) DO UPDATE SET json = excluded.json",
-                    rusqlite::params![json],
+                    "INSERT INTO settings (tenant, key, json) VALUES (?1, 'charter', ?2)
+                     ON CONFLICT (tenant, key) DO UPDATE SET json = excluded.json",
+                    rusqlite::params![tenant, json],
                 )
                 .map_err(|e| AsyncError::Storage(e.to_string()))?;
             Ok(())
         }
 
-        async fn save_pending_nudge(&self, nudge: &PendingNudge) -> Result<()> {
-            let json = serde_json::to_string(nudge)
+        async fn save_pending_nudge(&self, tenant: &str, nudge: &PendingNudge) -> Result<()> {
+            let mut stored = nudge.clone();
+            stored.tenant = tenant.to_string();
+            let json = serde_json::to_string(&stored)
                 .map_err(|e| AsyncError::Storage(format!("nudge encode: {e}")))?;
             self.lock()?
                 .execute(
-                    "INSERT INTO pending_nudges (message_key, json, due_at_ms) VALUES (?1, ?2, ?3)
-                     ON CONFLICT (message_key) DO UPDATE SET
+                    "INSERT INTO pending_nudges (tenant, message_key, json, due_at_ms)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT (tenant, message_key) DO UPDATE SET
                         json = excluded.json, due_at_ms = excluded.due_at_ms",
-                    rusqlite::params![nudge.message_key, json, nudge.due_at.timestamp_millis()],
+                    rusqlite::params![
+                        tenant,
+                        stored.message_key,
+                        json,
+                        stored.due_at.timestamp_millis()
+                    ],
                 )
                 .map_err(|e| AsyncError::Storage(e.to_string()))?;
             Ok(())
         }
 
-        async fn delete_pending_nudge(&self, message_key: &str) -> Result<()> {
+        async fn delete_pending_nudge(&self, tenant: &str, message_key: &str) -> Result<()> {
             self.lock()?
                 .execute(
-                    "DELETE FROM pending_nudges WHERE message_key = ?1",
-                    rusqlite::params![message_key],
+                    "DELETE FROM pending_nudges WHERE tenant = ?1 AND message_key = ?2",
+                    rusqlite::params![tenant, message_key],
                 )
                 .map_err(|e| AsyncError::Storage(e.to_string()))?;
             Ok(())
@@ -476,16 +854,23 @@ mod sqlite {
         async fn load_pending_nudges(&self) -> Result<Vec<PendingNudge>> {
             let conn = self.lock()?;
             let mut stmt = conn
-                .prepare("SELECT json FROM pending_nudges ORDER BY due_at_ms ASC")
+                .prepare("SELECT tenant, json FROM pending_nudges ORDER BY due_at_ms ASC")
                 .map_err(|e| AsyncError::Storage(e.to_string()))?;
             let rows = stmt
-                .query_map([], |row| row.get::<_, String>(0))
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
                 .map_err(|e| AsyncError::Storage(e.to_string()))?;
             let mut out = Vec::new();
             for row in rows {
-                let json = row.map_err(|e| AsyncError::Storage(e.to_string()))?;
-                match serde_json::from_str(&json) {
-                    Ok(n) => out.push(n),
+                let (tenant, json) = row.map_err(|e| AsyncError::Storage(e.to_string()))?;
+                match serde_json::from_str::<PendingNudge>(&json) {
+                    Ok(mut nudge) => {
+                        // The column, not the blob, is authoritative: a row
+                        // written before tenancy has no tenant in its JSON.
+                        nudge.tenant = tenant;
+                        out.push(nudge);
+                    }
                     // A row written by an older schema is dropped, not fatal:
                     // losing one nudge beats refusing to boot.
                     Err(e) => tracing::warn!(error = %e, "skipping undecodable pending nudge"),
@@ -494,41 +879,223 @@ mod sqlite {
             Ok(out)
         }
 
-        async fn record_nudge(&self, message_key: &str, author_id: &str) -> Result<()> {
+        async fn record_nudge(
+            &self,
+            tenant: &str,
+            message_key: &str,
+            author_id: &str,
+        ) -> Result<()> {
             self.lock()?
                 .execute(
-                    "INSERT INTO nudges (message_key, author_id, at_ms) VALUES (?1, ?2, ?3)",
-                    rusqlite::params![message_key, author_id, Utc::now().timestamp_millis()],
+                    "INSERT INTO nudges (tenant, message_key, author_id, at_ms)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    rusqlite::params![
+                        tenant,
+                        message_key,
+                        author_id,
+                        Utc::now().timestamp_millis()
+                    ],
                 )
                 .map_err(|e| AsyncError::Storage(e.to_string()))?;
             Ok(())
         }
 
-        async fn record_context_attached(&self, message_key: &str, items: u32) -> Result<()> {
+        async fn record_context_attached(
+            &self,
+            tenant: &str,
+            message_key: &str,
+            items: u32,
+        ) -> Result<()> {
             self.lock()?
                 .execute(
-                    "INSERT INTO contexts (message_key, items, at_ms) VALUES (?1, ?2, ?3)",
-                    rusqlite::params![message_key, items, Utc::now().timestamp_millis()],
+                    "INSERT INTO contexts (tenant, message_key, items, at_ms)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    rusqlite::params![tenant, message_key, items, Utc::now().timestamp_millis()],
                 )
                 .map_err(|e| AsyncError::Storage(e.to_string()))?;
             Ok(())
         }
 
-        async fn counters_since(&self, since: DateTime<Utc>) -> Result<DigestCounters> {
+        async fn counters_since(
+            &self,
+            tenant: &str,
+            since: DateTime<Utc>,
+        ) -> Result<DigestCounters> {
             let conn = self.lock()?;
             let ms = since.timestamp_millis();
             let q = |sql: &str| -> Result<i64> {
-                conn.query_row(sql, rusqlite::params![ms], |row| row.get(0))
+                conn.query_row(sql, rusqlite::params![tenant, ms], |row| row.get(0))
                     .map_err(|e| AsyncError::Storage(e.to_string()))
             };
             Ok(DigestCounters {
-                events_seen: q("SELECT COUNT(*) FROM events WHERE received_at_ms > ?1")? as u64,
-                nudges_sent: q("SELECT COUNT(*) FROM nudges WHERE at_ms > ?1")? as u64,
+                events_seen: q(
+                    "SELECT COUNT(*) FROM events WHERE tenant = ?1 AND received_at_ms > ?2",
+                )? as u64,
+                nudges_sent: q("SELECT COUNT(*) FROM nudges WHERE tenant = ?1 AND at_ms > ?2")?
+                    as u64,
                 context_items_attached: q(
-                    "SELECT COALESCE(SUM(items), 0) FROM contexts WHERE at_ms > ?1",
+                    "SELECT COALESCE(SUM(items), 0) FROM contexts WHERE tenant = ?1 AND at_ms > ?2",
                 )? as u64,
             })
         }
+
+        async fn create_tenant(&self, tenant: &Tenant) -> Result<()> {
+            validate_slug(&tenant.slug)?;
+            self.lock()?
+                .execute(
+                    "INSERT INTO tenants (id, slug, display_name, created_at_ms)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    rusqlite::params![
+                        tenant.id,
+                        tenant.slug,
+                        tenant.display_name,
+                        tenant.created_at.timestamp_millis(),
+                    ],
+                )
+                .map_err(|e| match e {
+                    rusqlite::Error::SqliteFailure(inner, _)
+                        if inner.code == rusqlite::ErrorCode::ConstraintViolation =>
+                    {
+                        AsyncError::Storage(format!(
+                            "tenant `{}` (slug `{}`) already exists",
+                            tenant.id, tenant.slug
+                        ))
+                    }
+                    other => AsyncError::Storage(other.to_string()),
+                })?;
+            Ok(())
+        }
+
+        async fn get_tenant(&self, id: &str) -> Result<Option<Tenant>> {
+            let conn = self.lock()?;
+            read_tenant(
+                &conn,
+                "SELECT id, slug, display_name, created_at_ms FROM tenants WHERE id = ?1",
+                id,
+            )
+        }
+
+        async fn get_tenant_by_slug(&self, slug: &str) -> Result<Option<Tenant>> {
+            let conn = self.lock()?;
+            read_tenant(
+                &conn,
+                "SELECT id, slug, display_name, created_at_ms FROM tenants WHERE slug = ?1",
+                slug,
+            )
+        }
+
+        async fn list_tenants_for_user(&self, user_id: &str) -> Result<Vec<Membership>> {
+            let conn = self.lock()?;
+            let mut stmt = conn
+                .prepare(
+                    "SELECT tenant, tenant_name, roles FROM memberships
+                     WHERE user_id = ?1 ORDER BY tenant ASC",
+                )
+                .map_err(|e| AsyncError::Storage(e.to_string()))?;
+            let rows = stmt
+                .query_map(rusqlite::params![user_id], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                })
+                .map_err(|e| AsyncError::Storage(e.to_string()))?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (tenant, tenant_name, roles) =
+                    row.map_err(|e| AsyncError::Storage(e.to_string()))?;
+                let roles = serde_json::from_str(&roles)
+                    .map_err(|e| AsyncError::Storage(format!("roles decode: {e}")))?;
+                out.push(Membership {
+                    tenant,
+                    tenant_name,
+                    roles,
+                });
+            }
+            Ok(out)
+        }
+
+        async fn upsert_membership(&self, user_id: &str, membership: &Membership) -> Result<()> {
+            let roles = serde_json::to_string(&membership.roles)
+                .map_err(|e| AsyncError::Storage(format!("roles encode: {e}")))?;
+            self.lock()?
+                .execute(
+                    "INSERT INTO memberships (user_id, tenant, tenant_name, roles)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT (user_id, tenant) DO UPDATE SET
+                        tenant_name = excluded.tenant_name, roles = excluded.roles",
+                    rusqlite::params![user_id, membership.tenant, membership.tenant_name, roles],
+                )
+                .map_err(|e| AsyncError::Storage(e.to_string()))?;
+            Ok(())
+        }
+
+        async fn bind_workspace(&self, binding: &WorkspaceBinding) -> Result<()> {
+            self.lock()?
+                .execute(
+                    "INSERT INTO workspace_bindings
+                     (channel, workspace, tenant, label, installed_at_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT (channel, workspace) DO UPDATE SET
+                        tenant = excluded.tenant,
+                        label = excluded.label,
+                        installed_at_ms = excluded.installed_at_ms",
+                    rusqlite::params![
+                        binding.channel,
+                        binding.workspace,
+                        binding.tenant,
+                        binding.label,
+                        binding.installed_at.timestamp_millis(),
+                    ],
+                )
+                .map_err(|e| AsyncError::Storage(e.to_string()))?;
+            Ok(())
+        }
+
+        async fn workspace_binding(
+            &self,
+            channel: &str,
+            workspace: &str,
+        ) -> Result<Option<WorkspaceBinding>> {
+            self.lock()?
+                .query_row(
+                    "SELECT channel, workspace, tenant, label, installed_at_ms
+                     FROM workspace_bindings WHERE channel = ?1 AND workspace = ?2",
+                    rusqlite::params![channel, workspace],
+                    |row| {
+                        Ok(WorkspaceBinding {
+                            channel: row.get(0)?,
+                            workspace: row.get(1)?,
+                            tenant: row.get(2)?,
+                            label: row.get(3)?,
+                            installed_at: millis_to_utc(row.get(4)?),
+                        })
+                    },
+                )
+                .map(Some)
+                .or_else(|e| match e {
+                    rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                    other => Err(AsyncError::Storage(other.to_string())),
+                })
+        }
+    }
+
+    /// Shared body of [`Storage::get_tenant`] and [`Storage::get_tenant_by_slug`].
+    fn read_tenant(conn: &Connection, sql: &str, key: &str) -> Result<Option<Tenant>> {
+        conn.query_row(sql, rusqlite::params![key], |row| {
+            Ok(Tenant {
+                id: row.get(0)?,
+                slug: row.get(1)?,
+                display_name: row.get(2)?,
+                created_at: millis_to_utc(row.get(3)?),
+            })
+        })
+        .map(Some)
+        .or_else(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => Ok(None),
+            other => Err(AsyncError::Storage(other.to_string())),
+        })
     }
 }
 
@@ -538,20 +1105,12 @@ pub use sqlite::SqliteStorage;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::Role;
 
-    #[tokio::test]
-    async fn claim_event_is_idempotent() {
-        let s = MemoryStorage::new();
-        assert!(s.claim_event("slack:C1:1.1").await.unwrap());
-        assert!(!s.claim_event("slack:C1:1.1").await.unwrap());
-        assert!(s.claim_event("slack:C1:2.2").await.unwrap());
-    }
-
-    #[tokio::test]
-    async fn pending_nudges_roundtrip() {
-        let s = MemoryStorage::new();
-        let n = PendingNudge {
-            message_key: "slack:C1:1.1".into(),
+    fn nudge(tenant: &str, key: &str) -> PendingNudge {
+        PendingNudge {
+            tenant: tenant.into(),
+            message_key: key.into(),
             channel: "slack".into(),
             workspace: "T1".into(),
             conversation: "C1".into(),
@@ -559,23 +1118,487 @@ mod tests {
             author_id: "U1".into(),
             text: "I finished the PR".into(),
             reasons: vec!["no link".into()],
-            scheduled_at: Utc::now(),
-            due_at: Utc::now(),
-        };
-        s.save_pending_nudge(&n).await.unwrap();
-        assert_eq!(s.load_pending_nudges().await.unwrap(), vec![n.clone()]);
-        s.delete_pending_nudge(&n.message_key).await.unwrap();
-        assert!(s.load_pending_nudges().await.unwrap().is_empty());
+            scheduled_at: DateTime::<Utc>::UNIX_EPOCH,
+            due_at: DateTime::<Utc>::UNIX_EPOCH,
+        }
+    }
+
+    fn charter_of(rule: &str) -> Charter {
+        Charter {
+            rules: vec![rule.to_string()],
+        }
+    }
+
+    #[tokio::test]
+    async fn claim_event_is_idempotent() {
+        let s = MemoryStorage::new();
+        assert!(s.claim_event(DEFAULT_TENANT, "slack:C1:1.1").await.unwrap());
+        assert!(!s.claim_event(DEFAULT_TENANT, "slack:C1:1.1").await.unwrap());
+        assert!(s.claim_event(DEFAULT_TENANT, "slack:C1:2.2").await.unwrap());
+    }
+
+    /// The same platform message id in two tenants is two different messages,
+    /// so one tenant's dedupe must never swallow another tenant's event.
+    #[tokio::test]
+    async fn claim_event_is_scoped_to_its_tenant() {
+        let s = MemoryStorage::new();
+        assert!(s.claim_event("acme", "slack:C1:1.1").await.unwrap());
+        assert!(s.claim_event("globex", "slack:C1:1.1").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn pending_nudges_roundtrip_with_their_tenant() {
+        let s = MemoryStorage::new();
+        let acme = nudge("acme", "slack:C1:1.1");
+        let globex = nudge("globex", "slack:C1:1.1");
+        s.save_pending_nudge("acme", &acme).await.unwrap();
+        s.save_pending_nudge("globex", &globex).await.unwrap();
+
+        // Restore is global on purpose — boot has no principal to scope by —
+        // and each nudge knows which tenant to fire in.
+        let mut restored = s.load_pending_nudges().await.unwrap();
+        restored.sort_by(|a, b| a.tenant.cmp(&b.tenant));
+        assert_eq!(restored, vec![acme.clone(), globex.clone()]);
+
+        // Deleting one tenant's nudge leaves the other's armed.
+        s.delete_pending_nudge("acme", &acme.message_key)
+            .await
+            .unwrap();
+        assert_eq!(s.load_pending_nudges().await.unwrap(), vec![globex]);
     }
 
     #[tokio::test]
     async fn charter_override_roundtrips() {
         let s = MemoryStorage::new();
-        assert!(s.get_charter().await.unwrap().is_none());
-        let c = Charter {
-            rules: vec!["Always link the ticket.".into()],
+        assert!(s.get_charter(DEFAULT_TENANT).await.unwrap().is_none());
+        let c = charter_of("Always link the ticket.");
+        s.set_charter(DEFAULT_TENANT, &c).await.unwrap();
+        assert_eq!(s.get_charter(DEFAULT_TENANT).await.unwrap(), Some(c));
+    }
+
+    /// **The isolation test.** Two tenants write to the same channel and the
+    /// same conversation id; neither may read a single field of the other's.
+    /// This is the guarantee that makes open sign-up safe, so it is asserted
+    /// against every backend rather than assumed from the schema.
+    async fn assert_tenants_cannot_see_each_other(s: &dyn Storage) {
+        let acme_policy = ChannelPolicy {
+            nudge_delay_secs: 111,
+            ..ChannelPolicy::default()
         };
-        s.set_charter(&c).await.unwrap();
-        assert_eq!(s.get_charter().await.unwrap(), Some(c));
+        let globex_policy = ChannelPolicy {
+            nudge_delay_secs: 222,
+            ..ChannelPolicy::default()
+        };
+        s.set_policy("acme", "slack", "C1", &acme_policy)
+            .await
+            .unwrap();
+        s.set_policy("globex", "slack", "C1", &globex_policy)
+            .await
+            .unwrap();
+        s.set_charter("acme", &charter_of("Acme: link the ticket."))
+            .await
+            .unwrap();
+        s.set_charter("globex", &charter_of("Globex: state the deadline."))
+            .await
+            .unwrap();
+
+        // Each tenant reads back its own row, not the one written last.
+        assert_eq!(
+            s.get_policy("acme", "slack", "C1").await.unwrap(),
+            Some(acme_policy)
+        );
+        assert_eq!(
+            s.get_policy("globex", "slack", "C1").await.unwrap(),
+            Some(globex_policy)
+        );
+        assert_eq!(
+            s.get_charter("acme").await.unwrap(),
+            Some(charter_of("Acme: link the ticket."))
+        );
+        assert_eq!(
+            s.get_charter("globex").await.unwrap(),
+            Some(charter_of("Globex: state the deadline."))
+        );
+
+        // A tenant nobody wrote for sees nothing at all — a fresh sign-up
+        // lands in an empty tenant rather than in someone else's settings.
+        assert_eq!(s.get_policy("stranger", "slack", "C1").await.unwrap(), None);
+        assert_eq!(s.get_charter("stranger").await.unwrap(), None);
+
+        // Digest counters are per tenant too.
+        s.record_context_attached("acme", "slack:C1:1.1", 3)
+            .await
+            .unwrap();
+        s.record_nudge("acme", "slack:C1:1.1", "U1").await.unwrap();
+        let since = DateTime::<Utc>::UNIX_EPOCH;
+        let acme_counts = s.counters_since("acme", since).await.unwrap();
+        assert_eq!(acme_counts.nudges_sent, 1);
+        assert_eq!(acme_counts.context_items_attached, 3);
+        let globex_counts = s.counters_since("globex", since).await.unwrap();
+        assert_eq!(globex_counts.nudges_sent, 0);
+        assert_eq!(globex_counts.context_items_attached, 0);
+    }
+
+    #[tokio::test]
+    async fn memory_keeps_two_tenants_apart() {
+        assert_tenants_cannot_see_each_other(&MemoryStorage::new()).await;
+    }
+
+    #[tokio::test]
+    async fn tenant_records_and_memberships_roundtrip() {
+        let s = MemoryStorage::new();
+        let acme = Tenant {
+            id: "t-acme".into(),
+            slug: "acme".into(),
+            display_name: "Acme Corp".into(),
+            created_at: DateTime::<Utc>::UNIX_EPOCH,
+        };
+        s.create_tenant(&acme).await.unwrap();
+        assert_eq!(s.get_tenant("t-acme").await.unwrap(), Some(acme.clone()));
+        assert_eq!(s.get_tenant_by_slug("acme").await.unwrap(), Some(acme));
+        assert_eq!(s.get_tenant("t-nope").await.unwrap(), None);
+
+        // A duplicate id or slug is refused rather than silently overwriting.
+        assert!(s
+            .create_tenant(&Tenant {
+                id: "t-acme".into(),
+                slug: "other".into(),
+                display_name: "Impostor".into(),
+                created_at: DateTime::<Utc>::UNIX_EPOCH,
+            })
+            .await
+            .is_err());
+        assert!(s
+            .create_tenant(&Tenant {
+                id: "t-other".into(),
+                slug: "acme".into(),
+                display_name: "Impostor".into(),
+                created_at: DateTime::<Utc>::UNIX_EPOCH,
+            })
+            .await
+            .is_err());
+
+        // A slug that would be ambiguous in a URL never reaches the database.
+        assert!(s
+            .create_tenant(&Tenant {
+                id: "t-bad".into(),
+                slug: "Not A Slug".into(),
+                display_name: "Bad".into(),
+                created_at: DateTime::<Utc>::UNIX_EPOCH,
+            })
+            .await
+            .is_err());
+
+        assert!(s.list_tenants_for_user("u1").await.unwrap().is_empty());
+        s.upsert_membership("u1", &Membership::new("t-acme", vec![Role::Viewer]))
+            .await
+            .unwrap();
+        s.upsert_membership("u1", &Membership::new("t-acme", vec![Role::Operator]))
+            .await
+            .unwrap();
+        let held = s.list_tenants_for_user("u1").await.unwrap();
+        assert_eq!(held.len(), 1, "upsert must replace, not duplicate");
+        assert_eq!(held[0].roles, vec![Role::Operator]);
+        assert!(s.list_tenants_for_user("u2").await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_unbound_workspace_has_no_binding() {
+        let s = MemoryStorage::new();
+        assert!(s.workspace_binding("slack", "T1").await.unwrap().is_none());
+
+        let binding = WorkspaceBinding {
+            channel: "slack".into(),
+            workspace: "T1".into(),
+            tenant: "t-acme".into(),
+            label: "Acme".into(),
+            installed_at: DateTime::<Utc>::UNIX_EPOCH,
+        };
+        s.bind_workspace(&binding).await.unwrap();
+        assert_eq!(
+            s.workspace_binding("slack", "T1").await.unwrap(),
+            Some(binding)
+        );
+        // Bindings are per channel: the same id on another platform is not it.
+        assert!(s
+            .workspace_binding("discord", "T1")
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    // ── SQLite-specific ───────────────────────────────────────────────────
+
+    #[cfg(feature = "sqlite")]
+    mod sqlite_tests {
+        use super::*;
+
+        /// A unique scratch path, so parallel tests never share a file.
+        struct TempDb(std::path::PathBuf);
+
+        impl TempDb {
+            fn new(label: &str) -> Self {
+                let mut path = std::env::temp_dir();
+                path.push(format!(
+                    "ever-async-{label}-{}.db",
+                    uuid::Uuid::new_v4().simple()
+                ));
+                Self(path)
+            }
+
+            fn path(&self) -> String {
+                self.0.to_string_lossy().into_owned()
+            }
+        }
+
+        impl Drop for TempDb {
+            fn drop(&mut self) {
+                // Best effort: a leftover file in the temp dir is harmless, and
+                // panicking in a destructor would mask the real failure.
+                let _ = std::fs::remove_file(&self.0);
+                for suffix in ["-wal", "-shm"] {
+                    let mut side = self.0.clone();
+                    side.as_mut_os_string().push(suffix);
+                    let _ = std::fs::remove_file(&side);
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn sqlite_keeps_two_tenants_apart() {
+            let db = TempDb::new("isolation");
+            let s = SqliteStorage::open(&db.path()).unwrap();
+            assert_tenants_cannot_see_each_other(&s).await;
+        }
+
+        #[tokio::test]
+        async fn sqlite_pending_nudges_roundtrip_with_their_tenant() {
+            let db = TempDb::new("nudges");
+            let s = SqliteStorage::open(&db.path()).unwrap();
+            let acme = nudge("acme", "slack:C1:1.1");
+            let globex = nudge("globex", "slack:C1:1.1");
+            s.save_pending_nudge("acme", &acme).await.unwrap();
+            s.save_pending_nudge("globex", &globex).await.unwrap();
+
+            let mut restored = s.load_pending_nudges().await.unwrap();
+            restored.sort_by(|a, b| a.tenant.cmp(&b.tenant));
+            assert_eq!(restored, vec![acme.clone(), globex.clone()]);
+
+            s.delete_pending_nudge("acme", &acme.message_key)
+                .await
+                .unwrap();
+            assert_eq!(s.load_pending_nudges().await.unwrap(), vec![globex]);
+        }
+
+        #[tokio::test]
+        async fn sqlite_tenant_tables_roundtrip() {
+            let db = TempDb::new("tenants");
+            let s = SqliteStorage::open(&db.path()).unwrap();
+            let acme = Tenant {
+                id: "t-acme".into(),
+                slug: "acme".into(),
+                display_name: "Acme Corp".into(),
+                created_at: DateTime::<Utc>::UNIX_EPOCH,
+            };
+            s.create_tenant(&acme).await.unwrap();
+            assert_eq!(s.get_tenant("t-acme").await.unwrap(), Some(acme.clone()));
+            assert_eq!(s.get_tenant_by_slug("acme").await.unwrap(), Some(acme));
+            assert!(s
+                .create_tenant(&Tenant {
+                    id: "t-acme".into(),
+                    slug: "acme2".into(),
+                    display_name: "Dup".into(),
+                    created_at: DateTime::<Utc>::UNIX_EPOCH,
+                })
+                .await
+                .is_err());
+
+            s.upsert_membership("u1", &Membership::new("t-acme", vec![Role::Viewer]))
+                .await
+                .unwrap();
+            s.upsert_membership("u1", &Membership::new("t-acme", vec![Role::Board]))
+                .await
+                .unwrap();
+            let held = s.list_tenants_for_user("u1").await.unwrap();
+            assert_eq!(held.len(), 1);
+            assert_eq!(held[0].roles, vec![Role::Board]);
+
+            let binding = WorkspaceBinding {
+                channel: "slack".into(),
+                workspace: "T1".into(),
+                tenant: "t-acme".into(),
+                label: "Acme".into(),
+                installed_at: DateTime::<Utc>::UNIX_EPOCH,
+            };
+            s.bind_workspace(&binding).await.unwrap();
+            assert_eq!(
+                s.workspace_binding("slack", "T1").await.unwrap(),
+                Some(binding)
+            );
+            assert!(s.workspace_binding("slack", "T2").await.unwrap().is_none());
+        }
+
+        /// The pre-tenancy schema, byte for byte as shipped before this change.
+        const LEGACY_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS events (
+                channel TEXT NOT NULL,
+                conversation TEXT NOT NULL,
+                message_id TEXT NOT NULL,
+                thread_root TEXT,
+                author_id TEXT NOT NULL,
+                is_edit INTEGER NOT NULL DEFAULT 0,
+                received_at_ms INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_events_thread
+                ON events (channel, conversation, author_id, received_at_ms);
+            CREATE TABLE IF NOT EXISTS seen_events (
+                message_key TEXT PRIMARY KEY,
+                at_ms INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS policies (
+                channel TEXT NOT NULL,
+                conversation TEXT NOT NULL,
+                json TEXT NOT NULL,
+                PRIMARY KEY (channel, conversation)
+            );
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                json TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS pending_nudges (
+                message_key TEXT PRIMARY KEY,
+                json TEXT NOT NULL,
+                due_at_ms INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS nudges (
+                message_key TEXT NOT NULL,
+                author_id TEXT NOT NULL,
+                at_ms INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS contexts (
+                message_key TEXT NOT NULL,
+                items INTEGER NOT NULL,
+                at_ms INTEGER NOT NULL
+            );";
+
+        /// An existing self-hosted database must survive the upgrade with its
+        /// data intact and land, in one piece, in the default tenant.
+        #[tokio::test]
+        async fn sqlite_migrates_an_old_schema_file_in_place() {
+            let db = TempDb::new("migration");
+
+            // ── Write a database in the pre-tenancy shape ────────────────
+            {
+                let conn = rusqlite::Connection::open(db.path()).unwrap();
+                conn.execute_batch(LEGACY_SCHEMA).unwrap();
+                conn.execute(
+                    "INSERT INTO settings (key, json) VALUES ('charter', ?1)",
+                    rusqlite::params![serde_json::to_string(&charter_of("Old rule.")).unwrap()],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO policies (channel, conversation, json) VALUES ('slack', 'C1', ?1)",
+                    rusqlite::params![serde_json::to_string(&ChannelPolicy {
+                        nudge_delay_secs: 99,
+                        ..ChannelPolicy::default()
+                    })
+                    .unwrap()],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO seen_events (message_key, at_ms) VALUES ('slack:C1:1.1', 1)",
+                    [],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO nudges (message_key, author_id, at_ms) VALUES ('slack:C1:1.1', 'U1', 1)",
+                    [],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO contexts (message_key, items, at_ms) VALUES ('slack:C1:1.1', 2, 1)",
+                    [],
+                )
+                .unwrap();
+                // A nudge blob with no `tenant` key, exactly as an older build
+                // would have serialized it.
+                let legacy_json = serde_json::json!({
+                    "message_key": "slack:C1:1.1",
+                    "channel": "slack",
+                    "workspace": "T1",
+                    "conversation": "C1",
+                    "message_id": "1.1",
+                    "author_id": "U1",
+                    "text": "I finished the PR",
+                    "reasons": ["no link"],
+                    "scheduled_at": "1970-01-01T00:00:00Z",
+                    "due_at": "1970-01-01T00:00:00Z",
+                })
+                .to_string();
+                conn.execute(
+                    "INSERT INTO pending_nudges (message_key, json, due_at_ms)
+                     VALUES ('slack:C1:1.1', ?1, 0)",
+                    rusqlite::params![legacy_json],
+                )
+                .unwrap();
+            }
+
+            // ── Open it with the current code ────────────────────────────
+            let s = SqliteStorage::open(&db.path()).unwrap();
+
+            // Everything the self-hosted install had is still there, in the
+            // implicit single tenant it has always effectively been in.
+            assert_eq!(
+                s.get_charter(DEFAULT_TENANT).await.unwrap(),
+                Some(charter_of("Old rule."))
+            );
+            assert_eq!(
+                s.get_policy(DEFAULT_TENANT, "slack", "C1")
+                    .await
+                    .unwrap()
+                    .map(|p| p.nudge_delay_secs),
+                Some(99)
+            );
+            // The claim survived, so a redelivery of an old message is still
+            // recognised as a duplicate rather than nudging twice.
+            assert!(!s.claim_event(DEFAULT_TENANT, "slack:C1:1.1").await.unwrap());
+            let counters = s
+                .counters_since(DEFAULT_TENANT, DateTime::<Utc>::UNIX_EPOCH)
+                .await
+                .unwrap();
+            assert_eq!(counters.nudges_sent, 1);
+            assert_eq!(counters.context_items_attached, 2);
+
+            let restored = s.load_pending_nudges().await.unwrap();
+            assert_eq!(restored.len(), 1);
+            assert_eq!(restored[0].tenant, DEFAULT_TENANT);
+            assert_eq!(restored[0].message_key, "slack:C1:1.1");
+
+            // And the file is now genuinely multi-tenant: a second tenant can
+            // hold its own charter alongside the migrated one.
+            s.set_charter("acme", &charter_of("Acme rule."))
+                .await
+                .unwrap();
+            assert_eq!(
+                s.get_charter(DEFAULT_TENANT).await.unwrap(),
+                Some(charter_of("Old rule."))
+            );
+            assert_eq!(
+                s.get_charter("acme").await.unwrap(),
+                Some(charter_of("Acme rule."))
+            );
+
+            // Re-opening an already-migrated file is a no-op, not a second
+            // rebuild that would drop the rows.
+            drop(s);
+            let s = SqliteStorage::open(&db.path()).unwrap();
+            assert_eq!(
+                s.get_charter(DEFAULT_TENANT).await.unwrap(),
+                Some(charter_of("Old rule."))
+            );
+            assert_eq!(
+                s.get_charter("acme").await.unwrap(),
+                Some(charter_of("Acme rule."))
+            );
+        }
     }
 }

@@ -1,0 +1,31 @@
+[package]
+name = "ever-async-auth-oauth"
+description = "Ever Async auth provider: OAuth 2.0 / OpenID Connect single sign-on — Slack, Discord, GitHub and Google."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+ever-async-core = { workspace = true }
+async-trait = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+chrono = { workspace = true }
+dashmap = { workspace = true }
+rand = { workspace = true }
+subtle = { workspace = true }
+urlencoding = { workspace = true }
+base64 = { workspace = true }
+# PKCE `S256` is *defined* as base64url(SHA-256(verifier)); there is no way to
+# build the challenge without a SHA-256, so this is a hard requirement of the
+# feature rather than a convenience.
+sha2 = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }

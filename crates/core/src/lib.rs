@@ -28,6 +28,7 @@ pub mod refs;
 pub mod registry;
 pub mod scheduler;
 pub mod storage;
+pub mod tenant;
 
 // Flat re-exports: plugins and binaries import from the crate root.
 pub use action::{
@@ -60,6 +61,7 @@ pub use scheduler::NudgeScheduler;
 #[cfg(feature = "sqlite")]
 pub use storage::SqliteStorage;
 pub use storage::{MemoryStorage, PendingNudge, Storage};
+pub use tenant::{validate_slug, Membership, Tenant, WorkspaceBinding, DEFAULT_TENANT};
 
 // Re-export foundational deps so plugins need only `ever-async-core`.
 pub use async_trait::async_trait;

@@ -1,0 +1,24 @@
+[package]
+name = "ever-async-storage-postgres"
+description = "Ever Async storage backend: Postgres over a deadpool connection pool — the tenant-scoped Storage trait for SaaS and multi-replica self-hosting."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+ever-async-core = { workspace = true }
+async-trait = { workspace = true }
+tokio-postgres = { workspace = true }
+deadpool-postgres = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }
+uuid = { workspace = true }

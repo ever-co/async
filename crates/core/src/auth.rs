@@ -99,24 +99,79 @@ impl std::str::FromStr for Role {
     }
 }
 
-/// A verified caller.
+/// A verified caller, always acting inside exactly one tenant.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Principal {
     pub user_id: String,
+    /// The tenant this principal is acting in **right now**. Every scoped
+    /// query derives from this field and never from anything the client sent:
+    /// a client-supplied tenant id would let any caller read another tenant's
+    /// rows just by asking.
+    #[serde(default = "default_tenant_id")]
+    pub tenant: String,
+    /// Roles held *in the active tenant*.
     pub roles: Vec<Role>,
-    /// Which chat workspaces this principal may act on. **Empty means all** —
-    /// the same wildcard convention ever-os uses for a board principal.
+    /// Every tenant this principal may switch to. One entry is the common
+    /// case; more than one means the dashboard shows a switcher.
+    #[serde(default)]
+    pub memberships: Vec<crate::tenant::Membership>,
+    /// Which chat workspaces this principal may act on within the tenant.
+    /// **Empty means all** — the same wildcard convention ever-os uses.
     #[serde(default)]
     pub workspaces: Vec<String>,
 }
 
+fn default_tenant_id() -> String {
+    crate::tenant::DEFAULT_TENANT.to_string()
+}
+
 impl Principal {
+    /// A principal in the implicit single tenant — the self-hosted shape.
     pub fn new(user_id: impl Into<String>, roles: Vec<Role>) -> Self {
         Self {
             user_id: user_id.into(),
+            tenant: default_tenant_id(),
             roles,
+            memberships: Vec::new(),
             workspaces: Vec::new(),
         }
+    }
+
+    /// A principal scoped to a specific tenant.
+    pub fn in_tenant(
+        user_id: impl Into<String>,
+        tenant: impl Into<String>,
+        roles: Vec<Role>,
+    ) -> Self {
+        Self {
+            user_id: user_id.into(),
+            tenant: tenant.into(),
+            roles,
+            memberships: Vec::new(),
+            workspaces: Vec::new(),
+        }
+    }
+
+    pub fn with_memberships(mut self, memberships: Vec<crate::tenant::Membership>) -> Self {
+        self.memberships = memberships;
+        self
+    }
+
+    /// May this principal switch into `tenant`? Switching re-issues the
+    /// session; it is never taken from a request parameter.
+    pub fn may_act_in(&self, tenant: &str) -> bool {
+        self.tenant == tenant || self.memberships.iter().any(|m| m.tenant == tenant)
+    }
+
+    /// Roles held in `tenant`, if any.
+    pub fn roles_in(&self, tenant: &str) -> Option<Vec<Role>> {
+        if self.tenant == tenant {
+            return Some(self.roles.clone());
+        }
+        self.memberships
+            .iter()
+            .find(|m| m.tenant == tenant)
+            .map(|m| m.roles.clone())
     }
 
     /// The implicit principal when `mode = "local_trusted"`.
@@ -290,12 +345,33 @@ mod tests {
         let board = Principal::local_trusted();
         assert!(board.can_access_workspace("T123"));
         let scoped = Principal {
-            user_id: "u".into(),
-            roles: vec![Role::Operator],
             workspaces: vec!["T1".into()],
+            ..Principal::new("u", vec![Role::Operator])
         };
         assert!(scoped.can_access_workspace("T1"));
         assert!(!scoped.can_access_workspace("T2"));
+    }
+
+    #[test]
+    fn a_principal_defaults_to_the_implicit_tenant() {
+        // Self-hosting is a tenant count of one, not a special case.
+        assert_eq!(
+            Principal::local_trusted().tenant,
+            crate::tenant::DEFAULT_TENANT
+        );
+    }
+
+    #[test]
+    fn switching_is_limited_to_tenants_the_principal_belongs_to() {
+        let p = Principal::in_tenant("u", "acme", vec![Role::Operator]).with_memberships(vec![
+            crate::tenant::Membership::new("acme", vec![Role::Operator]),
+            crate::tenant::Membership::new("globex", vec![Role::Viewer]),
+        ]);
+        assert!(p.may_act_in("acme"));
+        assert!(p.may_act_in("globex"));
+        assert!(!p.may_act_in("someone-elses-tenant"));
+        assert_eq!(p.roles_in("globex"), Some(vec![Role::Viewer]));
+        assert_eq!(p.roles_in("nope"), None);
     }
 
     #[test]

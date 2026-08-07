@@ -293,6 +293,7 @@ mod tests {
 
     fn event(text: &str) -> InboundEvent {
         InboundEvent {
+            tenant: ever_async_core::DEFAULT_TENANT.into(),
             channel: "slack".into(),
             workspace: "T1".into(),
             conversation: "C1".into(),

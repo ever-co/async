@@ -251,6 +251,7 @@ mod tests {
     /// A top-level human message, enough for the pipeline to count an event.
     fn test_event() -> InboundEvent {
         InboundEvent {
+            tenant: ever_async_core::DEFAULT_TENANT.into(),
             channel: "slack".into(),
             workspace: "T1".into(),
             conversation: "C1".into(),

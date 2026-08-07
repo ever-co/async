@@ -6,6 +6,11 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+/// Serde default for a payload written before events carried a tenant.
+fn default_tenant() -> String {
+    crate::tenant::DEFAULT_TENANT.to_string()
+}
+
 /// Identifies a user on a specific channel platform.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserRef {
@@ -23,6 +28,16 @@ pub struct UserRef {
 /// A normalized message event produced by a channel plugin.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InboundEvent {
+    /// The tenant this message belongs to.
+    ///
+    /// A channel plugin cannot know it — a webhook carries a workspace id, not
+    /// a customer — so the pipeline resolves it once per event from the
+    /// [`crate::tenant::WorkspaceBinding`] and writes it here before any
+    /// storage call. It defaults to [`crate::tenant::DEFAULT_TENANT`] so a
+    /// payload that omits it (every self-hosted one, and every plugin written
+    /// before tenancy) lands in the implicit single tenant.
+    #[serde(default = "default_tenant")]
+    pub tenant: String,
     /// Registry id of the channel plugin that produced this ("slack", ...).
     pub channel: String,
     /// Platform workspace/tenant (Slack team id, Discord guild id, ...).

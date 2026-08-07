@@ -227,6 +227,17 @@ pub(crate) fn forbidden() -> Response {
 pub(crate) struct Caller(pub(crate) Principal);
 
 impl Caller {
+    /// The tenant every scoped query in this request must use.
+    ///
+    /// Read from the verified [`Principal`] and **never** from a path segment,
+    /// query parameter, header or body field: a client-supplied tenant id is
+    /// an authorization bug, because any caller could then simply ask for
+    /// someone else's rows. With authentication off this is the implicit
+    /// single tenant, so a self-hosted install sees no tenancy at all.
+    pub(crate) fn tenant(&self) -> &str {
+        &self.0.tenant
+    }
+
     /// The finished 403 this caller gets for `action`, or `None` when it may
     /// proceed — so gating a handler is one
     /// `if let Some(refusal) = ... { return refusal; }`.

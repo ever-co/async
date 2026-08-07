@@ -175,6 +175,7 @@ mod tests {
 
     fn event() -> InboundEvent {
         InboundEvent {
+            tenant: crate::tenant::DEFAULT_TENANT.into(),
             channel: "test".into(),
             workspace: "w".into(),
             conversation: "c".into(),

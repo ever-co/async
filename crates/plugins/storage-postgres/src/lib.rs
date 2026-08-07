@@ -1,0 +1,656 @@
+//! # ever-async-storage-postgres
+//!
+//! A Postgres implementation of [`Storage`], for SaaS mode and for any
+//! self-hosted install that wants more than one replica.
+//!
+//! ```toml
+//! [storage]
+//! driver  = "postgres"
+//! url_env = "EVERASYNC_DATABASE_URL"   # the URL lives in the environment
+//! ```
+//!
+//! ## Why this backend exists
+//!
+//! SQLite stays the default, and for one company its single writer is a feature:
+//! webhook de-duplication and `/async off` are trivially consistent. It cannot,
+//! however, back two replicas — each would hold its own file, and each would
+//! think it was the first to see a retried Slack event, so the same person would
+//! be nudged twice. Postgres is what makes the deployment horizontal.
+//!
+//! That difference shapes the code. **This backend genuinely runs concurrently**,
+//! so anything that reads state and then acts on it is a race. The idempotency
+//! gate is therefore a single `INSERT ... ON CONFLICT DO NOTHING` whose row count
+//! *is* the answer — see [`PostgresStorage::claim_event`] — never a `SELECT`
+//! followed by an `INSERT`. Schema creation takes an advisory lock for the same
+//! reason: replicas boot together.
+//!
+//! ## Isolation
+//!
+//! Every scoped method takes `tenant` first and every scoped statement filters
+//! on it — see [`sql`] and the tests there. Callers derive that argument from an
+//! authenticated principal or a workspace binding; nothing in this crate reads a
+//! tenant from anything a client could send.
+//!
+//! ## Single tenant is not a special case
+//!
+//! A self-hosted install pointed at Postgres runs the same statements with
+//! `tenant = "default"`. There is no branch anywhere in this file for it.
+//!
+//! ## TLS
+//!
+//! Connections are made without TLS, which suits the intended topology: an
+//! in-cluster Postgres reached over a private network, or a local socket. For a
+//! managed database across an untrusted network, terminate TLS in front of it
+//! (a sidecar or a pooler such as PgBouncer); wiring `rustls` directly into the
+//! driver would need a further dependency and is deliberately not done here.
+
+mod map;
+mod sql;
+
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use deadpool_postgres::{Manager, ManagerConfig, Object, Pool, RecyclingMethod};
+use ever_async_core::{
+    async_trait, section_int, section_secret, AsyncError, ChannelPolicy, Charter, DigestCounters,
+    InboundEvent, Membership, PendingNudge, PluginSection, Result, Storage, Tenant,
+    WorkspaceBinding,
+};
+use tokio_postgres::error::SqlState;
+use tokio_postgres::types::ToSql;
+use tokio_postgres::NoTls;
+
+/// Pooled connections when the config does not say otherwise.
+const DEFAULT_POOL_SIZE: usize = 16;
+
+/// How long a caller waits for a connection before giving up. Without this a
+/// pool exhausted by a stalled query would hang every request forever instead
+/// of failing one of them.
+const POOL_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Postgres-backed [`Storage`], over a `deadpool` connection pool.
+///
+/// Cheap to clone in the sense that matters: the pool is shared, so a single
+/// instance serves the whole process.
+pub struct PostgresStorage {
+    pool: Pool,
+}
+
+/// Deliberately opaque.
+///
+/// The pool holds the `tokio_postgres::Config` it was built from, and that
+/// carries the password. Deriving `Debug` would put a credential one
+/// `{:?}` — one stray `dbg!`, one error context — away from a log line.
+impl std::fmt::Debug for PostgresStorage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PostgresStorage")
+    }
+}
+
+impl PostgresStorage {
+    /// Connect to `url`, create the schema if it is not there, and return a
+    /// ready backend.
+    ///
+    /// `url` is a libpq-style connection string
+    /// (`postgresql://user:password@host:5432/everasync`). **It is a secret** —
+    /// it usually carries a password — so it is never logged, and it never
+    /// appears in an error returned from here.
+    pub async fn connect(url: &str) -> Result<Self> {
+        Self::connect_with_pool_size(url, DEFAULT_POOL_SIZE).await
+    }
+
+    /// [`PostgresStorage::connect`] with an explicit pool size.
+    pub async fn connect_with_pool_size(url: &str, pool_size: usize) -> Result<Self> {
+        let pg_config: tokio_postgres::Config = url
+            .parse()
+            // The parse error names the offending syntax, not the value; the
+            // URL itself is deliberately kept out of the message.
+            .map_err(|e| AsyncError::Storage(format!("invalid postgres connection string: {e}")))?;
+        let dbname = pg_config.get_dbname().unwrap_or_default().to_string();
+
+        let manager = Manager::from_config(
+            pg_config,
+            NoTls,
+            ManagerConfig {
+                recycling_method: RecyclingMethod::Fast,
+            },
+        );
+        let pool = Pool::builder(manager)
+            .max_size(pool_size.max(1))
+            .wait_timeout(Some(POOL_WAIT_TIMEOUT))
+            .runtime(deadpool_postgres::Runtime::Tokio1)
+            .build()
+            .map_err(|e| AsyncError::Storage(format!("build postgres pool: {e}")))?;
+
+        let storage = Self { pool };
+        storage.ensure_schema().await?;
+        tracing::info!(
+            database = %dbname,
+            pool_size = pool_size,
+            "postgres storage ready"
+        );
+        Ok(storage)
+    }
+
+    /// Build from a `[storage]` section: `url_env` names the environment
+    /// variable holding the connection string, and the string itself never
+    /// appears in the config file.
+    ///
+    /// Optional `pool_size` overrides the default of 16.
+    pub async fn from_config(section: &PluginSection) -> Result<Self> {
+        let url = section_secret(section, "url")?;
+        let pool_size = section_int(section, "pool_size")
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(DEFAULT_POOL_SIZE);
+        Self::connect_with_pool_size(&url, pool_size).await
+    }
+
+    /// Adopt an already-built pool — for embedding, and for tests that want to
+    /// control the pool themselves. The schema is still created if missing.
+    pub async fn from_pool(pool: Pool) -> Result<Self> {
+        let storage = Self { pool };
+        storage.ensure_schema().await?;
+        Ok(storage)
+    }
+
+    /// The underlying pool, for callers that need a connection of their own.
+    pub fn pool(&self) -> &Pool {
+        &self.pool
+    }
+
+    async fn client(&self) -> Result<Object> {
+        self.pool
+            .get()
+            .await
+            .map_err(|e| AsyncError::Storage(format!("postgres pool: {e}")))
+    }
+
+    /// Create every table and index, idempotently.
+    ///
+    /// Held under a transaction-scoped advisory lock because several replicas
+    /// boot at the same moment and concurrent `CREATE TABLE IF NOT EXISTS`
+    /// statements can collide in the system catalogs. Transaction-scoped so the
+    /// lock is released even if a replica dies mid-way.
+    async fn ensure_schema(&self) -> Result<()> {
+        let mut client = self.client().await?;
+        let tx = client
+            .transaction()
+            .await
+            .map_err(|e| AsyncError::Storage(format!("begin schema transaction: {e}")))?;
+        tx.execute(sql::TAKE_SCHEMA_LOCK, &[&sql::SCHEMA_LOCK_KEY])
+            .await
+            .map_err(|e| AsyncError::Storage(format!("take schema lock: {e}")))?;
+        for stmt in sql::SCHEMA {
+            tx.batch_execute(stmt)
+                .await
+                .map_err(|e| AsyncError::Storage(format!("create schema: {e}")))?;
+        }
+        tx.commit()
+            .await
+            .map_err(|e| AsyncError::Storage(format!("commit schema: {e}")))?;
+        Ok(())
+    }
+
+    /// Run a statement, reporting how many rows it changed.
+    async fn execute(&self, what: &str, stmt: &str, params: &[&(dyn ToSql + Sync)]) -> Result<u64> {
+        self.client()
+            .await?
+            .execute(stmt, params)
+            .await
+            .map_err(|e| AsyncError::Storage(format!("{what}: {e}")))
+    }
+
+    /// Read a single `TEXT` column, mapping "no rows" to `None`.
+    async fn optional_text(
+        &self,
+        what: &str,
+        stmt: &str,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Result<Option<String>> {
+        let row = self
+            .client()
+            .await?
+            .query_opt(stmt, params)
+            .await
+            .map_err(|e| AsyncError::Storage(format!("{what}: {e}")))?;
+        match row {
+            None => Ok(None),
+            Some(row) => row
+                .try_get::<_, String>(0)
+                .map(Some)
+                .map_err(|e| AsyncError::Storage(format!("{what}: {e}"))),
+        }
+    }
+
+    /// Read a single `BIGINT` aggregate.
+    async fn scalar_i64(
+        &self,
+        what: &str,
+        stmt: &str,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Result<i64> {
+        let row = self
+            .client()
+            .await?
+            .query_one(stmt, params)
+            .await
+            .map_err(|e| AsyncError::Storage(format!("{what}: {e}")))?;
+        row.try_get(0)
+            .map_err(|e| AsyncError::Storage(format!("{what}: {e}")))
+    }
+
+    /// Shared body of [`Storage::get_tenant`] and [`Storage::get_tenant_by_slug`].
+    async fn read_tenant(&self, what: &str, stmt: &str, key: &str) -> Result<Option<Tenant>> {
+        let row = self
+            .client()
+            .await?
+            .query_opt(stmt, &[&key])
+            .await
+            .map_err(|e| AsyncError::Storage(format!("{what}: {e}")))?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let decode = |e: tokio_postgres::Error| AsyncError::Storage(format!("{what}: {e}"));
+        Ok(Some(map::tenant_from_parts(
+            row.try_get(0).map_err(decode)?,
+            row.try_get(1).map_err(decode)?,
+            row.try_get(2).map_err(decode)?,
+            row.try_get(3).map_err(decode)?,
+        )))
+    }
+}
+
+#[async_trait]
+impl Storage for PostgresStorage {
+    async fn record_event(&self, tenant: &str, event: &InboundEvent) -> Result<()> {
+        // The `tenant` argument wins over `event.tenant`: the caller resolved it
+        // from a binding or a principal, the event carries whatever a webhook
+        // produced.
+        self.execute(
+            "record event",
+            sql::INSERT_EVENT,
+            &[
+                &tenant,
+                &event.channel,
+                &event.conversation,
+                &event.message_id,
+                &event.thread_root,
+                &event.author.id,
+                &event.is_edit,
+                &event.received_at.timestamp_millis(),
+            ],
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// The idempotency gate, decided by the database.
+    ///
+    /// `ON CONFLICT DO NOTHING` inserts or does not, atomically, so exactly one
+    /// caller anywhere in the fleet gets `true` for a given key — which is the
+    /// whole reason this backend can run with several replicas. A `SELECT`
+    /// followed by an `INSERT` would let two replicas handling the same Slack
+    /// retry both conclude "unseen" and nudge the author twice.
+    async fn claim_event(&self, tenant: &str, message_key: &str) -> Result<bool> {
+        let inserted = self
+            .execute(
+                "claim event",
+                sql::CLAIM_EVENT,
+                &[&tenant, &message_key, &Utc::now().timestamp_millis()],
+            )
+            .await?;
+        Ok(inserted == 1)
+    }
+
+    async fn has_author_followup(
+        &self,
+        tenant: &str,
+        channel: &str,
+        conversation: &str,
+        root: &str,
+        author_id: &str,
+        since: DateTime<Utc>,
+    ) -> Result<bool> {
+        let row = self
+            .client()
+            .await?
+            .query_one(
+                sql::HAS_AUTHOR_FOLLOWUP,
+                &[
+                    &tenant,
+                    &channel,
+                    &conversation,
+                    &author_id,
+                    &since.timestamp_millis(),
+                    &root,
+                ],
+            )
+            .await
+            .map_err(|e| AsyncError::Storage(format!("author follow-up: {e}")))?;
+        row.try_get(0)
+            .map_err(|e| AsyncError::Storage(format!("author follow-up: {e}")))
+    }
+
+    async fn get_policy(
+        &self,
+        tenant: &str,
+        channel: &str,
+        conversation: &str,
+    ) -> Result<Option<ChannelPolicy>> {
+        let json = self
+            .optional_text(
+                "get policy",
+                sql::SELECT_POLICY,
+                &[&tenant, &channel, &conversation],
+            )
+            .await?;
+        json.map(|j| map::decode_json("policy", &j)).transpose()
+    }
+
+    async fn set_policy(
+        &self,
+        tenant: &str,
+        channel: &str,
+        conversation: &str,
+        policy: &ChannelPolicy,
+    ) -> Result<()> {
+        let json = map::encode_json("policy", policy)?;
+        self.execute(
+            "set policy",
+            sql::UPSERT_POLICY,
+            &[&tenant, &channel, &conversation, &json],
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn get_charter(&self, tenant: &str) -> Result<Option<Charter>> {
+        let json = self
+            .optional_text(
+                "get charter",
+                sql::SELECT_SETTING,
+                &[&tenant, &sql::CHARTER_KEY],
+            )
+            .await?;
+        json.map(|j| map::decode_json("charter", &j)).transpose()
+    }
+
+    async fn set_charter(&self, tenant: &str, charter: &Charter) -> Result<()> {
+        let json = map::encode_json("charter", charter)?;
+        self.execute(
+            "set charter",
+            sql::UPSERT_SETTING,
+            &[&tenant, &sql::CHARTER_KEY, &json],
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn save_pending_nudge(&self, tenant: &str, nudge: &PendingNudge) -> Result<()> {
+        let (json, due_at_ms) = map::pending_nudge_to_json(tenant, nudge)?;
+        self.execute(
+            "save pending nudge",
+            sql::UPSERT_PENDING_NUDGE,
+            &[&tenant, &nudge.message_key, &json, &due_at_ms],
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn delete_pending_nudge(&self, tenant: &str, message_key: &str) -> Result<()> {
+        self.execute(
+            "delete pending nudge",
+            sql::DELETE_PENDING_NUDGE,
+            &[&tenant, &message_key],
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn load_pending_nudges(&self) -> Result<Vec<PendingNudge>> {
+        let rows = self
+            .client()
+            .await?
+            .query(sql::SELECT_PENDING_NUDGES, &[])
+            .await
+            .map_err(|e| AsyncError::Storage(format!("load pending nudges: {e}")))?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let tenant: String = row
+                .try_get(0)
+                .map_err(|e| AsyncError::Storage(format!("load pending nudges: {e}")))?;
+            let json: String = row
+                .try_get(1)
+                .map_err(|e| AsyncError::Storage(format!("load pending nudges: {e}")))?;
+            match map::pending_nudge_from_parts(tenant, &json) {
+                Ok(nudge) => out.push(nudge),
+                // A row an older build wrote is skipped, not fatal: losing one
+                // nudge beats refusing to boot.
+                Err(e) => tracing::warn!(error = %e, "skipping undecodable pending nudge"),
+            }
+        }
+        Ok(out)
+    }
+
+    async fn record_nudge(&self, tenant: &str, message_key: &str, author_id: &str) -> Result<()> {
+        self.execute(
+            "record nudge",
+            sql::INSERT_NUDGE,
+            &[
+                &tenant,
+                &message_key,
+                &author_id,
+                &Utc::now().timestamp_millis(),
+            ],
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn record_context_attached(
+        &self,
+        tenant: &str,
+        message_key: &str,
+        items: u32,
+    ) -> Result<()> {
+        self.execute(
+            "record context attached",
+            sql::INSERT_CONTEXT,
+            &[
+                &tenant,
+                &message_key,
+                &map::items_to_i64(items),
+                &Utc::now().timestamp_millis(),
+            ],
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn counters_since(&self, tenant: &str, since: DateTime<Utc>) -> Result<DigestCounters> {
+        let ms = since.timestamp_millis();
+        let params: [&(dyn ToSql + Sync); 2] = [&tenant, &ms];
+        Ok(DigestCounters {
+            events_seen: map::count_to_u64(
+                self.scalar_i64("count events", sql::COUNT_EVENTS_SINCE, &params)
+                    .await?,
+            ),
+            nudges_sent: map::count_to_u64(
+                self.scalar_i64("count nudges", sql::COUNT_NUDGES_SINCE, &params)
+                    .await?,
+            ),
+            context_items_attached: map::count_to_u64(
+                self.scalar_i64("sum context items", sql::SUM_CONTEXT_ITEMS_SINCE, &params)
+                    .await?,
+            ),
+        })
+    }
+
+    async fn create_tenant(&self, tenant: &Tenant) -> Result<()> {
+        // Refuse an unusable slug before it reaches the database, so the error
+        // explains the rule rather than quoting a constraint name.
+        ever_async_core::validate_slug(&tenant.slug)?;
+        self.client()
+            .await?
+            .execute(
+                sql::INSERT_TENANT,
+                &[
+                    &tenant.id,
+                    &tenant.slug,
+                    &tenant.display_name,
+                    &tenant.created_at.timestamp_millis(),
+                ],
+            )
+            .await
+            .map_err(|e| {
+                if e.code() == Some(&SqlState::UNIQUE_VIOLATION) {
+                    AsyncError::Storage(format!(
+                        "tenant `{}` (slug `{}`) already exists",
+                        tenant.id, tenant.slug
+                    ))
+                } else {
+                    AsyncError::Storage(format!("create tenant: {e}"))
+                }
+            })?;
+        Ok(())
+    }
+
+    async fn get_tenant(&self, id: &str) -> Result<Option<Tenant>> {
+        self.read_tenant("get tenant", sql::SELECT_TENANT_BY_ID, id)
+            .await
+    }
+
+    async fn get_tenant_by_slug(&self, slug: &str) -> Result<Option<Tenant>> {
+        self.read_tenant("get tenant by slug", sql::SELECT_TENANT_BY_SLUG, slug)
+            .await
+    }
+
+    async fn list_tenants_for_user(&self, user_id: &str) -> Result<Vec<Membership>> {
+        let rows = self
+            .client()
+            .await?
+            .query(sql::SELECT_MEMBERSHIPS, &[&user_id])
+            .await
+            .map_err(|e| AsyncError::Storage(format!("list tenants: {e}")))?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let decode =
+                |e: tokio_postgres::Error| AsyncError::Storage(format!("list tenants: {e}"));
+            let tenant: String = row.try_get(0).map_err(decode)?;
+            let tenant_name: String = row.try_get(1).map_err(decode)?;
+            let roles: String = row.try_get(2).map_err(decode)?;
+            out.push(map::membership_from_parts(tenant, tenant_name, &roles)?);
+        }
+        Ok(out)
+    }
+
+    async fn upsert_membership(&self, user_id: &str, membership: &Membership) -> Result<()> {
+        let roles = map::encode_json("roles", &membership.roles)?;
+        self.execute(
+            "upsert membership",
+            sql::UPSERT_MEMBERSHIP,
+            &[
+                &user_id,
+                &membership.tenant,
+                &membership.tenant_name,
+                &roles,
+            ],
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn bind_workspace(&self, binding: &WorkspaceBinding) -> Result<()> {
+        self.execute(
+            "bind workspace",
+            sql::UPSERT_BINDING,
+            &[
+                &binding.channel,
+                &binding.workspace,
+                &binding.tenant,
+                &binding.label,
+                &binding.installed_at.timestamp_millis(),
+            ],
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn workspace_binding(
+        &self,
+        channel: &str,
+        workspace: &str,
+    ) -> Result<Option<WorkspaceBinding>> {
+        let row = self
+            .client()
+            .await?
+            .query_opt(sql::SELECT_BINDING, &[&channel, &workspace])
+            .await
+            .map_err(|e| AsyncError::Storage(format!("workspace binding: {e}")))?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let decode =
+            |e: tokio_postgres::Error| AsyncError::Storage(format!("workspace binding: {e}"));
+        Ok(Some(map::binding_from_parts(
+            row.try_get(0).map_err(decode)?,
+            row.try_get(1).map_err(decode)?,
+            row.try_get(2).map_err(decode)?,
+            row.try_get(3).map_err(decode)?,
+            row.try_get(4).map_err(decode)?,
+        )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `from_config` reads the URL out of the environment named by `url_env`,
+    /// so the connection string — which carries a password — never sits in the
+    /// config file. A missing `url_env` is a config error, not a panic.
+    #[tokio::test]
+    async fn from_config_requires_url_env() {
+        let section: PluginSection =
+            ever_async_core::toml::from_str("pool_size = 4").unwrap_or_default();
+        let err = PostgresStorage::from_config(&section)
+            .await
+            .expect_err("a section with no url_env cannot connect");
+        let msg = err.to_string();
+        assert!(msg.contains("url_env"), "unexpected error: {msg}");
+    }
+
+    /// An unparseable connection string fails before any I/O, and says so.
+    #[tokio::test]
+    async fn an_unparseable_url_is_rejected_before_any_io() {
+        let err = PostgresStorage::connect("postgresql://u:hunter2@localhost:notaport/db")
+            .await
+            .expect_err("an unparseable URL cannot connect");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("invalid postgres connection string"),
+            "unexpected error: {msg}"
+        );
+    }
+
+    /// **No failure path may echo the connection string**, which carries the
+    /// password. Asserted on the connect path as well as the parse path,
+    /// because a driver error wrapped into a message is the likeliest way a
+    /// credential reaches a log line.
+    #[tokio::test]
+    async fn no_connect_failure_leaks_the_password() {
+        for url in [
+            // Rejected while parsing.
+            "postgresql://u:hunter2@localhost:notaport/db",
+            // Parses, then fails to reach a host that cannot resolve.
+            "postgresql://u:hunter2@everasync.invalid:5432/db",
+        ] {
+            let msg = PostgresStorage::connect(url)
+                .await
+                .expect_err("neither URL can connect")
+                .to_string();
+            assert!(!msg.contains("hunter2"), "the password leaked: {msg}");
+            assert!(!msg.contains(url), "the URL leaked: {msg}");
+        }
+    }
+}

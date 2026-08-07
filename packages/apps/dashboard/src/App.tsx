@@ -11,18 +11,22 @@ import {
 } from "solid-js";
 import { Dynamic } from "solid-js/web";
 import {
+  adoptToken,
   clearToken,
   errorStatus,
   fetchAuthMode,
   fetchHealth,
   fetchMe,
   highestRole,
+  normalizeAuthMode,
   onSessionExpired,
   storedToken,
+  takeOAuthHandoff,
   type AuthModeInfo,
   type Principal,
 } from "./api";
 import { Icon, type IconName } from "./icons";
+import TenantSwitcher from "./TenantSwitcher";
 import { loadCollapsed, saveCollapsed, theme, toggleTheme } from "./theme";
 import { FetchError, Loading, safe, toast, ToastHost } from "./ui";
 import Login from "./views/Login";
@@ -52,6 +56,8 @@ const NAV: NavEntry[] = [
 interface Boot {
   auth: AuthModeInfo;
   principal: Principal | null;
+  /** Why an SSO round trip came back empty-handed, when it did. */
+  notice: string | null;
 }
 
 /** Ask the server whether anyone has to sign in, then try the stored token.
@@ -60,6 +66,8 @@ interface Boot {
  *  the first view's fetch, so the operator sees the login card instead of five
  *  identical 401 toasts. */
 async function boot(): Promise<Boot> {
+  // Read this before anything can navigate: it also scrubs the address bar.
+  const handoff = takeOAuthHandoff();
   let auth: AuthModeInfo;
   try {
     auth = await fetchAuthMode();
@@ -72,19 +80,30 @@ async function boot(): Promise<Boot> {
     // the first 401 after the server returns re-runs this and asks for a
     // credential then.
     if (errorStatus(e) !== null) throw e;
-    auth = { mode: "local_trusted", supports_login: false, provider: null };
+    auth = normalizeAuthMode(null);
   }
-  if (auth.mode !== "authenticated" || !storedToken()) {
-    return { auth, principal: null };
+  if (auth.mode !== "authenticated") {
+    return { auth, principal: null, notice: null };
+  }
+  if (handoff.token) {
+    try {
+      return { auth, principal: await adoptToken(handoff.token), notice: null };
+    } catch {
+      // Fall through to the stored token, then to the sign-in screen.
+    }
+  }
+  const notice = handoff.problem === null ? null : `Sign-in did not complete — ${handoff.problem}`;
+  if (!storedToken()) {
+    return { auth, principal: null, notice };
   }
   try {
-    return { auth, principal: await fetchMe() };
+    return { auth, principal: await fetchMe(), notice: null };
   } catch {
     // `fetchMe` already cleared the token on a 401; anything else (a blip, a
     // restart mid-load) is treated the same way — ask for a credential rather
     // than guess that the old one is still good.
     clearToken();
-    return { auth, principal: null };
+    return { auth, principal: null, notice };
   }
 }
 
@@ -94,6 +113,10 @@ export default function App() {
   const [healthy] = createResource(fetchHealth);
   const [session, { refetch: retryBoot }] = createResource(boot);
   const [principal, setPrincipal] = createSignal<Principal | null>(null);
+  // Bumped when the data underneath every view changes tenant. Views hold their
+  // own resources, so the honest way to reload all of them is to remount the
+  // one on screen and let the rest fetch fresh when they are next opened.
+  const [epoch, setEpoch] = createSignal(1);
 
   // Seed from the boot pass; later logins and sign-outs write it directly.
   createEffect(() => {
@@ -136,6 +159,15 @@ export default function App() {
     toast("success", "Signed out.");
   };
 
+  /** A new tenant means every row on screen belongs to someone else now. */
+  const onSwitched = (next: Principal) => {
+    setPrincipal(next);
+    setEpoch(epoch() + 1);
+  };
+
+  /** How the caller proved who they are — `null` when nothing is enforced. */
+  const providerId = (): string | null => safe(session)?.auth.provider ?? null;
+
   return (
     <Switch>
       {/* Until the mode is known, render neither the app nor a login card:
@@ -163,7 +195,13 @@ export default function App() {
           {/* `locked()` is only true once the resource has resolved, so this
               `Show` always has its value — it is how the type is narrowed. */}
           <Show when={safe(session)}>
-            {(loaded) => <Login auth={loaded().auth} onSignedIn={setPrincipal} />}
+            {(loaded) => (
+              <Login
+                auth={loaded().auth}
+                notice={loaded().notice}
+                onSignedIn={setPrincipal}
+              />
+            )}
           </Show>
           <ToastHost />
         </>
@@ -225,13 +263,21 @@ export default function App() {
               </span>
 
               {/* Nothing to show in local_trusted mode: there is no account to
-                  be signed in as, and no session to end. */}
+                  be signed in as, no session to end, and — at a tenant count of
+                  one — nothing to switch between. */}
               <Show when={principal()}>
                 {(who) => (
                   <>
-                    <span class="pill user" title={`Role: ${highestRole(who())}`}>
+                    <TenantSwitcher principal={who()} onSwitched={onSwitched} />
+                    <span
+                      class="pill user"
+                      title={`Signed in as ${who().user_id} · role ${highestRole(who().roles)}${
+                        providerId() ? ` · via ${providerId()}` : ""
+                      }`}
+                    >
                       <Icon name="user" size={14} />
-                      {who().user_id}
+                      <span class="who">{who().user_id}</span>
+                      <Show when={providerId()}>{(id) => <span class="via">{id()}</span>}</Show>
                     </span>
                     <button
                       class="btn icon-only"
@@ -259,7 +305,12 @@ export default function App() {
 
             <main class="content">
               <div class="content-inner">
-                <Dynamic component={active().component} />
+                {/* Keyed on the epoch: a tenant switch discards the mounted
+                    view and its resources rather than leaving the previous
+                    tenant's rows on screen under a new name. */}
+                <Show when={epoch()} keyed>
+                  {(_generation: number) => <Dynamic component={active().component} />}
+                </Show>
               </div>
             </main>
           </div>

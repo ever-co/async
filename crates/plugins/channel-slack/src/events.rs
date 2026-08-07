@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use ever_async_core::chrono::Utc;
 use ever_async_core::{
     AsyncError, ChannelJoin, InboundEvent, IngressOutcome, Interaction, Result, SlashCommand,
-    UserRef,
+    UserRef, DEFAULT_TENANT,
 };
 use serde::Deserialize;
 
@@ -104,6 +104,11 @@ fn normalize_message(workspace: String, mut event: MessageEvent) -> Result<Ingre
         is_bot: false,
     };
     Ok(IngressOutcome::Events(vec![InboundEvent {
+        // A webhook carries a Slack team id, not a customer: the pipeline
+        // resolves the real tenant from the workspace binding and overwrites
+        // this. Naming the default here keeps a self-hosted install correct
+        // even if the event never reaches the pipeline.
+        tenant: DEFAULT_TENANT.to_string(),
         channel: "slack".to_string(),
         workspace,
         conversation,

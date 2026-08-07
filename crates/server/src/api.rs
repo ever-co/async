@@ -9,6 +9,11 @@
 //! sending a digest — the one action that reaches real people — wants
 //! [`Role::Board`]. With authentication off the caller is the local board
 //! principal, so every check passes and the API behaves exactly as before.
+//!
+//! Every scoped call also passes [`Caller::tenant`] — the tenant of the
+//! *verified principal*. No route reads a tenant from its path, its query
+//! string or its body, and none should ever be added: that is what stops one
+//! customer from addressing another's charter and policies.
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -34,13 +39,14 @@ pub(crate) async fn status(State(state): State<AppState>, caller: Caller) -> Res
     Json(json!({ "plugins": state.pipeline.registry().inventory() })).into_response()
 }
 
-/// `GET /api/v1/charter` — the team's async-communication rules in force
-/// (a charter saved here, else the one from config).
+/// `GET /api/v1/charter` — the caller's own team's async-communication rules in
+/// force (a charter their tenant saved, else the one from config).
 pub(crate) async fn charter(State(state): State<AppState>, caller: Caller) -> Response {
     if let Some(refusal) = caller.deny(Role::Viewer, "charter.read") {
         return refusal;
     }
-    Json(json!({ "rules": state.pipeline.charter().await.rules })).into_response()
+    let rules = state.pipeline.charter(caller.tenant()).await.rules;
+    Json(json!({ "rules": rules })).into_response()
 }
 
 /// `PUT /api/v1/charter` — replace the rules every nudge cites.
@@ -69,7 +75,7 @@ pub(crate) async fn put_charter(
             "charter rule is {len} characters; the limit is {MAX_RULE_CHARS}"
         ));
     }
-    match state.pipeline.set_charter(&charter).await {
+    match state.pipeline.set_charter(caller.tenant(), &charter).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => error_response(e),
     }
@@ -110,7 +116,7 @@ pub(crate) async fn digest(
         return refusal;
     }
     let days = q.days.unwrap_or(7).clamp(1, 90);
-    match state.pipeline.digest(days).await {
+    match state.pipeline.digest(caller.tenant(), days).await {
         Ok(counters) => Json(counters).into_response(),
         Err(e) => error_response(e),
     }
@@ -130,7 +136,11 @@ pub(crate) async fn send_digest(State(state): State<AppState>, caller: Caller) -
     if let Some(refusal) = caller.deny(Role::Board, "digest.send") {
         return refusal;
     }
-    match state.pipeline.deliver_digest(&state.digest).await {
+    match state
+        .pipeline
+        .deliver_digest(caller.tenant(), &state.digest)
+        .await
+    {
         Ok(()) => StatusCode::ACCEPTED.into_response(),
         Err(e) => upstream_failed(e),
     }
@@ -149,7 +159,7 @@ pub(crate) async fn get_policy(
     match state
         .pipeline
         .storage()
-        .get_policy(&channel, &conversation)
+        .get_policy(caller.tenant(), &channel, &conversation)
         .await
     {
         Ok(policy) => Json(policy).into_response(),
@@ -170,7 +180,7 @@ pub(crate) async fn put_policy(
     match state
         .pipeline
         .storage()
-        .set_policy(&channel, &conversation, &policy)
+        .set_policy(caller.tenant(), &channel, &conversation, &policy)
         .await
     {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
