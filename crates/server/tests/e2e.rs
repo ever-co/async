@@ -324,7 +324,10 @@ async fn context_card_replaces_nudge_for_vague_pr() {
         })
         .await;
     assert_eq!(card["channel"], "C1");
-    assert_eq!(card["thread_ts"], ts, "card must land in the event's thread");
+    assert_eq!(
+        card["thread_ts"], ts,
+        "card must land in the event's thread"
+    );
     let text = card["text"].as_str().expect("card text is a string");
     assert!(
         text.contains("https://github.com/ever-co/demo/pull/42"),
@@ -335,10 +338,12 @@ async fn context_card_replaces_nudge_for_vague_pr() {
     // the user_map assigned to U1.
     let github_calls = h.github.snapshot();
     assert!(
-        github_calls.iter().any(|(path, body)| path == "/search/issues"
-            && body["query"]
-                .as_str()
-                .is_some_and(|q| q.contains("author:octo"))),
+        github_calls
+            .iter()
+            .any(|(path, body)| path == "/search/issues"
+                && body["query"]
+                    .as_str()
+                    .is_some_and(|q| q.contains("author:octo"))),
         "expected a /search/issues call scoped to author:octo, got: {github_calls:#?}"
     );
 
