@@ -1,7 +1,7 @@
 ---
-sidebar_position: 6
+sidebar_position: 7
 title: Architecture
-description: Crate tiers, the four plugin traits, and how to write a new plugin — the contributor on-ramp.
+description: Crate tiers, the five plugin traits, and how to write a new plugin — the contributor on-ramp.
 ---
 
 # Architecture
@@ -68,7 +68,7 @@ The core re-exports its foundational dependencies (`async_trait`, `bytes`,
 `chrono`, `serde_json`, `toml`), so a plugin's `Cargo.toml` genuinely only
 needs `ever-async-core` plus whatever HTTP client it uses.
 
-## The four traits
+## The five traits
 
 ### `ChannelPlugin` — moves messages in and out of a platform
 
@@ -125,6 +125,32 @@ pub trait NotifyProvider: Send + Sync {
 ```
 
 Optional. Digests and fallbacks when a user is not reachable in-channel.
+
+### `AuthProvider` — turns a credential into a principal
+
+```rust
+#[async_trait]
+pub trait AuthProvider: Send + Sync {
+    fn info(&self) -> PluginInfo;
+    async fn authenticate(&self, credential: &Credential) -> Result<Principal>;
+    async fn login(&self, user: &str, password: &str) -> Result<IssuedSession> { /* refuses */ }
+    fn supports_login(&self) -> bool { false }
+    async fn health(&self) -> Result<()> { Ok(()) }
+}
+```
+
+Optional, and **off by default** — with no `[auth]` provider the server stays in
+`AuthMode::LocalTrusted` and every caller is the local board principal.
+
+Two rules bind every implementation. `authenticate` MUST return
+`AsyncError::Unauthorized` for **every** failure with the same generic message,
+so a caller cannot tell "unknown subject" from "bad secret" from "expired
+session" and enumerate users — the discriminator belongs in a `tracing` event.
+And any secret comparison MUST be constant-time. `supports_login` is how the
+dashboard knows whether to render a password form (`local`) or ask for a token
+(`token`).
+
+→ [Security & authentication](./security.md)
 
 ## The domain types
 

@@ -24,8 +24,8 @@ use tower::ServiceExt;
 use ever_async_channel_slack::SlackChannel;
 use ever_async_connector_github::GithubConnector;
 use ever_async_core::{
-    toml, ChannelPolicy, Charter, DigestConfig, MemoryStorage, Pipeline, PluginRegistry,
-    PluginSection,
+    toml, AuthConfig, ChannelPolicy, Charter, DigestConfig, MemoryStorage, Pipeline,
+    PluginRegistry, PluginSection,
 };
 
 /// Nudge grace window used by every test (seconds).
@@ -247,8 +247,15 @@ impl Harness {
         );
         Self {
             // Digest delivery is disabled by default and no test triggers a
-            // send, so the built-in defaults are the honest test value.
-            router: ever_async_server::router(pipeline, DigestConfig::default()),
+            // send, so the built-in defaults are the honest test value. Auth is
+            // likewise left at its default (`local_trusted`, no provider): a
+            // Slack webhook must reach the pipeline with no credential of ours,
+            // proven by its HMAC signature alone.
+            router: ever_async_server::router(
+                pipeline,
+                DigestConfig::default(),
+                AuthConfig::default(),
+            ),
             slack: slack_rec,
             github: github_rec,
             signing_secret,

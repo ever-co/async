@@ -15,6 +15,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use std::collections::HashMap;
 
+use crate::auth::{Credential, IssuedSession, Principal};
 use crate::charter::Charter;
 use crate::classify::Classification;
 use crate::context::{ContextItem, ResolveQuery};
@@ -28,6 +29,7 @@ pub enum PluginKind {
     Connector,
     Llm,
     Notify,
+    Auth,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -184,4 +186,42 @@ pub trait NotifyProvider: Send + Sync {
     fn info(&self) -> PluginInfo;
 
     async fn deliver(&self, notification: &Notification) -> Result<()>;
+}
+
+/// Authenticates callers of the dashboard and REST API. **Optional** — with
+/// no provider configured the server runs in `local_trusted` mode, which is
+/// the right default for a self-hosted deployment on a private network.
+///
+/// This is the `AuthProvider` trait `ever-co/ever-os` specifies in
+/// `docs/spec/15-auth-and-deployment.md` but never implemented; keeping the
+/// shape identical means an ever-os provider can be lifted across unchanged.
+#[async_trait]
+pub trait AuthProvider: Send + Sync {
+    fn info(&self) -> PluginInfo;
+
+    /// Turn a presented credential into a verified [`Principal`].
+    ///
+    /// MUST return [`crate::error::AsyncError::Unauthorized`] for **every**
+    /// failure — unknown subject, bad secret, expired session — so callers
+    /// cannot distinguish them and enumerate users.
+    async fn authenticate(&self, credential: &Credential) -> Result<Principal>;
+
+    /// Exchange a username and password for a session token. Providers that
+    /// only verify externally-issued credentials leave this unimplemented,
+    /// and the server then serves no login endpoint.
+    async fn login(&self, _user: &str, _password: &str) -> Result<IssuedSession> {
+        Err(crate::error::AsyncError::Unauthorized(
+            "this auth provider does not issue sessions".into(),
+        ))
+    }
+
+    /// Whether [`AuthProvider::login`] is real, so the dashboard knows to
+    /// render a login form instead of asking for a token.
+    fn supports_login(&self) -> bool {
+        false
+    }
+
+    async fn health(&self) -> Result<()> {
+        Ok(())
+    }
 }

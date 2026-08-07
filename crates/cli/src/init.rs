@@ -148,6 +148,42 @@ days = 7
 # Also hand the digest to every configured notify provider.
 notify = false
 
+# ── Auth (optional, OFF by default) ──────────────────────────────────────
+# Ever Async ships unauthenticated on purpose. The common self-hosted case is
+# a private network behind a VPN, where a login wall is friction that buys
+# nothing — so the default mode is `local_trusted`: no credential is asked
+# for, and every caller is treated as a local board principal.
+#
+# The moment this port is reachable from anywhere else, that default is wrong.
+# `/api/v1` is WRITABLE — disabling the bot in a channel and rewriting the
+# team charter are both one unauthenticated request away. Set
+# mode = "authenticated", name a provider, and give it a section below.
+# `everasync doctor` warns when auth is off and the bind is not loopback.
+#
+# [auth]
+# mode = "authenticated"        # or "local_trusted" (the default: no login)
+# provider = "token"            # required when mode = "authenticated"
+
+# Static API tokens — for machines: CI jobs, probes, anyone with `curl`. No
+# user database, no sessions, no login form. Mint an entry with
+#   everasync auth token --user ci --role operator
+# and put the printed `user:role:secret` line in the variable named here.
+# Roles are ordinal: viewer < operator < board. An optional 4th field
+# (`:T0123|T0456`) limits a token to those workspaces; omit it for all.
+# [auth.providers.token]
+# tokens_env = "EVERASYNC_API_TOKENS"
+
+# Local users — for people: an email and an Argon2id password, exchanged at
+# POST /api/v1/auth/login for a session token, which is what the dashboard's
+# login form uses. Mint an entry with
+#   everasync auth hash --user alice@example.com --role board
+# which prompts for the password without echoing it and prints
+# `email:role:$argon2id$…`. The password itself is never stored anywhere.
+# Sessions live in memory, so a restart logs everyone out.
+# [auth.providers.local]
+# users_env = "EVERASYNC_USERS"
+# session_ttl_secs = 604800                 # 7 days; clamped to 300..=2592000
+
 # ── Channels ─────────────────────────────────────────────────────────────
 # [channels.slack]
 # # Slack app config:
@@ -204,9 +240,11 @@ pub fn run(force: bool) -> anyhow::Result<()> {
     println!("Next steps:");
     println!("  1. Uncomment the sections you need and export the *_env environment");
     println!("     variables they reference — secrets never live in the file.");
-    println!("  2. Check the wiring:   everasync doctor");
-    println!("  3. Start the server:   everasync serve");
-    println!("  4. Point your platform webhooks at it, e.g. Slack Event Subscriptions");
+    println!("  2. If this host is reachable from anywhere but your own network, turn on");
+    println!("     the [auth] block — the default asks for no credential at all.");
+    println!("  3. Check the wiring:   everasync doctor");
+    println!("  4. Start the server:   everasync serve");
+    println!("  5. Point your platform webhooks at it, e.g. Slack Event Subscriptions");
     println!("     -> https://<your-host>/ingress/slack/events");
     Ok(())
 }

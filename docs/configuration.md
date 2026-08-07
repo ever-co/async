@@ -151,6 +151,72 @@ Common keys (exact set per provider on its own page):
 
 See [Operations → The digest](./operations.md#the-digest).
 
+### `[auth]` — optional
+
+**Off by default.** Omit the whole block and no credential is ever required:
+every caller is the local **board** principal. That is the right default for a
+self-hosted deployment on a private network, and the wrong one for anything
+reachable from the internet — `/api/v1` is a **writable** surface.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `mode` | `"local_trusted"` | `"local_trusted"` (no credential required) or `"authenticated"` (every route outside the public allowlist needs one). `"strict"` is accepted as a synonym for `"authenticated"` |
+| `provider` | — | Registry id of the auth provider. **Required when `mode = "authenticated"`** |
+
+Only one provider is active at a time.
+
+#### `[auth.providers.token]`
+
+Static bearer tokens for machine callers — CI, monitoring, `curl`. No user
+store, no sessions, no login form.
+
+| Key | Required | Meaning |
+| --- | --- | --- |
+| `tokens_env` | ✅ | Env var holding the token list |
+
+The variable holds `user_id:role:secret` entries separated by commas or
+whitespace, with an optional fourth `:workspace\|workspace` field (absent = all
+workspaces). `role` is `viewer`, `operator` or `board`. Mint an entry with
+`everasync auth token --user ci --role operator`; a secret may not contain `:`.
+
+```toml
+[auth]
+mode = "authenticated"
+provider = "token"
+
+[auth.providers.token]
+tokens_env = "EVERASYNC_API_TOKENS"
+```
+
+#### `[auth.providers.local]`
+
+Locally-configured users with Argon2id passwords, exchanged for session tokens.
+Supports login, so the dashboard renders a password form.
+
+| Key | Required | Default | Meaning |
+| --- | --- | --- | --- |
+| `users_env` | ✅ | — | Env var holding the user list |
+| `session_ttl_secs` | — | `604800` (7 days) | Session lifetime. Clamped to `300..=2592000`, with a warning |
+
+The variable holds `email:role:argon2-phc-hash` entries separated by commas or
+newlines. Mint an entry with
+`everasync auth hash --user alice@example.com --role board`, which prompts for
+the password without echoing it — never write a plaintext password anywhere.
+
+```toml
+[auth]
+mode = "authenticated"
+provider = "local"
+
+[auth.providers.local]
+users_env = "EVERASYNC_USERS"
+session_ttl_secs = 604800
+```
+
+→ **[Security & authentication](./security.md)** for the threat model, the
+role-to-endpoint table, what stays public (`/ingress/*` and `/healthz` — but
+**not** `/metrics`), and a lockdown checklist.
+
 ### `[channels.slack]`
 
 | Key | Required | Default | Meaning |
@@ -327,4 +393,7 @@ Common startup errors and what they mean:
 | `[llm] names provider 'x' but there is no [llm.providers.x] section` | Primary or fallback id without a section |
 | `unknown llm provider 'x'` | Typo, or that provider's cargo feature was compiled out |
 | `missing 'base_url' in [connectors.jira]` | A required non-secret key is absent |
+| `no API tokens configured — …` | `[auth.providers.token]` names a variable that is unset or blank. Refusing to start beats coming up with an empty allowlist that rejects everyone |
+| `API token entry #N is malformed (…)` | The Nth token entry is not `user_id:role:secret`. The entry is **not** echoed — usually it is a bare secret |
+| `` `users` entry at index N is malformed: … `` | The Nth `[auth.providers.local]` entry is not `email:role:argon2-phc-hash`, or the hash is not a usable Argon2 PHC string |
 | Plugin simply missing from `/api/v1/status` | Its section is absent or the table name is misspelled |

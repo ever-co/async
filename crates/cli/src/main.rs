@@ -1,17 +1,20 @@
 //! `everasync` — the single entry point of Ever Async.
 //!
-//! Three subcommands:
+//! Four subcommands:
 //! - `serve`  — assemble plugins from config + features, run the HTTP server.
 //! - `init`   — write a fully commented `everasync.toml` starter config.
-//! - `doctor` — assemble everything, then health-check channels + connectors
-//!   and report the LLM routing chain.
+//! - `doctor` — assemble everything, then health-check channels + connectors,
+//!   report the LLM routing chain, and say whether auth is on.
+//! - `auth`   — mint the credentials `[auth]` consumes (tokens, password
+//!   hashes). Offline: it never touches a server.
 
 mod assemble;
+mod auth;
 mod init;
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};
-use ever_async_core::{AppConfig, PluginKind};
+use ever_async_core::{AppConfig, PluginKind, PluginRegistry};
 
 #[derive(Parser)]
 #[command(
@@ -45,6 +48,11 @@ enum Command {
         #[arg(long, default_value = "everasync.toml")]
         config: String,
     },
+    /// Mint credentials for `[auth]`: API tokens and password hashes.
+    Auth {
+        #[command(subcommand)]
+        command: auth::AuthCommand,
+    },
 }
 
 #[tokio::main]
@@ -53,6 +61,7 @@ async fn main() -> anyhow::Result<()> {
         Command::Serve { config } => serve(&config).await,
         Command::Init { force } => init::run(force),
         Command::Doctor { config } => doctor(&config).await,
+        Command::Auth { command } => auth::run(command),
     }
 }
 
@@ -79,6 +88,7 @@ async fn serve(config_path: &str) -> anyhow::Result<()> {
         &config.server.bind,
         assembled.pipeline,
         config.digest.clone(),
+        config.auth.clone(),
     )
     .await
     .context("server exited with an error")
@@ -88,10 +98,39 @@ async fn serve(config_path: &str) -> anyhow::Result<()> {
 struct Row {
     kind: &'static str,
     id: String,
-    /// Shown after the id on a passing row (an LLM provider's model).
+    /// Shown after the id on a passing or informational row (an LLM
+    /// provider's model, what an auth provider does).
     detail: String,
-    /// `None` for informational rows that were never probed.
-    outcome: Option<Result<(), String>>,
+    verdict: Verdict,
+}
+
+/// What `doctor` has to say about one row.
+enum Verdict {
+    /// Probed and healthy.
+    Pass,
+    /// Probed and broken. Any of these makes the command exit non-zero.
+    Fail(String),
+    /// Not broken, but the operator needs to see it. Exactly one thing raises
+    /// this today: auth disabled while the server is published beyond
+    /// loopback, which is the shape of a real incident, not a style opinion.
+    Warn(String),
+    /// Reported, never probed — the LLM chain, because probing costs tokens.
+    Info,
+}
+
+impl Row {
+    /// Build a probed row from a `health()` result.
+    fn probed(kind: &'static str, id: String, outcome: Result<(), String>) -> Self {
+        Self {
+            kind,
+            id,
+            detail: String::new(),
+            verdict: match outcome {
+                Ok(()) => Verdict::Pass,
+                Err(err) => Verdict::Fail(err),
+            },
+        }
+    }
 }
 
 async fn doctor(config_path: &str) -> anyhow::Result<()> {
@@ -133,12 +172,7 @@ async fn doctor(config_path: &str) -> anyhow::Result<()> {
             Ok(row) => row,
             Err(e) => ("task", "<panicked>".to_string(), Err(e.to_string())),
         };
-        rows.push(Row {
-            kind,
-            id,
-            detail: String::new(),
-            outcome: Some(outcome),
-        });
+        rows.push(Row::probed(kind, id, outcome));
     }
     rows.sort_by(|a, b| (a.kind, &a.id).cmp(&(b.kind, &b.id)));
 
@@ -150,30 +184,36 @@ async fn doctor(config_path: &str) -> anyhow::Result<()> {
             kind: "llm",
             id: info.id.clone(),
             detail: info.model.clone().unwrap_or_else(|| "—".to_string()),
-            outcome: None,
+            verdict: Verdict::Info,
         });
     }
 
-    if rows.is_empty() {
-        println!("no channels, connectors, or llm providers configured — nothing to check");
-        return Ok(());
+    // Auth last, so the answer to "is this thing exposed?" is the line the
+    // operator's eye lands on when the command finishes.
+    rows.push(auth_row(&config, &registry).await);
+
+    if rows.iter().all(|row| row.kind == "auth") {
+        // Not a failure — a fresh install has nothing wired yet. The auth row
+        // still matters, so this prints and then falls through to the table.
+        println!("no channels, connectors, or llm providers configured");
     }
 
     let width = rows.iter().map(|row| row.id.len()).max().unwrap_or(0);
     let mut checked = 0usize;
     let mut failed = 0usize;
     for row in &rows {
-        let (mark, note) = match &row.outcome {
-            Some(Ok(())) => {
+        let (mark, note) = match &row.verdict {
+            Verdict::Pass => {
                 checked += 1;
                 ("✓", row.detail.as_str())
             }
-            Some(Err(err)) => {
+            Verdict::Fail(err) => {
                 checked += 1;
                 failed += 1;
                 ("✗", err.as_str())
             }
-            None => ("·", row.detail.as_str()),
+            Verdict::Warn(text) => ("!", text.as_str()),
+            Verdict::Info => ("·", row.detail.as_str()),
         };
         let kind = row.kind;
         let id = &row.id;
@@ -188,4 +228,44 @@ async fn doctor(config_path: &str) -> anyhow::Result<()> {
         anyhow::bail!("{failed} of {checked} health checks failed");
     }
     Ok(())
+}
+
+/// The `auth` row: which provider is enforcing credentials, or — when none is
+/// — whether that is a quiet local default or an open door.
+async fn auth_row(config: &AppConfig, registry: &PluginRegistry) -> Row {
+    let Some(provider) = registry.auth() else {
+        // `local_trusted`. Fine on a private network, which is exactly why it
+        // is the default; a published port is a different sentence entirely.
+        let bind = &config.server.bind;
+        let verdict = if assemble::bind_is_loopback(bind) {
+            Verdict::Info
+        } else {
+            Verdict::Warn(format!(
+                "WARNING: no credential is required and the server is bound to {bind} — \
+                 anyone who can reach this port can disable the bot in any channel and \
+                 rewrite the charter. Set [auth] mode = \"authenticated\" with a provider, \
+                 or bind to 127.0.0.1 behind something that authenticates."
+            ))
+        };
+        return Row {
+            kind: "auth",
+            id: "disabled".to_string(),
+            detail: "mode=local_trusted — every caller is treated as a board principal".to_string(),
+            verdict,
+        };
+    };
+
+    let info = provider.info();
+    let detail = if provider.supports_login() {
+        "issues sessions — the dashboard shows a login form"
+    } else {
+        "verifies credentials only — the dashboard asks for an API token"
+    };
+    let mut row = Row::probed(
+        "auth",
+        info.id,
+        provider.health().await.map_err(|e| e.to_string()),
+    );
+    row.detail = detail.to_string();
+    row
 }

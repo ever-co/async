@@ -3,17 +3,20 @@
 //!
 //! Rules: a section that is absent silently disables its plugin (the feature
 //! may be compiled in but stays unregistered); a section that is present but
-//! rejected by `from_config` is a hard startup error. The LLM layer is the
-//! exception in one direction only — naming a provider in `[llm]` without
-//! giving it a `[llm.providers.<id>]` section is an error, because the
-//! operator asked for something the binary cannot deliver.
+//! rejected by `from_config` is a hard startup error. Two layers are the
+//! exception in one direction only — naming a provider in `[llm]` or `[auth]`
+//! without giving it a matching `providers.<id>` section is an error, because
+//! the operator asked for something the binary cannot deliver. For `[auth]` that
+//! is not merely tidy: booting anyway would serve a writable API with no
+//! credential to whoever asked for one.
 
 use anyhow::{anyhow, Context};
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use ever_async_core::{
-    AppConfig, LlmProvider, LlmRouter, MemoryStorage, Pipeline, PluginInfo, PluginRegistry,
-    PluginSection, SqliteStorage, Storage,
+    AppConfig, AuthProvider, LlmProvider, LlmRouter, MemoryStorage, Pipeline, PluginInfo,
+    PluginRegistry, PluginSection, SqliteStorage, Storage,
 };
 
 /// The result of one assembly pass.
@@ -81,6 +84,10 @@ pub fn assemble(config: &AppConfig) -> anyhow::Result<Assembled> {
         registry.register_notifier(Arc::new(notifier));
     }
 
+    // Registers into `registry`, which is where everything else — the server's
+    // middleware, `doctor` — reads the live provider from.
+    assemble_auth(config, &registry)?;
+
     let chain = build_llm_chain(config)?;
     let llm_chain: Vec<PluginInfo> = chain.iter().map(|p| p.info()).collect();
 
@@ -106,6 +113,110 @@ pub fn assemble(config: &AppConfig) -> anyhow::Result<Assembled> {
         registry,
         llm_chain,
     })
+}
+
+/// Wire `[auth]`, or deliberately wire nothing.
+///
+/// In `local_trusted` mode — the default — no provider is registered, because
+/// a self-hosted deployment on a private network should not have to log in.
+/// The one thing that mode gets is a warning when the server is *not* bound to
+/// loopback, which is exactly the shape of the incident this feature exists to
+/// prevent: a writable API published to the internet with no credential.
+///
+/// In `authenticated` mode every step is fatal on failure. A missing provider
+/// id, a missing section, a provider this binary was not built with, a section
+/// the provider rejects — all refuse to boot. Serving unauthenticated because
+/// the auth config was wrong is the one outcome that must be impossible.
+fn assemble_auth(config: &AppConfig, registry: &Arc<PluginRegistry>) -> anyhow::Result<()> {
+    if !config.auth.mode.requires_authentication() {
+        if !bind_is_loopback(&config.server.bind) {
+            tracing::warn!(
+                bind = %config.server.bind,
+                "auth is disabled (mode=local_trusted) and the server is bound to a \
+                 non-loopback address — anyone who can reach this port has full control, \
+                 including disabling the bot and rewriting the charter. Set [auth] mode = \
+                 \"authenticated\" and name a provider, or bind to 127.0.0.1 and front it \
+                 with something that authenticates."
+            );
+        }
+        return Ok(());
+    }
+
+    let id = config.auth.provider.as_deref().ok_or_else(|| {
+        anyhow!(
+            "[auth] mode = \"authenticated\" but no `provider` is named — refusing to start, \
+             because starting would serve a writable API with no credential. Set \
+             `[auth] provider` to one of: {}.",
+            supported_auth_providers()
+        )
+    })?;
+
+    let section = config.auth.providers.get(id).ok_or_else(|| {
+        anyhow!("[auth] names provider `{id}` but there is no [auth.providers.{id}] section")
+    })?;
+
+    let provider = build_auth_provider(id, section)?;
+    tracing::info!(provider = %provider.info().id, "authentication is enforced");
+    registry.set_auth(provider);
+    Ok(())
+}
+
+/// Construct the auth provider registered under `id`.
+fn build_auth_provider(id: &str, section: &PluginSection) -> anyhow::Result<Arc<dyn AuthProvider>> {
+    // Read only by the feature-gated arms below; the parameter keeps this
+    // signature stable in a binary built with no auth feature at all.
+    let _ = section;
+    match id {
+        #[cfg(feature = "auth-token")]
+        "token" => Ok(Arc::new(
+            ever_async_auth_token::TokenAuthProvider::from_config(section)
+                .context("[auth.providers.token]")?,
+        )),
+        #[cfg(feature = "auth-local")]
+        "local" => Ok(Arc::new(
+            ever_async_auth_local::LocalAuthProvider::from_config(section)
+                .context("[auth.providers.local]")?,
+        )),
+        other => Err(anyhow!(
+            "unknown auth provider `{other}` — this binary supports: {}",
+            supported_auth_providers()
+        )),
+    }
+}
+
+/// Auth provider ids compiled into this binary, for the unknown-id error.
+fn supported_auth_providers() -> String {
+    #[allow(unused_mut)] // Stays empty when every auth feature is compiled out.
+    let mut ids: Vec<&'static str> = Vec::new();
+    #[cfg(feature = "auth-token")]
+    ids.push("token");
+    #[cfg(feature = "auth-local")]
+    ids.push("local");
+
+    if ids.is_empty() {
+        "none — this binary was built with no auth feature enabled".to_string()
+    } else {
+        ids.join(", ")
+    }
+}
+
+/// Whether `bind` only accepts connections from this host.
+///
+/// `0.0.0.0` and `[::]` are *not* loopback: they are the wildcard, which is
+/// what the default config uses and what a container publishes. Anything this
+/// cannot parse is treated as reachable — the safe direction for a check whose
+/// only output is a warning.
+pub fn bind_is_loopback(bind: &str) -> bool {
+    if let Ok(addr) = bind.parse::<SocketAddr>() {
+        return addr.ip().is_loopback();
+    }
+    // Not a literal socket address: the only other spelling worth honouring is
+    // a `localhost:<port>` host name, which never resolves off-box.
+    let host = match bind.rsplit_once(':') {
+        Some((host, _port)) => host,
+        None => bind,
+    };
+    host.eq_ignore_ascii_case("localhost")
 }
 
 /// Providers in routing order: `[llm] provider` first, then each `fallback`.
@@ -203,5 +314,55 @@ fn supported_llm_providers() -> String {
         "none — this binary was built with no llm feature enabled".to_string()
     } else {
         ids.join(", ")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loopback_binds_are_recognized() {
+        for bind in [
+            "127.0.0.1:8100",
+            "127.5.6.7:8100",
+            "[::1]:8100",
+            "localhost:8100",
+            "LOCALHOST:8100",
+        ] {
+            assert!(bind_is_loopback(bind), "{bind} should be loopback");
+        }
+    }
+
+    #[test]
+    fn the_wildcard_and_real_addresses_are_not_loopback() {
+        // 0.0.0.0 is the DEFAULT bind, and the whole reason the warning exists.
+        for bind in [
+            "0.0.0.0:8100",
+            "[::]:8100",
+            "192.168.1.20:8100",
+            "async.example.com:8100",
+            "nonsense",
+        ] {
+            assert!(!bind_is_loopback(bind), "{bind} should not be loopback");
+        }
+    }
+
+    /// Every id the unknown-provider error advertises must actually build, or
+    /// the message sends operators after a provider this binary cannot make.
+    #[test]
+    fn advertised_auth_providers_are_the_ones_that_build() {
+        let advertised = supported_auth_providers();
+        for id in ["token", "local"] {
+            let recognized = !matches!(
+                build_auth_provider(id, &PluginSection::new()),
+                Err(ref e) if e.to_string().starts_with("unknown auth provider")
+            );
+            assert_eq!(
+                advertised.contains(id),
+                recognized,
+                "`{id}` is advertised as `{advertised}` but that is not what it does"
+            );
+        }
     }
 }

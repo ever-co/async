@@ -31,6 +31,8 @@ default = [
     "ollama",
     "compat",
     "novu",
+    "auth-token",
+    "auth-local",
 ]
 slack = ["dep:ever-async-channel-slack"]
 discord = ["dep:ever-async-channel-discord"]
@@ -47,6 +49,12 @@ grok = ["dep:ever-async-llm-grok"]
 ollama = ["dep:ever-async-llm-ollama"]
 compat = ["dep:ever-async-llm-compat"]
 novu = ["dep:ever-async-notify-novu"]
+# Auth providers. Compiling one in changes nothing at runtime: with
+# `[auth] mode = "local_trusted"` (the default) no provider is registered and
+# nobody has to log in. Each also backs one `everasync auth` subcommand —
+# `auth token` needs `auth-token`, `auth hash` needs `auth-local`.
+auth-token = ["dep:ever-async-auth-token"]
+auth-local = ["dep:ever-async-auth-local"]
 
 [dependencies]
 ever-async-core = { workspace = true }
@@ -64,8 +72,13 @@ ever-async-llm-grok = { workspace = true, optional = true }
 ever-async-llm-ollama = { workspace = true, optional = true }
 ever-async-llm-compat = { workspace = true, optional = true }
 ever-async-notify-novu = { workspace = true, optional = true }
+ever-async-auth-token = { workspace = true, optional = true }
+ever-async-auth-local = { workspace = true, optional = true }
 anyhow = { workspace = true }
 clap = { workspace = true }
+# `everasync auth hash` compares the two typed passwords; secrets are never
+# compared with `==`, not even two copies of the same one in one terminal.
+subtle = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }

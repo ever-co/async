@@ -11,6 +11,7 @@
 //! context; the pipeline decides; policy keeps it polite.
 
 pub mod action;
+pub mod auth;
 pub mod charter;
 pub mod classify;
 pub mod config;
@@ -34,11 +35,12 @@ pub use action::{
     render_nudge, ActionEnvelope, ButtonStyle, ChannelAction, MessageButton, RewritePayload,
     ACTION_DISMISS, ACTION_POST_REWRITE,
 };
+pub use auth::{AuthMode, Credential, IssuedSession, Principal, Role};
 pub use charter::Charter;
 pub use classify::{heuristic_classify, Classification, HeuristicResult, Missing, Verdict};
 pub use config::{
     section_bool, section_int, section_map, section_secret, section_secret_opt, section_str,
-    AppConfig, DigestConfig, LlmConfig, PluginSection, ServerConfig, StorageConfig,
+    AppConfig, AuthConfig, DigestConfig, LlmConfig, PluginSection, ServerConfig, StorageConfig,
 };
 pub use context::{ArtifactKind, ContextItem, ResolveQuery};
 pub use digest::{render_digest, DigestCounters};
@@ -48,8 +50,8 @@ pub use llm_router::LlmRouter;
 pub use metrics::Metrics;
 pub use pipeline::{IngressReply, Pipeline};
 pub use plugin::{
-    ChannelPlugin, ConnectorPlugin, IngressOutcome, IngressRequest, LlmProvider, ModelInfo,
-    Notification, NotifyProvider, PluginInfo, PluginKind,
+    AuthProvider, ChannelPlugin, ConnectorPlugin, IngressOutcome, IngressRequest, LlmProvider,
+    ModelInfo, Notification, NotifyProvider, PluginInfo, PluginKind,
 };
 pub use policy::{ChannelPolicy, QuietHours, Sensitivity};
 pub use refs::{extract_refs, refs_from_links, ExtractedRef};

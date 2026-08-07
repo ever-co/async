@@ -19,6 +19,16 @@ pub enum AsyncError {
     Http(String),
     #[error("verification failed: {0}")]
     Verification(String),
+    /// No usable credential was presented, or it did not verify.
+    ///
+    /// Every credential failure — unknown user, wrong password, expired
+    /// session, bad API key — collapses to this one variant on purpose, so a
+    /// caller cannot probe which of those it was.
+    #[error("unauthorized")]
+    Unauthorized(String),
+    /// Authenticated, but not allowed to do this.
+    #[error("forbidden: {action} requires {resource}")]
+    Forbidden { action: String, resource: String },
     #[error("not found: {0}")]
     NotFound(String),
     #[error(transparent)]

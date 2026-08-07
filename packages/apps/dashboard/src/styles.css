@@ -454,6 +454,14 @@ tbody tr:hover td {
   color: var(--color-warning);
 }
 
+/* Green, like the health dot: an auth row in the inventory means credentials
+   are actually being enforced. */
+.badge.auth {
+  background: var(--tint-success);
+  border-color: var(--tint-success);
+  color: var(--color-success);
+}
+
 .pill {
   display: inline-flex;
   align-items: center;
@@ -793,6 +801,72 @@ input[type="checkbox"] {
   font-weight: 500;
 }
 
+/* ---------- auth ---------- */
+
+/* The whole viewport when — and only when — the server asks for a credential.
+   A `local_trusted` deployment never renders any of this. */
+.auth-screen {
+  display: grid;
+  place-items: center;
+  min-height: 100%;
+  padding: 24px;
+  background: var(--color-surface);
+}
+
+.auth-card {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  width: 100%;
+  max-width: 380px;
+  padding: 24px;
+  background: var(--color-card);
+  border: 1px solid var(--color-card-border);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-popover);
+}
+
+.auth-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.auth-head .brand-name {
+  margin: 0;
+  font-size: 15px;
+}
+
+.auth-head .hint {
+  margin: 2px 0 0;
+}
+
+/* Inputs sit under their own label, which is already a flex column; the gap
+   here is only for the token field's helper line. */
+.auth-card label .hint {
+  font-weight: 500;
+}
+
+.auth-card .btn {
+  height: var(--control-md);
+}
+
+.auth-foot {
+  margin: 0;
+  text-align: center;
+}
+
+/* Who is signed in, in the top bar. Truncates rather than pushing the theme
+   toggle off a narrow screen. */
+.pill.user {
+  min-width: 0;
+  max-width: 220px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--color-text);
+}
+
 /* ---------- toasts ---------- */
 
 .toasts {
@@ -849,5 +923,11 @@ input[type="checkbox"] {
 
   .content {
     padding: 16px 12px 32px;
+  }
+
+  /* Keep the sign-out control reachable: the identity truncates, the button
+     never gets pushed off the bar. */
+  .pill.user {
+    max-width: 104px;
   }
 }

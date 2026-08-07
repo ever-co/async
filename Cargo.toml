@@ -34,6 +34,10 @@ members = [
     "crates/plugins/llm-ollama",
     "crates/plugins/llm-compat",
     "crates/plugins/notify-novu",
+    # Auth providers. Optional at runtime: with none configured the server runs
+    # in local_trusted mode, which is the right default for a private network.
+    "crates/plugins/auth-token",
+    "crates/plugins/auth-local",
 
     # ── Tier 2: Binary surface (depend on core + plugins) ─────────────
     # server = axum HTTP ingress/egress + dashboard API (library),
@@ -69,6 +73,8 @@ ever-async-llm-grok = { path = "crates/plugins/llm-grok", version = "0.1.0" }
 ever-async-llm-ollama = { path = "crates/plugins/llm-ollama", version = "0.1.0" }
 ever-async-llm-compat = { path = "crates/plugins/llm-compat", version = "0.1.0" }
 ever-async-notify-novu = { path = "crates/plugins/notify-novu", version = "0.1.0" }
+ever-async-auth-token = { path = "crates/plugins/auth-token", version = "0.1.0" }
+ever-async-auth-local = { path = "crates/plugins/auth-local", version = "0.1.0" }
 ever-async-server = { path = "crates/server", version = "0.1.0" }
 
 # ── Async runtime + HTTP ──────────────────────────────────────────────
@@ -107,6 +113,11 @@ hmac = "0.12"
 sha2 = "0.10"
 urlencoding = "2"
 clap = { version = "4", features = ["derive"] }
+# Auth: pure-Rust password hashing + CSPRNG + constant-time comparison. No C
+# toolchain, no OpenSSL — keeps the container image small and static-friendly.
+argon2 = "0.5"
+rand = "0.9"
+subtle = "2.6"
 rusqlite = { version = "0.32", features = ["bundled"] }
 
 [profile.release]

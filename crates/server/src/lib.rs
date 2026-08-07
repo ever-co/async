@@ -6,6 +6,7 @@
 //! [`ever_async_core::Pipeline`]; handlers only shape HTTP in and out.
 
 mod api;
+mod auth;
 mod ingress;
 
 use std::path::Path as FsPath;
@@ -18,9 +19,11 @@ use axum::routing::{get, post};
 use axum::Router;
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::services::ServeDir;
-use tracing::warn;
+use tracing::{debug, warn};
 
-use ever_async_core::{AsyncError, DigestConfig, Pipeline, Result};
+use ever_async_core::{AsyncError, AuthConfig, DigestConfig, Pipeline, Result, Role};
+
+use crate::auth::Caller;
 
 /// Where the built dashboard lands, relative to the process working dir.
 const DASHBOARD_DIST: &str = "packages/apps/dashboard/dist";
@@ -38,15 +41,45 @@ pub struct AppState {
     /// The `[digest]` settings this process was started with. `POST
     /// /api/v1/digest/send` delivers exactly what the scheduled loop would.
     pub(crate) digest: Arc<DigestConfig>,
+    /// The `[auth]` settings. Defaults to `local_trusted`, i.e. no login —
+    /// the provider that would enforce anything else lives in the registry.
+    pub(crate) auth: Arc<AuthConfig>,
 }
 
 /// Build the full router: ingress, health, metrics, `/api/v1`, dashboard
 /// static files.
-pub fn router(pipeline: Arc<Pipeline>, digest: DigestConfig) -> Router {
+///
+/// `auth` decides whether [`auth::authenticate`] is a gate or a pass-through.
+/// With the default (`local_trusted`) every request resolves to the local board
+/// principal, which is what makes authentication opt-in rather than a
+/// migration.
+pub fn router(pipeline: Arc<Pipeline>, digest: DigestConfig, auth: AuthConfig) -> Router {
+    let state = AppState {
+        pipeline,
+        digest: Arc::new(digest),
+        auth: Arc::new(auth),
+    };
+
+    // Asking for enforcement the process cannot deliver is a security
+    // misconfiguration, not a detail: say so at the top of the log rather than
+    // serving an open API that the operator believes is closed.
+    if state.auth.mode.requires_authentication() && state.pipeline.registry().auth().is_none() {
+        warn!(
+            "[auth] mode is `authenticated` but no auth provider is registered — every route is \
+             being served unauthenticated; set `[auth] provider` to a compiled-in provider"
+        );
+    }
+
+    let supports_login = state
+        .pipeline
+        .registry()
+        .auth()
+        .is_some_and(|provider| provider.supports_login());
+
     // The dashboard dev server runs on another port, so /api/v1 — and only
     // /api/v1 — gets permissive CORS. Ingress stays same-origin: webhook
     // sources are servers, not browsers.
-    let api = Router::new()
+    let mut api = Router::new()
         .route("/status", get(api::status))
         .route("/charter", get(api::charter).put(api::put_charter))
         .route("/digest", get(api::digest))
@@ -56,12 +89,23 @@ pub fn router(pipeline: Arc<Pipeline>, digest: DigestConfig) -> Router {
             "/policies/{channel}/{conversation}",
             get(api::get_policy).put(api::put_policy),
         )
-        .layer(
-            CorsLayer::new()
-                .allow_origin(Any)
-                .allow_methods([Method::GET, Method::PUT, Method::POST])
-                .allow_headers(Any),
-        );
+        // Public: what the dashboard reads before it has any credential.
+        .route("/auth/mode", get(auth::mode))
+        // Protected: resolves to the local board principal when auth is off.
+        .route("/auth/me", get(auth::me));
+
+    // Mounted only when the provider actually issues sessions. A token-only
+    // deployment serves no login route at all, so there is nothing to probe.
+    if supports_login {
+        api = api.route("/auth/login", post(auth::login));
+    }
+
+    let api = api.layer(
+        CorsLayer::new()
+            .allow_origin(Any)
+            .allow_methods([Method::GET, Method::PUT, Method::POST])
+            .allow_headers(Any),
+    );
 
     let app = Router::new()
         .route("/healthz", get(healthz))
@@ -71,7 +115,17 @@ pub fn router(pipeline: Arc<Pipeline>, digest: DigestConfig) -> Router {
         .route("/metrics", get(metrics))
         .route("/ingress/{channel}", post(ingress::bare))
         .route("/ingress/{channel}/{*rest}", post(ingress::with_path))
-        .nest("/api/v1", api);
+        .nest("/api/v1", api)
+        // `route_layer`, not `layer`: authentication runs only for requests
+        // that match a route, so an unknown path stays a 404 instead of
+        // becoming a 401 that maps which paths exist — and the dashboard's
+        // static files, mounted as the fallback below, stay reachable. A login
+        // form has to load before anyone can log in; the data it then asks for
+        // is what this layer guards.
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            auth::authenticate,
+        ));
 
     // Serve the built dashboard when it exists; otherwise point at the docs
     // instead of returning bare 404s for every page load.
@@ -81,16 +135,19 @@ pub fn router(pipeline: Arc<Pipeline>, digest: DigestConfig) -> Router {
         app.fallback(dashboard_missing)
     };
 
-    app.with_state(AppState {
-        pipeline,
-        digest: Arc::new(digest),
-    })
+    app.with_state(state)
 }
 
 /// Bind `bind` (e.g. `0.0.0.0:8100`) and serve until ctrl-c. `digest` is the
-/// configuration `POST /api/v1/digest/send` delivers with.
-pub async fn run(bind: &str, pipeline: Arc<Pipeline>, digest: DigestConfig) -> Result<()> {
-    let app = router(pipeline, digest);
+/// configuration `POST /api/v1/digest/send` delivers with; `auth` decides
+/// whether callers need a credential at all.
+pub async fn run(
+    bind: &str,
+    pipeline: Arc<Pipeline>,
+    digest: DigestConfig,
+    auth: AuthConfig,
+) -> Result<()> {
+    let app = router(pipeline, digest, auth);
     let listener = tokio::net::TcpListener::bind(bind)
         .await
         .map_err(|e| AsyncError::Http(format!("bind {bind}: {e}")))?;
@@ -115,9 +172,16 @@ async fn healthz() -> &'static str {
 }
 
 /// `GET /metrics` — every counter in Prometheus text exposition format.
-/// Unauthenticated and read-only, like the rest of the scrape surface;
-/// counter names and label values carry no message content.
-async fn metrics(State(state): State<AppState>) -> Response {
+///
+/// Read-only, and carries no message content — but the counter labels do name
+/// every configured channel and count every conversation, so it is **not** on
+/// the public allowlist. In `local_trusted` mode (the default) a scraper still
+/// needs no credential; in `authenticated` mode it presents one like any other
+/// caller.
+async fn metrics(State(state): State<AppState>, caller: Caller) -> Response {
+    if let Some(refusal) = caller.deny(Role::Viewer, "metrics.read") {
+        return refusal;
+    }
     (
         [(header::CONTENT_TYPE, PROMETHEUS_CONTENT_TYPE)],
         state.pipeline.metrics().render_prometheus(),
@@ -135,6 +199,17 @@ async fn dashboard_missing() -> &'static str {
 pub(crate) fn error_response(err: AsyncError) -> Response {
     match err {
         AsyncError::Verification(_) => (StatusCode::UNAUTHORIZED, "unauthorized").into_response(),
+        // The detail is the discriminator between "no such user", "wrong
+        // secret" and "expired session". It goes to the log and never to the
+        // wire, so a caller cannot probe which one it was.
+        AsyncError::Unauthorized(detail) => {
+            debug!(%detail, "unauthorized");
+            auth::unauthorized()
+        }
+        AsyncError::Forbidden { action, resource } => {
+            debug!(%action, required = %resource, "forbidden");
+            auth::forbidden()
+        }
         AsyncError::NotFound(_) => (StatusCode::NOT_FOUND, "not found").into_response(),
         other => {
             warn!(error = %other, "request failed");
@@ -153,6 +228,13 @@ mod tests {
     };
     use tower::ServiceExt;
 
+    /// Every test in this module runs with the shipped defaults — no auth
+    /// provider, `local_trusted` mode — which is the deployment shape the
+    /// optional-auth work must leave completely untouched.
+    fn test_auth() -> AuthConfig {
+        AuthConfig::default()
+    }
+
     fn test_pipeline() -> Arc<Pipeline> {
         Pipeline::new(
             Arc::new(PluginRegistry::new()),
@@ -163,7 +245,7 @@ mod tests {
     }
 
     fn test_router() -> Router {
-        router(test_pipeline(), DigestConfig::default())
+        router(test_pipeline(), DigestConfig::default(), test_auth())
     }
 
     /// A top-level human message, enough for the pipeline to count an event.
@@ -276,7 +358,7 @@ mod tests {
     #[tokio::test]
     async fn metrics_renders_prometheus_after_an_event() {
         let pipeline = test_pipeline();
-        let app = router(Arc::clone(&pipeline), DigestConfig::default());
+        let app = router(Arc::clone(&pipeline), DigestConfig::default(), test_auth());
         Arc::clone(&pipeline)
             .process_event(test_event())
             .await

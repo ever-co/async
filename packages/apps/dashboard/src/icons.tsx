@@ -46,6 +46,12 @@ const PATHS = {
   refresh: ["M21 12a9 9 0 1 1-2.6-6.4", "M21 3v6h-6"],
   alert: ["M10.3 3.9L1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z", "M12 9v4M12 17h.01"],
   info: ["M12 12m-9 0a9 9 0 1 0 18 0a9 9 0 1 0-18 0", "M12 16v-4M12 8h.01"],
+  lock: [
+    "M5 11a1 1 0 0 1 1-1h12a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1z",
+    "M8 10V7a4 4 0 0 1 8 0v3",
+  ],
+  user: ["M12 8m-4 0a4 4 0 1 0 8 0a4 4 0 1 0-8 0", "M4 21a8 8 0 0 1 16 0"],
+  signout: ["M15 17l5-5-5-5", "M20 12H9", "M9 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h3"],
 } as const satisfies Record<string, readonly string[]>;
 
 export type IconName = keyof typeof PATHS;

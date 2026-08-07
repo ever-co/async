@@ -66,10 +66,13 @@ cargo build --release -p ever-async-cli \
 
 Available features: `slack`, `discord`, `github`, `jira`, `gauzy`,
 `anthropic`, `openai`, `openrouter`, `gemini`, `grok`, `ollama`, `compat`,
-`novu`.
+`novu`, `auth-token`, `auth-local`.
 
 A config that names a provider whose feature was compiled out fails at startup
-with a message listing what the binary *does* support — never silently.
+with a message listing what the binary *does* support — never silently. The two
+auth features additionally back the `everasync auth` subcommands: `auth token`
+needs `auth-token`, `auth hash` needs `auth-local`, and each says so by name if
+you trimmed it out. See [Security & authentication](./security.md).
 
 ### The dashboard
 
@@ -140,7 +143,7 @@ docker compose up -d
 
 ## Path 4 — Kubernetes
 
-Nothing special is required — one Deployment, one Service, one Ingress. Three
+Nothing special is required — one Deployment, one Service, one Ingress. Four
 things to get right:
 
 **1. State.** SQLite is a file. Use a `PersistentVolumeClaim` and **one
@@ -164,7 +167,7 @@ volumeMounts:
     readOnly: true
 envFrom:
   - secretRef:
-      name: everasync-secrets     # SLACK_BOT_TOKEN, GITHUB_TOKEN, …
+      name: everasync-secrets     # SLACK_BOT_TOKEN, GITHUB_TOKEN, EVERASYNC_API_TOKENS, …
 ```
 
 **3. Probes.** `/healthz` returns `ok` and touches nothing expensive:
@@ -181,6 +184,29 @@ a slow dependency into a restart loop.
 
 Scrape [`/metrics`](./operations.md) with a `ServiceMonitor` or a
 `prometheus.io/scrape` annotation.
+
+**4. Authentication, if the Ingress is reachable from outside the cluster.**
+An `Ingress` object is usually a public hostname, and the API is writable, so
+this is the deployment path where the default matters most:
+
+```toml
+[auth]
+mode = "authenticated"
+provider = "token"
+
+[auth.providers.token]
+tokens_env = "EVERASYNC_API_TOKENS"
+```
+
+`EVERASYNC_API_TOKENS` goes in the same `Secret` as everything else — the
+`*_env` rule is unchanged. Mint the values with `everasync auth token`. The
+`token` provider is stateless, unlike the `local` provider's in-memory
+sessions, so it is also the one that survives a pod restart cleanly.
+
+Leave `/ingress/*` and `/healthz` out of any `nginx.ingress.kubernetes.io/auth-*`
+annotation you add at the Ingress: Slack cannot satisfy a basic-auth challenge
+and a probe that gets a 401 restarts the pod. Full treatment in
+**[Security & authentication](./security.md)**.
 
 ## Reverse proxy / TLS
 
@@ -202,11 +228,28 @@ replay attacks rejects requests that look stale, and clock skew reads as skew.
 
 Two more:
 
-- **Only `/ingress/*` needs to be public.** Slack must reach it; nothing else
-  must.
-- **`/api/v1` and `/metrics` have no authentication.** Keep them on a private
-  network or behind auth in your proxy. Ingress is different — it is protected
-  by each platform's request signature.
+- **Only `/ingress/*` needs to be reachable from the internet.** Slack must
+  reach it; nothing else must. (Ever Async's own auth allowlist is four
+  prefixes — `/ingress`, `/healthz`, and the two `/api/v1/auth/{mode,login}`
+  routes the dashboard needs before it holds a credential — but that is the
+  *app's* gate, not a reason to publish them.)
+- **`/api/v1` is a writable API, and authentication is off by default.**
+  `PUT /api/v1/charter` rewrites the rules every nudge cites, `PUT
+  /api/v1/policies/…` can silence the bot in a channel, and `POST
+  /api/v1/digest/send` sends real messages to real people. `/metrics` is not
+  public either. Ingress is different — it is protected by each platform's
+  request signature, which is why it stays anonymous.
+
+:::danger Do not put this on a public hostname unconfigured
+On a private network the default (`[auth] mode = "local_trusted"`, no
+credential required) is correct and deliberate. Reachable from the internet it
+means anyone who knows the hostname can turn your bot off.
+
+Turn on the optional [`[auth]` block](./configuration.md#auth--optional) — one
+config change with the `token` provider — and read
+**[Security & authentication](./security.md)** for the threat model, the
+role-to-endpoint table, and a lockdown checklist if you are exposed right now.
+:::
 
 ## Backups
 

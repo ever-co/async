@@ -4,7 +4,9 @@
 use dashmap::DashMap;
 use std::sync::{Arc, RwLock};
 
-use crate::plugin::{ChannelPlugin, ConnectorPlugin, LlmProvider, NotifyProvider, PluginInfo};
+use crate::plugin::{
+    AuthProvider, ChannelPlugin, ConnectorPlugin, LlmProvider, NotifyProvider, PluginInfo,
+};
 
 #[derive(Default)]
 pub struct PluginRegistry {
@@ -12,6 +14,8 @@ pub struct PluginRegistry {
     connectors: DashMap<String, Arc<dyn ConnectorPlugin>>,
     llm: RwLock<Option<Arc<dyn LlmProvider>>>,
     notifiers: DashMap<String, Arc<dyn NotifyProvider>>,
+    /// At most one. `None` means the server runs in `local_trusted` mode.
+    auth: RwLock<Option<Arc<dyn AuthProvider>>>,
 }
 
 impl PluginRegistry {
@@ -47,6 +51,14 @@ impl PluginRegistry {
         self.llm.read().expect("llm lock poisoned").clone()
     }
 
+    pub fn set_auth(&self, provider: Arc<dyn AuthProvider>) {
+        *self.auth.write().expect("auth lock poisoned") = Some(provider);
+    }
+
+    pub fn auth(&self) -> Option<Arc<dyn AuthProvider>> {
+        self.auth.read().expect("auth lock poisoned").clone()
+    }
+
     pub fn notifiers(&self) -> Vec<Arc<dyn NotifyProvider>> {
         self.notifiers.iter().map(|e| Arc::clone(&e)).collect()
     }
@@ -60,6 +72,9 @@ impl PluginRegistry {
             out.push(llm.info());
         }
         out.extend(self.notifiers.iter().map(|e| e.info()));
+        if let Some(auth) = self.auth() {
+            out.push(auth.info());
+        }
         out
     }
 }

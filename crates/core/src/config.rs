@@ -150,6 +150,33 @@ impl Default for DigestConfig {
     }
 }
 
+/// `[auth]` — optional authentication for the dashboard and REST API.
+///
+/// Off by default: a self-hosted deployment on a private network should not
+/// have to log in. Set `mode = "authenticated"` for anything reachable from
+/// the internet, and name a provider.
+///
+/// ```toml
+/// [auth]
+/// mode = "authenticated"
+/// provider = "token"
+///
+/// [auth.providers.token]
+/// tokens_env = "EVERASYNC_API_TOKENS"   # "id:role:token" triples, comma-separated
+/// ```
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct AuthConfig {
+    #[serde(default)]
+    pub mode: crate::auth::AuthMode,
+    /// Registry id of the auth provider plugin. Required when
+    /// `mode = "authenticated"`.
+    #[serde(default)]
+    pub provider: Option<String>,
+    /// `[auth.providers.<id>]` sections.
+    #[serde(default)]
+    pub providers: HashMap<String, PluginSection>,
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct AppConfig {
     #[serde(default)]
@@ -169,6 +196,9 @@ pub struct AppConfig {
     /// `[digest]` — scheduled delivery.
     #[serde(default)]
     pub digest: DigestConfig,
+    /// `[auth]` — optional; defaults to `local_trusted` (no login required).
+    #[serde(default)]
+    pub auth: AuthConfig,
     /// `[channels.slack]`, `[channels.discord]`, ...
     #[serde(default)]
     pub channels: HashMap<String, PluginSection>,
