@@ -41,3 +41,9 @@ uuid = { workspace = true }
 # very driver the old backend used, so the fixture is a genuine old file rather
 # than this crate's idea of one.
 rusqlite = { workspace = true }
+# `tests/postgres_parity.rs` runs the incumbent hand-written backend beside this
+# one against the SAME server and asserts they agree — which is what justifies
+# keeping both during the transition. A dev-dependency only: nothing this crate
+# ships knows the other exists, and the two never appear in one binary at run
+# time.
+ever-async-storage-postgres = { workspace = true }

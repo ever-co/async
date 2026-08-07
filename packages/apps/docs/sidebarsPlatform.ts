@@ -62,6 +62,7 @@ const sidebars: SidebarsConfig = {
 		'self-hosting',
 		'operations',
 		'security',
+		'sso-setup',
 		'architecture',
 		{
 			type: 'category',

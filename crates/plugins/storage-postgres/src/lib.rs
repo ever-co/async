@@ -36,6 +36,33 @@
 //! A self-hosted install pointed at Postgres runs the same statements with
 //! `tenant = "default"`. There is no branch anywhere in this file for it.
 //!
+//! ## Testing against a real Postgres
+//!
+//! The unit tests below need no database. The ones that matter — isolation
+//! between two tenants, and [`PostgresStorage::claim_event`] under genuine
+//! parallelism — do, so they live in `tests/live_postgres.rs` and are
+//! `#[ignore]`d: CI never needs a server, and nobody has to remember a flag to
+//! keep it that way. Run them against a throwaway one:
+//!
+//! ```sh
+//! docker run -d --name everasync-pg-test \
+//!     -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=everasync_test \
+//!     -p 45432:5432 postgres:17-alpine
+//! until docker exec everasync-pg-test pg_isready -U postgres -d everasync_test; do :; done
+//!
+//! export EVERASYNC_TEST_PG_URL=postgresql://postgres:postgres@127.0.0.1:45432/everasync_test
+//! cargo test -p ever-async-storage-postgres -- --ignored
+//! cargo test -p ever-async-storage-orm     -- --ignored   # same server, both suites
+//!
+//! docker rm -f everasync-pg-test
+//! ```
+//!
+//! With `EVERASYNC_TEST_PG_URL` unset each test explains the skip and passes.
+//! The second command is worth running with the first: `ever-async-storage-orm`
+//! carries a parity suite that points **both** backends at that one database and
+//! asserts they agree, which is what justifies keeping this crate and the ORM
+//! one alive at the same time.
+//!
 //! ## TLS
 //!
 //! Connections are made without TLS, which suits the intended topology: an

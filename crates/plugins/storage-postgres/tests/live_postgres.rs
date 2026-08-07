@@ -1,18 +1,30 @@
 //! Integration tests against a **real** Postgres.
 //!
 //! Every test here is `#[ignore]`d, so `cargo test` — and CI — never needs a
-//! database. Run them deliberately:
+//! database. Run them deliberately, against a throwaway server:
 //!
 //! ```sh
-//! export EVERASYNC_TEST_PG_URL=postgresql://postgres:postgres@localhost:5432/everasync_test
-//! cargo test -p ever-async-storage-postgres -- --ignored --test-threads=1
+//! docker run -d --name everasync-pg-test \
+//!     -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=everasync_test \
+//!     -p 45432:5432 postgres:17-alpine
+//! until docker exec everasync-pg-test pg_isready -U postgres -d everasync_test; do :; done
+//!
+//! export EVERASYNC_TEST_PG_URL=postgresql://postgres:postgres@127.0.0.1:45432/everasync_test
+//! cargo test -p ever-async-storage-postgres -- --ignored
+//!
+//! docker rm -f everasync-pg-test
 //! ```
+//!
+//! The same URL runs `ever-async-storage-orm`'s live tests — see that crate's
+//! `tests/live_postgres.rs` and `tests/postgres_parity.rs`, which assert that
+//! the two backends agree against the same server.
 //!
 //! Without `EVERASYNC_TEST_PG_URL` set, each test prints why it did nothing and
 //! passes, so `--ignored` on a machine with no database is not a wall of red.
 //!
 //! Every test namespaces its tenant ids with a fresh UUID, so re-runs — and
-//! parallel runs against a shared database — never collide.
+//! parallel runs against a shared database — never collide. `--test-threads=1`
+//! is therefore not needed; the tests are written to survive each other.
 
 use ever_async_core::{
     ChannelPolicy, Charter, InboundEvent, Membership, PendingNudge, Role, Storage, Tenant, UserRef,
@@ -24,6 +36,12 @@ use chrono::{DateTime, Utc};
 
 /// Connect, or explain the skip and return `None`.
 async fn storage() -> Option<PostgresStorage> {
+    storage_with_pool(4).await
+}
+
+/// [`storage`] with an explicit pool size, for the tests that need one
+/// connection per racer.
+async fn storage_with_pool(pool_size: usize) -> Option<PostgresStorage> {
     let url = match std::env::var("EVERASYNC_TEST_PG_URL") {
         Ok(url) => url,
         Err(_) => {
@@ -31,7 +49,7 @@ async fn storage() -> Option<PostgresStorage> {
             return None;
         }
     };
-    match PostgresStorage::connect(&url).await {
+    match PostgresStorage::connect_with_pool_size(&url, pool_size).await {
         Ok(s) => Some(s),
         Err(e) => panic!("EVERASYNC_TEST_PG_URL is set but unusable: {e}"),
     }
@@ -168,24 +186,54 @@ async fn two_tenants_cannot_see_each_other() {
     assert_eq!(globex_counts.context_items_attached, 0);
 }
 
-/// The gate that makes multiple replicas safe: many callers racing on one key,
-/// exactly one `true`.
+/// How many callers race for one message key. One connection each, so the
+/// contention is in Postgres rather than in the pool.
+const RACERS: usize = 32;
+
+/// **The gate that makes multiple replicas safe**: many callers racing on one
+/// key, exactly one `true`.
 ///
-/// This is the test that would fail if `claim_event` were ever rewritten as a
-/// read followed by a write.
-#[tokio::test]
+/// On SQLite this proves little — a single writer serializes the callers, so
+/// even a read-then-write would usually pass. On Postgres it is a genuine race,
+/// and three things are arranged so that it stays one:
+///
+/// 1. A **multi-threaded** runtime, so the claims are not merely interleaved on
+///    one thread but actually parallel.
+/// 2. A pool with **one connection per racer**, warmed before the start, so
+///    nobody is queued behind someone else's connection — every claim reaches
+///    the server in its own session.
+/// 3. A **barrier**, so the first racer cannot have committed before the last
+///    one has even been scheduled.
+///
+/// Without all three the test would still pass against a read-then-write
+/// implementation, which is the bug it exists to catch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[ignore = "needs EVERASYNC_TEST_PG_URL"]
 async fn concurrent_claims_elect_exactly_one_winner() {
-    let Some(s) = storage().await else { return };
+    let Some(s) = storage_with_pool(RACERS).await else {
+        return;
+    };
     let tenant = scratch_tenant("claim");
     let key = "slack:C1:1.1";
 
+    // Open every connection up front and hand them all back. deadpool creates
+    // them lazily, so without this the first racers would win the race to a
+    // connection rather than the race to the row.
+    let mut warm = Vec::with_capacity(RACERS);
+    for _ in 0..RACERS {
+        warm.push(s.pool().get().await.expect("pool should hand out a client"));
+    }
+    drop(warm);
+
     let s = std::sync::Arc::new(s);
-    let mut tasks = Vec::new();
-    for _ in 0..32 {
+    let gate = std::sync::Arc::new(tokio::sync::Barrier::new(RACERS));
+    let mut tasks = Vec::with_capacity(RACERS);
+    for _ in 0..RACERS {
         let s = std::sync::Arc::clone(&s);
+        let gate = std::sync::Arc::clone(&gate);
         let tenant = tenant.clone();
         tasks.push(tokio::spawn(async move {
+            gate.wait().await;
             s.claim_event(&tenant, key).await.unwrap()
         }));
     }

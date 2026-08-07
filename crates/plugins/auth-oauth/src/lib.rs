@@ -267,6 +267,23 @@ struct ProviderCredentials {
     /// [`ProviderKind::default_base_url`], and is the only possibility for the
     /// four providers that have no such concept.
     base_url: Option<String>,
+    /// Origin **every** one of this provider's endpoints is rewritten onto,
+    /// paths untouched. See [`OAuthConfig::with_endpoint_origin`].
+    endpoint_origin: Option<String>,
+}
+
+impl ProviderCredentials {
+    /// The URL this deployment actually calls for one of `kind`'s table
+    /// endpoints.
+    ///
+    /// An explicit endpoint origin wins; with none, `base_url` still means
+    /// exactly what it always did — a rebase only Gauzy has a concept for.
+    fn endpoint(&self, kind: ProviderKind, endpoint: &str) -> String {
+        match self.endpoint_origin.as_deref() {
+            Some(origin) => rebase_origin(origin, endpoint),
+            None => kind.endpoint_on(endpoint, self.base_url.as_deref()),
+        }
+    }
 }
 
 /// Everything [`OAuthProvider`] needs, separated from the running state so it
@@ -327,6 +344,7 @@ impl OAuthConfig {
                 client_secret: client_secret.into(),
                 pkce: kind.supports_pkce(),
                 base_url: None,
+                endpoint_origin: None,
             },
         );
         self
@@ -354,6 +372,42 @@ impl OAuthConfig {
         }
         if let Some(credentials) = self.providers.get_mut(&kind) {
             credentials.base_url = Some(base_url.into().trim_end_matches('/').to_string());
+        }
+        self
+    }
+
+    /// Serve **every** one of `kind`'s endpoints from `origin`, keeping each
+    /// path exactly as [`ProviderKind`]'s table has it.
+    ///
+    /// The escape hatch for a provider that is not where the constants say it
+    /// is. Two callers need it:
+    ///
+    /// - A self-hoster whose identity provider answers the same paths on
+    ///   another origin — an enterprise instance, or an outbound egress proxy
+    ///   that terminates the provider's hostname. [`Self::with_base_url`] is
+    ///   the narrower, config-visible version of this and covers only Gauzy,
+    ///   because Gauzy is the only one of the five whose *whole product* is
+    ///   deployable; this one makes no such claim and simply moves the origin.
+    /// - An integration test standing up a stub identity provider on
+    ///   `127.0.0.1`. That is the only way the callback half of the flow —
+    ///   code exchange, profile fetch, tenant resolution, session mint — is
+    ///   ever executed without a real OAuth application, which is why this is
+    ///   ordinary public API rather than `#[cfg(test)]`: an integration test
+    ///   is a separate crate and cannot see a `cfg(test)` item.
+    ///
+    /// Ignored for a provider that is not configured. A trailing slash is
+    /// trimmed so no endpoint grows a double one.
+    ///
+    /// 🛑 The whole flow — including presenting the client secret at the token
+    /// endpoint — then happens against `origin`. It is a deployment decision
+    /// and must never be derived from anything a request carried.
+    /// [`OAuthProvider::from_config`] deliberately reads no key that sets it:
+    /// a `base_url` on any section but `gauzy` stays a startup error, because
+    /// an operator writing one into TOML has misunderstood something, whereas
+    /// a caller assembling an [`OAuthConfig`] in code has said what they mean.
+    pub fn with_endpoint_origin(mut self, kind: ProviderKind, origin: impl Into<String>) -> Self {
+        if let Some(credentials) = self.providers.get_mut(&kind) {
+            credentials.endpoint_origin = Some(origin.into().trim_end_matches('/').to_string());
         }
         self
     }
@@ -414,6 +468,16 @@ impl OAuthConfig {
                     return Err(AsyncError::Config(format!(
                         "`[auth.providers.oauth.{kind}] base_url` must be an absolute http(s) \
                          URL, got `{base_url}`"
+                    )));
+                }
+            }
+            // Same reasoning, and the same danger: this one moves the token
+            // endpoint too, which is where the client secret is presented.
+            if let Some(origin) = &credentials.endpoint_origin {
+                if !(origin.starts_with("https://") || origin.starts_with("http://")) {
+                    return Err(AsyncError::Config(format!(
+                        "the endpoint origin for `{kind}` must be an absolute http(s) origin, \
+                         got `{origin}`"
                     )));
                 }
             }
@@ -722,8 +786,7 @@ impl OAuthProvider {
                 params.push(("code_challenge", challenge));
                 params.push(("code_challenge_method", "S256"));
             }
-            let endpoint =
-                kind.endpoint_on(kind.authorize_endpoint(), credentials.base_url.as_deref());
+            let endpoint = credentials.endpoint(kind, kind.authorize_endpoint());
             format!("{endpoint}?{}", encode_form(&params))
         };
 
@@ -779,17 +842,16 @@ impl OAuthProvider {
             params.push(("code_verifier", verifier));
         }
 
-        let base_url = credentials.base_url.as_deref();
-        let token_url = kind.endpoint_on(kind.token_endpoint(), base_url);
+        let token_url = credentials.endpoint(kind, kind.token_endpoint());
         let access_token = self.request_token(kind, &token_url, &params).await?;
 
         // The access token is now used the only way this crate ever uses one:
         // presented back to the provider that issued it. Nothing decodes it,
         // nothing verifies it, and it is dropped when this function returns.
-        let profile = self.fetch_profile(kind, base_url, &access_token).await?;
+        let profile = self.fetch_profile(kind, credentials, &access_token).await?;
         let emails = match kind.emails_endpoint() {
             Some(url) => {
-                let url = kind.endpoint_on(url, base_url);
+                let url = credentials.endpoint(kind, url);
                 Some(self.fetch_json(kind, &url, &access_token).await?)
             }
             None => None,
@@ -958,10 +1020,10 @@ impl OAuthProvider {
     async fn fetch_profile(
         &self,
         kind: ProviderKind,
-        base_url: Option<&str>,
+        credentials: &ProviderCredentials,
         access_token: &str,
     ) -> Result<Value> {
-        let url = kind.endpoint_on(kind.userinfo_endpoint(), base_url);
+        let url = credentials.endpoint(kind, kind.userinfo_endpoint());
         let first = self.fetch_json(kind, &url, access_token).await?;
 
         match providers::probe_profile(kind, &first) {
@@ -972,7 +1034,7 @@ impl OAuthProvider {
             )),
             providers::ProfileProbe::TryFallback => match kind.profile_fallback_endpoint() {
                 Some(fallback) => {
-                    let url = kind.endpoint_on(fallback, base_url);
+                    let url = credentials.endpoint(kind, fallback);
                     self.fetch_json(kind, &url, access_token).await
                 }
                 None => Err(reject(
@@ -1158,6 +1220,23 @@ fn encode_form(params: &[(&str, &str)]) -> String {
         })
         .collect::<Vec<_>>()
         .join("&")
+}
+
+/// `endpoint` with its scheme and authority replaced by `origin`.
+///
+/// The path — and anything after it — is preserved byte for byte: a provider's
+/// paths are the provider's, and only *where* it is served moves. Anything that
+/// is not an absolute URL is returned untouched rather than turned into a
+/// plausible-looking wrong one.
+fn rebase_origin(origin: &str, endpoint: &str) -> String {
+    let Some((_scheme, authority_and_path)) = endpoint.split_once("://") else {
+        return endpoint.to_string();
+    };
+    match authority_and_path.find('/') {
+        Some(at) => format!("{origin}{}", &authority_and_path[at..]),
+        // An endpoint that is a bare origin keeps being one.
+        None => origin.to_string(),
+    }
 }
 
 /// Lower-case a domain and drop a leading `@`, so `"@Ever.co"` and `"ever.co"`
@@ -1385,6 +1464,120 @@ mod tests {
         );
         // The trailing slash on base_url did not become a double slash.
         assert!(!url.contains("example//"), "{url}");
+    }
+
+    /// The seam that lets the callback half of the flow be driven against a
+    /// stub identity provider (`crates/server/tests/oauth_e2e.rs`) and lets a
+    /// self-hoster point a provider at another origin: every endpoint moves,
+    /// every path survives, and nothing about it is readable from TOML.
+    #[test]
+    fn an_endpoint_origin_moves_every_endpoint_and_keeps_every_path() {
+        const ORIGIN: &str = "http://127.0.0.1:54321";
+
+        let config = OAuthConfig::new(BASE)
+            .with_provider(ProviderKind::Slack, "id", "secret")
+            .with_provider(ProviderKind::GitHub, "id", "secret")
+            // A trailing slash must not become a double one.
+            .with_endpoint_origin(ProviderKind::Slack, format!("{ORIGIN}/"))
+            .with_endpoint_origin(ProviderKind::GitHub, ORIGIN);
+        let p = OAuthProvider::new(config).expect("provider");
+
+        for kind in [ProviderKind::Slack, ProviderKind::GitHub] {
+            let credentials = p.credentials(kind).expect("configured");
+            let table = [
+                kind.authorize_endpoint(),
+                kind.token_endpoint(),
+                kind.userinfo_endpoint(),
+            ];
+            for endpoint in table.into_iter().chain(kind.emails_endpoint()) {
+                let moved = credentials.endpoint(kind, endpoint);
+                let path = endpoint
+                    .split_once("://")
+                    .and_then(|(_, rest)| rest.find('/').map(|at| &rest[at..]))
+                    .expect("every table endpoint has a path");
+                assert_eq!(moved, format!("{ORIGIN}{path}"), "{endpoint}");
+                // The trailing slash Slack's origin was given did not survive
+                // as a double one where the path joins on.
+                assert!(!moved.contains("54321//"), "double slash: {moved}");
+            }
+        }
+
+        // GitHub's two origins collapse onto the one stub, which is the point:
+        // `github.com` and `api.github.com` are the same host in a test.
+        let github = p.credentials(ProviderKind::GitHub).expect("configured");
+        assert_eq!(
+            github.endpoint(
+                ProviderKind::GitHub,
+                ProviderKind::GitHub.authorize_endpoint()
+            ),
+            format!("{ORIGIN}/login/oauth/authorize")
+        );
+        assert_eq!(
+            github.endpoint(
+                ProviderKind::GitHub,
+                ProviderKind::GitHub.userinfo_endpoint()
+            ),
+            format!("{ORIGIN}/user")
+        );
+
+        // The authorize URL the browser is sent to moves with everything else.
+        let (url, _) = p.authorize_url("slack", REDIRECT).expect("authorize url");
+        assert!(
+            url.starts_with(&format!("{ORIGIN}/openid/connect/authorize?")),
+            "{url}"
+        );
+
+        // A provider with no origin set is untouched, and so is an unconfigured
+        // one — setting an origin for it must not enable it.
+        let config = OAuthConfig::new(BASE)
+            .with_provider(ProviderKind::Google, "id", "secret")
+            .with_endpoint_origin(ProviderKind::Discord, ORIGIN);
+        let p = OAuthProvider::new(config).expect("provider");
+        assert_eq!(p.enabled_providers(), vec![ProviderKind::Google]);
+        let (url, _) = p.authorize_url("google", REDIRECT).expect("authorize url");
+        assert!(
+            url.starts_with(ProviderKind::Google.authorize_endpoint()),
+            "{url}"
+        );
+    }
+
+    /// An origin that is not an origin would send the client secret somewhere
+    /// unintended, so it fails at boot exactly like a bad `base_url`.
+    #[test]
+    fn an_endpoint_origin_that_is_not_an_origin_fails_at_boot() {
+        let message = config_message(
+            OAuthProvider::new(
+                OAuthConfig::new(BASE)
+                    .with_provider(ProviderKind::Slack, "id", "secret")
+                    .with_endpoint_origin(ProviderKind::Slack, "127.0.0.1:54321"),
+            )
+            .unwrap_err(),
+        );
+        assert!(message.contains("endpoint origin"), "{message}");
+        assert!(message.contains("slack"), "{message}");
+    }
+
+    /// There is no TOML key for it: a `base_url` on a non-Gauzy section stays
+    /// the startup error it has always been, so this seam cannot be reached by
+    /// editing a config file.
+    #[test]
+    fn no_config_key_sets_an_endpoint_origin() {
+        const VAR: &str = "EVERASYNC_TEST_OAUTH_SECRET_G1";
+        std::env::set_var(VAR, "secret");
+
+        for key in ["endpoint_origin", "origin"] {
+            let p = OAuthProvider::from_config(&section(&format!(
+                "base_url = \"https://async.ever.co\"\n[slack]\nclient_id = \"s\"\nclient_secret_env = \"{VAR}\"\n{key} = \"http://127.0.0.1:1\"\n"
+            )))
+            .expect("an unknown scalar key is not a section, so it is ignored");
+            let (url, _) = p.authorize_url("slack", REDIRECT).expect("authorize url");
+            assert!(
+                url.starts_with(ProviderKind::Slack.authorize_endpoint()),
+                "`{key}` moved the flow off slack.com: {url}"
+            );
+        }
+
+        std::env::remove_var(VAR);
     }
 
     #[test]

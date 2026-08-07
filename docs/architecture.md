@@ -1,5 +1,5 @@
 ---
-sidebar_position: 7
+sidebar_position: 8
 title: Architecture
 description: Crate tiers, the five plugin traits, and how to write a new plugin — the contributor on-ramp.
 ---

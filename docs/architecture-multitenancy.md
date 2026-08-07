@@ -1,5 +1,5 @@
 ---
-sidebar_position: 8
+sidebar_position: 9
 title: Multi-tenancy
 description: How Ever Async runs as a SaaS and as a single-company self-hosted install from the same binary.
 ---

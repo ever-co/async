@@ -294,6 +294,10 @@ nothing. Setting up Ever Gauzy SSO — including the exact `POST /oauth/clients`
 call an operator runs and the redirect URI to register — is
 [Ever Gauzy SSO](./integrations/gauzy-sso.md).
 
+→ **[Setting up SSO](./sso-setup.md)** is the page to follow while creating the
+applications: the exact redirect URI per provider and host, the exact scopes, the
+credential fields to copy back, and what every first-attempt failure looks like.
+
 :::danger Ever Async never holds a provider's token-signing secret
 Ever Gauzy signs every access token, in every tenant, with one global HS256
 secret — so anything holding it can mint a token for any user anywhere. Ever

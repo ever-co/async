@@ -45,6 +45,40 @@
 //! A database URL usually carries a password. It is never logged, never put in
 //! an error, and never reachable through `Debug`; sqlx's own statement logging
 //! is switched off for the same reason.
+//!
+//! ## Testing against a real Postgres
+//!
+//! `tests/storage.rs` runs the whole [`Storage`] contract against SQLite on
+//! every `cargo test`. That is not enough for SaaS: SQLite has a single writer,
+//! so the two properties a multi-replica deployment actually rests on — that
+//! [`OrmStorage::claim_event`] elects exactly one winner under parallelism, and
+//! that several replicas can migrate one database at the same instant — are
+//! trivially true there and genuinely raced on Postgres. The dialect branch in
+//! [`OrmStorage::counters_since`] is likewise unreachable without one.
+//!
+//! Those tests live in `tests/live_postgres.rs`, and `tests/postgres_parity.rs`
+//! runs this backend **beside** the hand-written `ever-async-storage-postgres`
+//! against the same server, asserting that each reads what the other wrote —
+//! which is the claim that justifies keeping both during the transition. All of
+//! them are `#[ignore]`d, so CI never needs a database. Run them deliberately:
+//!
+//! ```sh
+//! docker run -d --name everasync-pg-test \
+//!     -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=everasync_test \
+//!     -p 45432:5432 postgres:17-alpine
+//! until docker exec everasync-pg-test pg_isready -U postgres -d everasync_test; do :; done
+//!
+//! export EVERASYNC_TEST_PG_URL=postgresql://postgres:postgres@127.0.0.1:45432/everasync_test
+//! cargo test -p ever-async-storage-orm      -- --ignored
+//! cargo test -p ever-async-storage-postgres -- --ignored   # same server
+//!
+//! docker rm -f everasync-pg-test
+//! ```
+//!
+//! With `EVERASYNC_TEST_PG_URL` unset each test explains the skip and passes.
+//! The tests that care which backend created the tables give themselves a
+//! private Postgres schema, so they never depend on the order the rest of the
+//! run happened to take.
 
 pub mod entity;
 mod map;
@@ -60,6 +94,7 @@ use sea_orm::sea_query::{Alias, Expr, Func, OnConflict};
 use sea_orm::{
     ColumnTrait, Condition, ConnectOptions, ConnectionTrait, Database, DatabaseConnection,
     DbBackend, DbErr, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set,
+    TransactionTrait,
 };
 use std::time::Duration;
 
@@ -79,6 +114,14 @@ const DEFAULT_POOL_SIZE: u32 = 16;
 /// exhausted by a stalled query would hang every request forever instead of
 /// failing one of them.
 const POOL_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Advisory-lock key held while the schema is migrated on Postgres.
+///
+/// **Deliberately the same value `ever-async-storage-postgres` uses.** Postgres
+/// advisory locks share one key space, so using its key means a rolling restart
+/// that has both backends live — the one situation where the two race to create
+/// the same tables — is serialized as well.
+const SCHEMA_LOCK_KEY: i64 = 0x4556_4153_594e_4301;
 
 /// Which database a URL points at.
 ///
@@ -255,9 +298,55 @@ impl OrmStorage {
     /// on every start: a database already at the current version does nothing,
     /// and one written by the old hand-rolled schema is adopted in place.
     async fn migrate(&self) -> Result<()> {
-        Migrator::up(&self.db, None)
+        match self.backend {
+            // The only backend where several *processes* migrate one database
+            // at the same instant.
+            OrmBackend::Postgres => self.migrate_under_advisory_lock().await,
+            OrmBackend::Sqlite | OrmBackend::MySql => Migrator::up(&self.db, None)
+                .await
+                .map_err(db_error("migrate")),
+        }
+    }
+
+    /// Migrate with the schema gated by a Postgres advisory lock.
+    ///
+    /// 🛑 **`CREATE TABLE IF NOT EXISTS` is not race-safe in Postgres.** The
+    /// existence check and the catalog insert are separate steps, so two
+    /// connections creating the same table at the same moment both pass the
+    /// check and the loser gets
+    ///
+    /// ```text
+    /// duplicate key value violates unique constraint "pg_type_typname_nsp_index"
+    /// ```
+    ///
+    /// — it fails to boot. A SaaS rollout starts every replica at once against
+    /// one database, so that is not a corner case, it is the normal path; it was
+    /// observed against a real Postgres 17 before this lock existed. The same
+    /// reasoning is why `ever-async-storage-postgres` takes a lock around its
+    /// own `CREATE TABLE IF NOT EXISTS` block, and this uses that crate's key so
+    /// the two exclude each other as well as themselves.
+    ///
+    /// The lock is **transaction-scoped**, and the migrations run inside that
+    /// same transaction: a replica that dies mid-migration takes its
+    /// transaction down with it, which releases the lock and rolls the
+    /// half-written schema back, rather than wedging every other replica behind
+    /// a lock nobody will ever release. On Postgres DDL is transactional, so
+    /// this costs nothing.
+    async fn migrate_under_advisory_lock(&self) -> Result<()> {
+        let gate = self
+            .db
+            .begin()
             .await
-            .map_err(|e| AsyncError::Storage(format!("migrate: {e}")))
+            .map_err(db_error("begin the schema transaction"))?;
+        // The key is a compile-time `i64`, not a runtime value, so there is
+        // nothing here that a caller could turn into syntax.
+        gate.execute_unprepared(&format!("SELECT pg_advisory_xact_lock({SCHEMA_LOCK_KEY})"))
+            .await
+            .map_err(db_error("take the schema lock"))?;
+        Migrator::up(&gate, None)
+            .await
+            .map_err(db_error("migrate"))?;
+        gate.commit().await.map_err(db_error("commit the schema"))
     }
 }
 

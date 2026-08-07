@@ -1281,6 +1281,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "ever-async-core",
+ "ever-async-storage-postgres",
  "rusqlite",
  "sea-orm",
  "sea-orm-migration",
