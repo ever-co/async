@@ -1,0 +1,111 @@
+name: k8s-build
+# Build BOTH Ever Async container images on the self-hosted ARC runners and push them
+# to GHCR, where ArgoCD + ArgoCD Image Updater pick them up:
+#
+#   ghcr.io/ever-co/everasync        <- root Dockerfile          (Rust binary + dashboard)
+#   ghcr.io/ever-co/everasync-docs   <- .deploy/docker/docs/Dockerfile (docs site)
+#
+# ── Why `secrets.GHCR_PUSH_TOKEN || secrets.GITHUB_TOKEN` ────────────────────────────
+# A GHCR package that has not yet been LINKED to its repository does not inherit that
+# repo's permissions, so the workflow's own GITHUB_TOKEN gets a **403 on the blob HEAD**
+# during the very first push of a brand-new package. GHCR_PUSH_TOKEN (evereq *classic*
+# PAT, scopes: repo + write:packages) is therefore tried first — note a fine-grained PAT
+# will not work either, they cannot authenticate to ghcr.io at all.
+# The `org.opencontainers.image.source` label set below is what auto-links the package
+# to this repo on the first successful push; from then on the plain GITHUB_TOKEN
+# fallback is sufficient and the secret can be dropped.
+on:
+  workflow_dispatch:
+  # Deliberately NO path filter: this is a Rust workspace, so a change to any crate,
+  # to Cargo.toml/Cargo.lock, or to the dashboard can change the shipped binary. Every
+  # push to a release branch rebuilds.
+  push:
+    branches: [develop, stage, main]
+concurrency:
+  group: k8s-build-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+  packages: write
+jobs:
+  build:
+    name: build (${{ matrix.name }})
+    # RUNNER_LINUX_X64_8 — the 8-core ARC pool. `cargo build --release` over the whole
+    # workspace is heavy (rusqlite's `bundled` feature compiles SQLite from C source),
+    # so the 4-core pool is not enough here.
+    runs-on: ${{ vars.RUNNER_LINUX_X64_8 || 'ubuntu-latest' }}
+    strategy:
+      # One leg must not cancel the other: an unlinked-package 403 on the brand-new
+      # docs package should not abort a server image build that is already fine.
+      fail-fast: false
+      matrix:
+        include:
+          - name: server
+            image: ghcr.io/${{ github.repository_owner }}/everasync
+            file: Dockerfile
+          - name: docs
+            image: ghcr.io/${{ github.repository_owner }}/everasync-docs
+            file: .deploy/docker/docs/Dockerfile
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: evereq
+          password: ${{ secrets.GHCR_PUSH_TOKEN || secrets.GITHUB_TOKEN }}
+
+      # Branch -> image tag. develop=dev, stage=stage, main=prod; anything else keeps a
+      # sanitized ref name so a one-off branch build can never land on an env tag.
+      - id: t
+        name: Resolve branch -> tag
+        run: |
+          case "${GITHUB_REF_NAME}" in
+            develop)     echo "tag=dev" >> "$GITHUB_OUTPUT" ;;
+            stage)       echo "tag=stage" >> "$GITHUB_OUTPUT" ;;
+            main|master) echo "tag=prod" >> "$GITHUB_OUTPUT" ;;
+            *)           echo "tag=${GITHUB_REF_NAME//\//-}" >> "$GITHUB_OUTPUT" ;;
+          esac
+
+      # ── Push attempt 1 of 2 ───────────────────────────────────────────────────────
+      # continue-on-error so a transient GHCR 403/5xx does not fail the leg outright;
+      # the retry below is the real gate. See the header comment: a package that is not
+      # yet linked to the repo 403s on the blob HEAD, and a matrix pushing two images
+      # concurrently reliably trips it on a first run.
+      - id: push
+        name: Build and push ${{ matrix.image }}
+        continue-on-error: true
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ${{ matrix.file }}
+          push: true
+          tags: |
+            ${{ matrix.image }}:${{ steps.t.outputs.tag }}
+            ${{ matrix.image }}:sha-${{ github.sha }}
+          cache-from: type=registry,ref=${{ matrix.image }}:buildcache
+          cache-to: type=registry,ref=${{ matrix.image }}:buildcache,mode=max
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+
+      - name: Wait out the transient GHCR 403
+        if: steps.push.outcome == 'failure'
+        run: sleep 45
+
+      # ── Push attempt 2 of 2 ───────────────────────────────────────────────────────
+      # No continue-on-error: if this one fails the leg fails, loudly. That is also the
+      # correct outcome when .deploy/docker/docs/Dockerfile is genuinely missing.
+      - name: Build and push ${{ matrix.image }} (retry)
+        if: steps.push.outcome == 'failure'
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ${{ matrix.file }}
+          push: true
+          tags: |
+            ${{ matrix.image }}:${{ steps.t.outputs.tag }}
+            ${{ matrix.image }}:sha-${{ github.sha }}
+          cache-from: type=registry,ref=${{ matrix.image }}:buildcache
+          cache-to: type=registry,ref=${{ matrix.image }}:buildcache,mode=max
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}

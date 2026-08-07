@@ -1,0 +1,23 @@
+{
+	// Not used for compilation — Docusaurus builds through its own Babel
+	// pipeline. This file exists for the editor and for `pnpm typecheck`.
+	"extends": "@docusaurus/tsconfig",
+	"compilerOptions": {
+		"baseUrl": ".",
+		"types": ["@docusaurus/module-type-aliases"],
+		// Force @types/react + @types/react-dom to the 18.x copies pinned in this
+		// app's devDependencies. Several Docusaurus 3 packages transitively pull
+		// @types/react@19, whose ReactNode includes `bigint`; at a JSX call site
+		// tsc then resolves two different ReactNodes and reports TS2786
+		// ("'Link' cannot be used as a JSX component"). Pinning the paths keeps
+		// every consumer inside this app on 18.x.
+		"paths": {
+			"@site/*": ["./*"],
+			"react": ["./node_modules/@types/react"],
+			"react/*": ["./node_modules/@types/react/*"],
+			"react-dom": ["./node_modules/@types/react-dom"],
+			"react-dom/*": ["./node_modules/@types/react-dom/*"]
+		}
+	},
+	"exclude": ["build", ".docusaurus", "node_modules"]
+}

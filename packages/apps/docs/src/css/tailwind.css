@@ -1,0 +1,64 @@
+@import 'tailwindcss' layer(utilities);
+
+/*
+ * Tailwind v4, CSS-based configuration — same setup as the Ever Works and
+ * Cloc docs apps.
+ *
+ * `layer(utilities)` disables Preflight on purpose: Preflight would fight
+ * Docusaurus/Infima's own base styles (headings, lists, tables all lose their
+ * sizing). Content detection is automatic in v4, so there is no `content` key.
+ */
+
+/* Docusaurus signals dark mode with data-theme="dark", not a `.dark` class. */
+@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
+
+@theme {
+	/* Fonts: system stack only — the Ever Works design system ships no webfont. */
+	--font-sans:
+		-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+	--font-mono: 'SFMono-Regular', 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace;
+
+	/* Ever Async surfaces (see the brand-override block in custom.css). */
+	--color-ea-bg: #0f1419;
+	--color-ea-surface: #0a0a0a;
+	--color-ea-card: #1e293b;
+	--color-ea-card-border: #232f43;
+	--color-ea-border: #ffffff17;
+	--color-ea-fg: #e2e8f0;
+	--color-ea-muted: #94a3b8;
+	--color-ea-accent: #6763ee;
+	--color-ea-link: #7094ef;
+
+	/* Status accents. */
+	--color-ea-success: #05df72;
+	--color-ea-warning: #f59e0b;
+	--color-ea-danger: #ef4444;
+	--color-ea-info: #3b82f6;
+
+	/* Radius scale: 10px containers, 8px controls, pills. */
+	--radius-ea: 10px;
+	--radius-ea-control: 8px;
+
+	/* Animations used by the footer status dot. */
+	--animate-pulse-scale: pulseScale 2s ease-in-out infinite;
+	--animate-fade-in: fadeIn 0.2s ease-out;
+}
+
+@keyframes pulseScale {
+	0%,
+	100% {
+		transform: scale(1);
+	}
+	50% {
+		transform: scale(1.5);
+	}
+}
+
+@keyframes fadeIn {
+	0% {
+		opacity: 0;
+	}
+	100% {
+		opacity: 1;
+	}
+}

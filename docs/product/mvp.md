@@ -1,3 +1,9 @@
+---
+sidebar_position: 1
+title: MVP scope
+description: What shipped in the first version of Ever Async, what was cut on purpose, and the riskiest assumption the product rests on.
+---
+
 # Ever Async — MVP scope
 
 The product thesis (from the founding LinkedIn post): good async communication

@@ -1,3 +1,9 @@
+---
+sidebar_position: 2
+title: Naming decision
+description: Why the product is called Ever Async — the shortlist, the domain sweep, and why each runner-up lost.
+---
+
 # Naming decision — "Ever Async"
 
 Decided 2026-08-06 after a naming brainstorm + registry-RDAP availability sweep.

@@ -1,0 +1,7 @@
+# Docusaurus build + cache artifacts
+/build/
+/.docusaurus/
+.cache-loader/
+
+# Local search index scratch
+/.easyops-search/

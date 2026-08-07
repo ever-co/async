@@ -18,7 +18,10 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates/ crates/
 
 # -p ever-async-cli builds the `everasync` bin with all default plugin features.
-RUN cargo build --release -p ever-async-cli
+# --locked: build the exact dependency graph in Cargo.lock. Without it cargo may
+# silently re-resolve and ship a different set of crates than CI tested, and a
+# Cargo.lock that has drifted from Cargo.toml fails here instead of in production.
+RUN cargo build --release --locked -p ever-async-cli
 
 # ── Stage 2: Dashboard builder ────────────────────────────────────────────
 FROM node:22-slim AS web-builder
@@ -40,8 +43,10 @@ RUN pnpm --filter @ever-async/dashboard build
 FROM debian:bookworm-slim
 
 # ca-certificates: outbound TLS to Slack/GitHub/Jira/Gauzy/Anthropic/Novu.
+# curl: the HEALTHCHECK probe below — debian-slim ships neither curl nor wget, and
+# the container must be able to answer "am I healthy?" without an external tool.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --system everasync \
     && useradd --system --gid everasync --home-dir /app --shell /usr/sbin/nologin everasync
@@ -49,15 +54,28 @@ RUN apt-get update \
 WORKDIR /app
 COPY --from=rust-builder /build/target/release/everasync /usr/local/bin/everasync
 
-# Keep the dist path relative to WORKDIR — the server's static fallback
-# serves packages/apps/dashboard/dist from the working directory.
+# Keep the dist path relative to WORKDIR (/app) — the server's static fallback
+# resolves DASHBOARD_DIST = "packages/apps/dashboard/dist" against the process
+# working directory (crates/server/src/lib.rs). Land it anywhere else and the
+# router silently falls back to the "dashboard is not built" stub instead of
+# serving the SPA, so this path must stay in lockstep with that constant.
 COPY --from=web-builder /build/packages/apps/dashboard/dist packages/apps/dashboard/dist
 
 # /app/data is the mount point for persistent state; point [storage] path at
 # /app/data/everasync.db (see docker-compose.yml and docs/self-hosting.md).
 RUN mkdir -p /app/data && chown -R everasync:everasync /app
 
+# Unprivileged from here on: the server needs no root capability, and /app —
+# including the /app/data volume mount point — is already owned by this user.
 USER everasync
 EXPOSE 8100
+
+# 8100 is the default `[server] bind` (0.0.0.0:8100, crates/core/src/config.rs).
+# /healthz is the cheap liveness route (crates/server/src/lib.rs) — it touches no
+# storage and no plugin, so probing it can never wedge the process the way a probe
+# on a real route would. start-period covers plugin registry + SQLite open on boot.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+    CMD curl -fsS http://127.0.0.1:8100/healthz || exit 1
+
 ENTRYPOINT ["everasync"]
 CMD ["serve"]

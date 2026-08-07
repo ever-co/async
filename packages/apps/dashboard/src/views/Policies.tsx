@@ -1,31 +1,43 @@
-import { createSignal } from "solid-js";
+import { createSignal, Show } from "solid-js";
 import type { ChannelPolicy, Sensitivity } from "../api";
-import { DEFAULT_POLICY, loadPolicy, savePolicy } from "../api";
+import { DEFAULT_POLICY, errorText, loadPolicy, savePolicy } from "../api";
+import { Note, Panel, toast } from "../ui";
+
+const SENSITIVITIES: Sensitivity[] = ["conservative", "balanced", "high"];
 
 export default function Policies() {
   const [channel, setChannel] = createSignal("slack");
   const [conversation, setConversation] = createSignal("");
   const [policy, setPolicy] = createSignal<ChannelPolicy>({ ...DEFAULT_POLICY });
-  const [note, setNote] = createSignal("");
+  const [origin, setOrigin] = createSignal("Showing built-in defaults — nothing loaded yet.");
   const [busy, setBusy] = createSignal(false);
+
+  const ready = () => channel().trim() !== "" && conversation().trim() !== "";
 
   const set = <K extends keyof ChannelPolicy>(key: K, value: ChannelPolicy[K]) =>
     setPolicy({ ...policy(), [key]: value });
 
-  const num = (raw: string, fallback: number) => {
+  const num = (raw: string, fallback: number): number => {
     const n = Number(raw);
     return Number.isFinite(n) ? n : fallback;
   };
 
   async function load() {
     setBusy(true);
-    setNote("");
     try {
-      const stored = await loadPolicy(channel(), conversation());
-      setPolicy(stored ?? { ...DEFAULT_POLICY });
-      setNote(stored ? "Loaded stored policy." : "No stored policy — showing defaults.");
+      const stored = await loadPolicy(channel().trim(), conversation().trim());
+      // Spread over the defaults so a policy stored before a field existed
+      // still populates every control.
+      setPolicy(stored ? { ...DEFAULT_POLICY, ...stored } : { ...DEFAULT_POLICY });
+      setOrigin(
+        stored
+          ? `Loaded the stored policy for ${channel()} / ${conversation()}.`
+          : `No stored policy for ${channel()} / ${conversation()} — showing defaults.`,
+      );
+      toast("success", stored ? "Policy loaded." : "No stored policy — defaults shown.");
     } catch (e) {
-      setNote(`Load failed: ${e instanceof Error ? e.message : String(e)}`);
+      setOrigin(`Load failed: ${errorText(e)}`);
+      toast("error", `Load failed — ${errorText(e)}`);
     } finally {
       setBusy(false);
     }
@@ -33,94 +45,126 @@ export default function Policies() {
 
   async function save() {
     setBusy(true);
-    setNote("");
     try {
-      await savePolicy(channel(), conversation(), policy());
-      setNote("Policy saved.");
+      await savePolicy(channel().trim(), conversation().trim(), policy());
+      setOrigin(`Saved the policy for ${channel()} / ${conversation()}.`);
+      toast("success", "Policy saved.");
     } catch (e) {
-      setNote(`Save failed: ${e instanceof Error ? e.message : String(e)}`);
+      setOrigin(`Save failed: ${errorText(e)}`);
+      toast("error", `Save failed — ${errorText(e)}`);
     } finally {
       setBusy(false);
     }
   }
 
   return (
-    <section>
-      <header class="view-head">
-        <h1>Policies</h1>
-      </header>
-      <div class="panel form">
-        <div class="row">
-          <label>
-            Channel
-            <input
-              value={channel()}
-              placeholder="slack"
-              onInput={(e) => setChannel(e.currentTarget.value)}
-            />
-          </label>
-          <label>
-            Conversation
-            <input
-              value={conversation()}
-              placeholder="C0123456789"
-              onInput={(e) => setConversation(e.currentTarget.value)}
-            />
-          </label>
-          <button class="primary" disabled={busy() || !channel() || !conversation()} onClick={load}>
-            Load
-          </button>
+    <>
+      <Panel title="Conversation">
+        <div class="panel-body stack">
+          <div class="row">
+            <label>
+              Channel
+              <input
+                value={channel()}
+                placeholder="slack"
+                onInput={(e) => setChannel(e.currentTarget.value)}
+              />
+            </label>
+            <label>
+              Conversation
+              <input
+                value={conversation()}
+                placeholder="C0123456789"
+                onInput={(e) => setConversation(e.currentTarget.value)}
+              />
+            </label>
+            <button class="btn" type="button" disabled={busy() || !ready()} onClick={() => void load()}>
+              Load
+            </button>
+          </div>
+          <p class="hint">{origin()}</p>
         </div>
-        <hr />
-        <div class="row">
-          <label class="check">
-            <input
-              type="checkbox"
-              checked={policy().enabled}
-              onChange={(e) => set("enabled", e.currentTarget.checked)}
-            />
-            Enabled
-          </label>
-          <label>
-            Sensitivity
-            <select
-              value={policy().sensitivity}
-              onChange={(e) => set("sensitivity", e.currentTarget.value as Sensitivity)}
+      </Panel>
+
+      <Panel title="Behaviour">
+        <div class="panel-body stack">
+          <div class="row">
+            <label class="check">
+              <input
+                type="checkbox"
+                checked={policy().enabled}
+                onChange={(e) => set("enabled", e.currentTarget.checked)}
+              />
+              Enabled
+            </label>
+            <label class="check">
+              <input
+                type="checkbox"
+                checked={policy().unfurl_links}
+                onChange={(e) => set("unfurl_links", e.currentTarget.checked)}
+              />
+              Unfurl links
+            </label>
+          </div>
+          <p class="hint">
+            Unfurling enriches links the author already posted with live connector status — whether
+            the PR is approved or the ticket is blocked, not just its title.
+          </p>
+          <div class="row">
+            <label>
+              Sensitivity
+              <select
+                value={policy().sensitivity}
+                onChange={(e) => set("sensitivity", e.currentTarget.value as Sensitivity)}
+              >
+                {SENSITIVITIES.map((s) => (
+                  <option value={s}>{s}</option>
+                ))}
+              </select>
+            </label>
+            <label>
+              Nudge delay (seconds)
+              <input
+                type="number"
+                min="0"
+                step="1"
+                value={policy().nudge_delay_secs}
+                onInput={(e) => set("nudge_delay_secs", num(e.currentTarget.value, 150))}
+              />
+            </label>
+            <label>
+              Min confidence
+              <input
+                type="number"
+                min="0"
+                max="1"
+                step="0.05"
+                value={policy().min_confidence}
+                onInput={(e) => set("min_confidence", num(e.currentTarget.value, 0.7))}
+              />
+            </label>
+          </div>
+          <Show when={policy().quiet_hours}>
+            {(hours) => (
+              <Note>
+                Quiet hours <code>{hours().start}</code>–<code>{hours().end}</code> UTC are stored
+                for this conversation and are preserved on save. Edit them in{" "}
+                <code>everasync.toml</code>.
+              </Note>
+            )}
+          </Show>
+          <div class="row">
+            <button
+              class="btn primary"
+              type="button"
+              disabled={busy() || !ready()}
+              onClick={() => void save()}
             >
-              <option value="conservative">conservative</option>
-              <option value="balanced">balanced</option>
-              <option value="high">high</option>
-            </select>
-          </label>
-          <label>
-            Nudge delay (secs)
-            <input
-              type="number"
-              min="0"
-              step="1"
-              value={policy().nudge_delay_secs}
-              onInput={(e) => set("nudge_delay_secs", num(e.currentTarget.value, 150))}
-            />
-          </label>
-          <label>
-            Min confidence
-            <input
-              type="number"
-              min="0"
-              max="1"
-              step="0.05"
-              value={policy().min_confidence}
-              onInput={(e) => set("min_confidence", num(e.currentTarget.value, 0.7))}
-            />
-          </label>
+              Save policy
+            </button>
+          </div>
         </div>
-        <div class="row">
-          <button class="primary" disabled={busy() || !channel() || !conversation()} onClick={save}>
-            Save
-          </button>
-          <span class="muted">{note()}</span>
-        </div>
-      </div>
-    </section>
+      </Panel>
+    </>
   );
 }

@@ -1,0 +1,330 @@
+---
+sidebar_position: 3
+title: Configuration
+description: The complete everasync.toml reference — every section, every key, every default — and the *_env secret indirection rule.
+---
+
+# Configuration reference
+
+One file. `everasync init` writes a fully commented starter; this page is the
+complete reference for what is in it.
+
+Two rules govern the whole file:
+
+1. **A section that is absent disables its plugin.** No error, no warning — the
+   plugin may be compiled into the binary but stays unregistered. The one
+   exception is `[llm]`: naming a provider without giving it a section is a
+   hard startup error, because you asked for something the binary cannot
+   deliver.
+2. **A section that is present but rejected is a hard startup error.** A
+   half-configured connector never runs silently.
+
+## The `*_env` secret indirection rule
+
+> **No credential is ever written in `everasync.toml`.** Every secret key is a
+> `<key>_env` pair naming an **environment variable**, and the value lives only
+> in that variable.
+
+```toml
+[channels.slack]
+signing_secret_env = "SLACK_SIGNING_SECRET"   # ← the NAME of a variable
+bot_token_env = "SLACK_BOT_TOKEN"
+```
+
+```bash
+export SLACK_SIGNING_SECRET=...               # ← the VALUE, only here
+export SLACK_BOT_TOKEN=xoxb-...
+```
+
+This is enforced by the loader, not by convention. Given a key `foo`, the
+config reader looks for `foo_env`, reads the named variable, and:
+
+| Situation | Result |
+| --- | --- |
+| `foo_env` missing | `missing 'foo_env' in plugin section` — startup fails |
+| `foo_env` names a variable that is not set | `environment variable 'X' is not set` — startup fails |
+| Both present | the value is used, and never logged |
+
+Providers that can legitimately run without a credential ([Ollama](./ai/ollama.md),
+a bare [vLLM endpoint](./ai/openai-compatible.md)) use a tolerant variant:
+**absent is fine, but named-and-unset is still an error.** A variable you
+mentioned and forgot to set is a mistake, not a choice.
+
+Why it works this way: config files get committed, pasted into issues, and
+copied between environments. Environment variables do not. The file can be
+checked into Git as-is.
+
+:::caution The one exception
+`[llm.providers.compat.headers]` values are read from the file **verbatim** —
+it is a passthrough for endpoints (like Azure) whose auth scheme is not a
+bearer token. Prefer `api_key_env` wherever the endpoint accepts it. See
+[OpenAI-compatible](./ai/openai-compatible.md#configuration-keys).
+:::
+
+## Complete reference
+
+### `[server]`
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `bind` | `"0.0.0.0:8100"` | Listen address |
+| `public_url` | — | Public base URL of the API host, used when a message needs to link back to Ever Async itself. Optional |
+
+### `[storage]`
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `driver` | `"sqlite"` | `"sqlite"` (one file, survives restarts) or `"memory"` (ephemeral — tests only) |
+| `path` | `"everasync.db"` | SQLite file path. In Docker point it at the mounted volume |
+
+Any `driver` value other than `"memory"` selects SQLite.
+
+### `[policy]`
+
+The default policy; overridden per conversation by `/async` or the API. Full
+treatment in [policy](./concepts/policy.md).
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `enabled` | `true` | Master switch |
+| `sensitivity` | `"conservative"` | `"conservative"` · `"balanced"` · `"high"` — see [sensitivity](./concepts/sensitivity.md) |
+| `nudge_delay_secs` | `150` | Grace window before a private nudge; author self-correction cancels it |
+| `min_confidence` | `0.7` | Minimum **connector** confidence before context is posted publicly |
+| `unfurl_links` | `true` | Enrich links the author already posted with live status |
+
+### `[policy.quiet_hours]` — optional
+
+| Key | Meaning |
+| --- | --- |
+| `start` | Inclusive start, **UTC** (`"22:00"`) |
+| `end` | Exclusive end, **UTC** (`"07:00"`) |
+
+`start > end` wraps midnight. Quiet hours suppress **nudges only** — context
+cards are unaffected.
+
+### `[charter]`
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `rules` | the three built-in rules | Array of the team's own communication rules, cited by every nudge |
+
+A charter saved at runtime overrides this. See [the charter](./concepts/charter.md).
+
+### `[llm]` — optional
+
+Omit the whole block to run heuristics-only.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `provider` | — | Registry id of the **primary** provider |
+| `fallback` | `[]` | Ids tried in order when the one before errors; deduplicated against `provider` |
+
+### `[llm.providers.<id>]`
+
+One section per provider, keyed by its registry id. Supported ids:
+`anthropic`, `openai`, `openrouter`, `gemini`, `grok`, `ollama`, `compat`.
+
+Common keys (exact set per provider on its own page):
+
+| Key | Typical default | Meaning |
+| --- | --- | --- |
+| `api_key_env` | — | Env var holding the key. Required for hosted providers, optional for Ollama and compat |
+| `model` | provider-specific | The model id. **Set it explicitly** |
+| `api_base` | provider-specific | Endpoint root, trailing slash trimmed |
+| `max_tokens` | `512` | Reply cap. OpenAI and OpenRouter clamp it to 64–4096 |
+
+→ [OpenAI](./ai/openai.md) · [OpenRouter](./ai/openrouter.md) ·
+[Anthropic](./ai/anthropic.md) · [Gemini](./ai/gemini.md) ·
+[Grok](./ai/grok.md) · [Ollama](./ai/ollama.md) ·
+[OpenAI-compatible](./ai/openai-compatible.md)
+
+### `[digest]` — optional
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `enabled` | `false` | Turn scheduled delivery on |
+| `interval_hours` | `168` (weekly) | How often to send |
+| `days` | `7` | Reporting window |
+| `channel` | — | Channel plugin id used for DMs (`"slack"`) |
+| `recipients` | `[]` | Platform user ids that receive the digest as a DM |
+| `notify` | `false` | Also hand the digest to every configured notify provider |
+
+See [Operations → The digest](./operations.md#the-digest).
+
+### `[channels.slack]`
+
+| Key | Required | Default | Meaning |
+| --- | --- | --- | --- |
+| `signing_secret_env` | ✅ | — | Env var with the Slack signing secret |
+| `bot_token_env` | ✅ | — | Env var with the bot token (`xoxb-…`) |
+| `api_base` | — | `https://slack.com/api` | Web API root |
+| `bot_user_id` | — | resolved via `auth.test` | Pre-seeds the bot's own user id, skipping one startup round trip |
+
+→ [Slack](./channels/slack.md)
+
+### `[channels.discord]`
+
+| Key | Required | Meaning |
+| --- | --- | --- |
+| `bot_token_env` | — | Env var with the bot token. Optional today, but **named-and-unset is an error** |
+
+Stub — ingests nothing. → [Discord](./channels/discord.md)
+
+### `[connectors.github]`
+
+| Key | Required | Default | Meaning |
+| --- | --- | --- | --- |
+| `token_env` | ✅ | — | Env var with a GitHub read token |
+| `api_base` | — | `https://api.github.com` | REST API root |
+| `host` | — | `github.com` | Web host claimed for link enrichment (set for Enterprise) |
+| `org` | — | — | Org login used to scope searches |
+
+`[connectors.github.user_map]` — chat user id → GitHub login.
+→ [GitHub](./connectors/github.md)
+
+### `[connectors.jira]`
+
+| Key | Required | Meaning |
+| --- | --- | --- |
+| `base_url` | ✅ | Jira site root; also the link matcher's authority |
+| `email` | ✅ | Atlassian account email the token belongs to |
+| `api_token_env` | ✅ | Env var with the API token |
+
+`[connectors.jira.user_map]` — chat user id → Jira **accountId**.
+→ [Jira](./connectors/jira.md)
+
+### `[connectors.gauzy]`
+
+| Key | Required | Default | Meaning |
+| --- | --- | --- | --- |
+| `token_env` | ✅ | — | Env var with a Gauzy API token |
+| `tenant_id` | ✅ | — | Gauzy tenant |
+| `organization_id` | ✅ | — | Gauzy organization |
+| `base_url` | — | `https://api.gauzy.co` | Gauzy API endpoint |
+| `app_base_url` | — | `https://app.gauzy.co` | Web app root, for building human task URLs |
+
+`[connectors.gauzy.user_map]` — chat user id → Gauzy employee id.
+→ [Ever Gauzy](./connectors/ever-gauzy.md)
+
+### `[notify.novu]` — optional
+
+Out-of-band delivery: digests, and fallbacks for users not reachable in-channel.
+Each notification becomes one Novu workflow trigger; Novu then fans it out to
+whatever channels the workspace configured there.
+
+| Key | Required | Default | Meaning |
+| --- | --- | --- | --- |
+| `api_key_env` | ✅ | — | Env var with the Novu API key |
+| `api_base` | — | `https://api.novu.co` | Novu API endpoint |
+| `workflow` | — | `ever-async` | Novu workflow identifier to trigger |
+
+## Worked examples
+
+### Minimum viable
+
+```toml
+[channels.slack]
+signing_secret_env = "SLACK_SIGNING_SECRET"
+bot_token_env = "SLACK_BOT_TOKEN"
+```
+
+Everything else defaults. Heuristics only, no AI, no connectors.
+
+### A real team
+
+```toml
+[server]
+bind = "0.0.0.0:8100"
+
+[storage]
+driver = "sqlite"
+path = "/app/data/everasync.db"
+
+[policy]
+enabled = true
+sensitivity = "balanced"
+nudge_delay_secs = 180
+min_confidence = 0.75
+unfurl_links = true
+
+[policy.quiet_hours]
+start = "21:00"
+end = "06:00"
+
+[charter]
+rules = [
+    "Lead with the ask. First line says what you need and by when.",
+    "Link the artifact — PR, ticket, doc, dashboard.",
+    "Name a person. @here is not a recipient.",
+]
+
+[llm]
+provider = "openrouter"
+fallback = ["ollama"]
+
+[llm.providers.openrouter]
+api_key_env = "OPENROUTER_API_KEY"
+model = "anthropic/claude-sonnet-5"
+
+[llm.providers.ollama]
+model = "llama3.1:8b"
+api_base = "http://ollama.internal:11434/v1"
+
+[channels.slack]
+signing_secret_env = "SLACK_SIGNING_SECRET"
+bot_token_env = "SLACK_BOT_TOKEN"
+
+[connectors.github]
+token_env = "GITHUB_TOKEN"
+org = "ever-co"
+
+[connectors.github.user_map]
+U0123ABC = "octocat"
+
+[connectors.jira]
+base_url = "https://ever.atlassian.net"
+email = "bot@ever.co"
+api_token_env = "JIRA_API_TOKEN"
+
+[connectors.jira.user_map]
+U0123ABC = "5b10ac8d82e05b22cc7d4ef5"
+
+[digest]
+enabled = true
+interval_hours = 168
+days = 7
+channel = "slack"
+recipients = ["U0123ABC"]
+```
+
+The matching environment:
+
+```bash
+export SLACK_SIGNING_SECRET=...
+export SLACK_BOT_TOKEN=xoxb-...
+export OPENROUTER_API_KEY=sk-or-...
+export GITHUB_TOKEN=ghp_...
+export JIRA_API_TOKEN=...
+```
+
+## Validating a config
+
+```bash
+everasync doctor --config ./everasync.toml
+```
+
+Loads the file, assembles every plugin exactly as `serve` does, then
+health-checks each channel and connector. It exits non-zero if any check fails,
+which makes it the right thing to run in CI and after every credential
+rotation. See [Operations](./operations.md#everasync-doctor).
+
+Common startup errors and what they mean:
+
+| Error | Cause |
+| --- | --- |
+| `environment variable 'X' is not set` | The config names `X` but the process cannot see it |
+| `missing 'foo_env' in plugin section` | A required secret key was not declared |
+| `[llm] names provider 'x' but there is no [llm.providers.x] section` | Primary or fallback id without a section |
+| `unknown llm provider 'x'` | Typo, or that provider's cargo feature was compiled out |
+| `missing 'base_url' in [connectors.jira]` | A required non-secret key is absent |
+| Plugin simply missing from `/api/v1/status` | Its section is absent or the table name is misspelled |

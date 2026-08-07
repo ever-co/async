@@ -1,66 +1,87 @@
-import { createResource, For, Show } from "solid-js";
-import { fetchHealth, fetchStatus } from "../api";
+import { createResource, For, Match, Switch } from "solid-js";
+import { fetchStatus, type PluginKind } from "../api";
+import { Icon } from "../icons";
+import { Empty, FetchError, Loading, Panel, safe } from "../ui";
+
+const KINDS: { kind: PluginKind; label: string }[] = [
+  { kind: "channel", label: "Channels" },
+  { kind: "connector", label: "Connectors" },
+  { kind: "llm", label: "LLM providers" },
+  { kind: "notify", label: "Notifiers" },
+];
 
 export default function Status() {
-  const [plugins] = createResource(fetchStatus);
-  const [healthy] = createResource(fetchHealth);
+  const [plugins, { refetch }] = createResource(fetchStatus);
+  const list = () => safe(plugins) ?? [];
 
   return (
-    <section>
-      <header class="view-head">
-        <h1>Status</h1>
-        <span class="health">
-          <span
-            classList={{ dot: true, ok: healthy() === true, bad: healthy() === false }}
-            aria-hidden="true"
-          />
-          {healthy.loading ? "checking…" : healthy() ? "server healthy" : "server unreachable"}
-        </span>
-      </header>
-      <Show when={plugins.error}>
-        <p class="error">Failed to load status — is the server running on :8100?</p>
-      </Show>
-      <Show when={plugins()}>
-        {(list) => (
-          <div class="panel scroll-x">
-            <table>
-              <thead>
-                <tr>
-                  <th>ID</th>
-                  <th>Kind</th>
-                  <th>Name</th>
-                  <th>Version</th>
-                </tr>
-              </thead>
-              <tbody>
-                <For
-                  each={list()}
-                  fallback={
-                    <tr>
-                      <td colspan="4" class="muted">
-                        No plugins registered.
-                      </td>
-                    </tr>
-                  }
-                >
-                  {(p) => (
-                    <tr>
-                      <td>
-                        <code>{p.id}</code>
-                      </td>
-                      <td>
-                        <span class="badge">{p.kind}</span>
-                      </td>
-                      <td>{p.name}</td>
-                      <td class="muted">{p.version}</td>
-                    </tr>
-                  )}
-                </For>
-              </tbody>
-            </table>
-          </div>
-        )}
-      </Show>
-    </section>
+    <>
+      <div class="tiles">
+        <For each={KINDS}>
+          {(k) => (
+            <div class="tile">
+              <div class="eyebrow">{k.label}</div>
+              <div class="num">{plugins.loading ? "—" : list().filter((p) => p.kind === k.kind).length}</div>
+            </div>
+          )}
+        </For>
+      </div>
+
+      <Panel
+        title="Registered plugins"
+        actions={
+          <button class="btn" type="button" onClick={() => void refetch()} disabled={plugins.loading}>
+            <Icon name="refresh" size={16} />
+            Refresh
+          </button>
+        }
+      >
+        <Switch>
+          <Match when={plugins.loading}>
+            <Loading what="plugins" />
+          </Match>
+          <Match when={plugins.error}>
+            <div class="panel-body">
+              <FetchError what="the plugin inventory" error={plugins.error} />
+            </div>
+          </Match>
+          <Match when={list().length === 0}>
+            <Empty>No plugins registered — check the plugin sections in everasync.toml.</Empty>
+          </Match>
+          <Match when={list().length > 0}>
+            <div class="scroll-x">
+              <table>
+                <thead>
+                  <tr>
+                    <th>ID</th>
+                    <th>Kind</th>
+                    <th>Name</th>
+                    <th>Model</th>
+                    <th>Version</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <For each={list()}>
+                    {(p) => (
+                      <tr>
+                        <td>
+                          <code>{p.id}</code>
+                        </td>
+                        <td>
+                          <span class={`badge ${p.kind}`}>{p.kind}</span>
+                        </td>
+                        <td>{p.name}</td>
+                        <td>{p.model ? <code>{p.model}</code> : <span class="hint">—</span>}</td>
+                        <td class="hint">{p.version}</td>
+                      </tr>
+                    )}
+                  </For>
+                </tbody>
+              </table>
+            </div>
+          </Match>
+        </Switch>
+      </Panel>
+    </>
   );
 }

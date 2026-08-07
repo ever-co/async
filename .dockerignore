@@ -7,3 +7,10 @@ target/
 .env
 .env.*
 !.env.example
+
+# Local front-end build output — every image rebuilds it inside the builder
+# stage, so shipping a stale local copy into the context only slows the build
+# (and can mask a broken build with yesterday's artifacts).
+packages/apps/*/dist/
+packages/apps/docs/build/
+packages/apps/docs/.docusaurus/

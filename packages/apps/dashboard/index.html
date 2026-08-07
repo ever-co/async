@@ -5,6 +5,28 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="color-scheme" content="light dark" />
     <title>Ever Async</title>
+    <!-- Theme before first paint: no flash, and every browser call is guarded —
+         Brave / Safari-ITP / private mode can throw, and an uncaught throw here
+         would leave a blank page. -->
+    <script>
+      (function () {
+        var t = null;
+        try {
+          t = localStorage.getItem("theme");
+        } catch (_) {}
+        var d = false;
+        try {
+          d = window.matchMedia("(prefers-color-scheme: dark)").matches;
+        } catch (_) {}
+        try {
+          if (t === "dark" || (!t && d)) {
+            document.documentElement.classList.add("dark");
+          } else {
+            document.documentElement.classList.remove("dark");
+          }
+        } catch (_) {}
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>
