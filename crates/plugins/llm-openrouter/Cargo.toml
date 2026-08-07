@@ -1,0 +1,19 @@
+[package]
+name = "ever-async-llm-openrouter"
+description = "OpenRouter provider for Ever Async — one key, hundreds of models, live model catalog."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+ever-async-core = { workspace = true }
+ever-async-llm-shared = { workspace = true }
+async-trait = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }

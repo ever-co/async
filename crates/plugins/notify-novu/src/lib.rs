@@ -117,12 +117,12 @@ fn excerpt(body: &str) -> String {
 #[async_trait]
 impl NotifyProvider for NovuProvider {
     fn info(&self) -> PluginInfo {
-        PluginInfo {
-            id: "novu".to_string(),
-            name: "Novu".to_string(),
-            version: env!("CARGO_PKG_VERSION").to_string(),
-            kind: PluginKind::Notify,
-        }
+        PluginInfo::new(
+            "novu",
+            "Novu",
+            env!("CARGO_PKG_VERSION"),
+            PluginKind::Notify,
+        )
     }
 
     async fn deliver(&self, notification: &Notification) -> Result<()> {

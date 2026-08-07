@@ -20,16 +20,35 @@
 ## Crate tiers (mirrors ever-co/ever-os)
 
 ```
-Tier 0  crates/core          ever-async-core      types · traits · pipeline · policy · storage
+Tier 0  crates/core          ever-async-core      types · traits · pipeline · policy ·
+                                                  metrics · storage
 Tier 1  crates/plugins/*     channel-slack, channel-discord,
                              connector-github, connector-jira, connector-gauzy,
-                             llm-anthropic, notify-novu
+                             llm-shared + llm-{openai,openrouter,anthropic,
+                                              gemini,grok,ollama,compat},
+                             notify-novu
 Tier 2  crates/server        axum HTTP surface (library)
         crates/cli           the `everasync` binary — the only place plugins meet
 ```
 
 Dependency rule: **plugins depend only on Tier 0.** The core never depends on
-a plugin. The CLI is the composition root.
+a plugin. The CLI is the composition root. The single exception is
+`llm-shared`, a Tier-1 crate that itself depends only on the core: it holds the
+prompts and strict-JSON parsing every provider sends, so a new provider crate
+is reduced to its HTTP shape and every provider judges messages identically.
+
+## Choosing (and surviving) an AI provider
+
+`[llm]` names a primary and an optional fallback chain. The CLI builds an
+`LlmRouter` — itself an `LlmProvider` — that tries each in order, so the
+pipeline never learns that more than one exists. When the primary rate-limits,
+breaks, or hits a spend cap, the next answers instead of the feature silently
+vanishing; a local Ollama is a good last entry. Every attempt is counted by
+provider, operation, and outcome at `/metrics`.
+
+The LLM layer is optional throughout: deterministic heuristics settle the
+textbook cases for free, and the model is consulted only for the ambiguous
+middle, only when sensitivity is `balanced` or `high`.
 
 ## The four traits
 
@@ -49,24 +68,35 @@ a plugin. The CLI is the composition root.
 ```
 POST /ingress/{channel}
   └─ ChannelPlugin::ingest          ── signature check, normalize
-       ├─ Challenge → echoed        (Slack URL verification)
-       ├─ Command   → policy CRUD   (/async …, replied ephemerally)
-       └─ Events    → spawned per event (webhooks are fast-acked):
-            1 record_event (storage)
-            2 skip bots · thread replies cancel the author's pending nudge
-            3 heuristic_classify     ── regex rules, deterministic
-            4 LLM classify           ── only if heuristics were uncertain AND
+       ├─ Challenge   → echoed      (Slack URL verification)
+       ├─ Command     → policy CRUD (/async …, replied ephemerally)
+       ├─ Interaction → button press on a nudge (see below)
+       ├─ Joined      → post the charter to the new channel
+       └─ Events      → spawned per event (webhooks are fast-acked):
+            1 claim_event            ── idempotency gate; a webhook redelivery
+                                        must never produce a second nudge
+            2 record_event (storage)
+            3 skip bots · thread replies cancel the author's pending nudge
+            4 heuristic_classify     ── regex rules, deterministic
+            5 LLM classify           ── only if heuristics were uncertain AND
                                         sensitivity ∈ {balanced, high}
-            5 extract_refs → all connectors concurrently (6s timeout each)
-            6 confident context?     → public thread card, done
-            7 low-context?           → schedule private nudge after grace
-                                        delay; author self-correction
+            6 refs = prose refs + (policy.unfurl_links ? posted links : [])
+              → all connectors concurrently (6s timeout each)
+            7 confident context?     → public thread card, done
+            8 low-context?           → persist + schedule a private nudge after
+                                        the grace delay; author self-correction
                                         (thread reply / edit) cancels it
 ```
 
-The nudge scheduler is an in-process `tokio` delay map keyed by message; a
-restart drops pending nudges — accepted MVP trade-off (missing one nudge is
-strictly better than double-nudging).
+**Accepting a suggestion costs one click.** A nudge that carries a rewrite
+ships with a *Post this* button whose payload contains the thread root and the
+suggested text, so no server-side session exists to expire and a restart never
+orphans a live button. Pressing it posts the rewrite into the thread, always
+attributed to the author — the bot does not impersonate people.
+
+Pending nudges are persisted and restored at startup, so a deploy no longer
+drops the queue. Firing is still guarded by the self-correction check, so a
+restored nudge that is no longer warranted is dropped rather than sent late.
 
 ## Sensitivity model
 

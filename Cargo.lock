@@ -406,6 +406,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tokio",
  "tracing",
  "urlencoding",
 ]
@@ -423,6 +424,12 @@ dependencies = [
  "ever-async-connector-jira",
  "ever-async-core",
  "ever-async-llm-anthropic",
+ "ever-async-llm-compat",
+ "ever-async-llm-gemini",
+ "ever-async-llm-grok",
+ "ever-async-llm-ollama",
+ "ever-async-llm-openai",
+ "ever-async-llm-openrouter",
  "ever-async-notify-novu",
  "ever-async-server",
  "tokio",
@@ -441,6 +448,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+ "url",
  "urlencoding",
 ]
 
@@ -454,6 +462,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tracing",
+ "url",
  "urlencoding",
 ]
 
@@ -467,7 +476,9 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "tokio",
  "tracing",
+ "url",
  "urlencoding",
 ]
 
@@ -498,7 +509,96 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "ever-async-core",
+ "ever-async-llm-shared",
  "reqwest",
+ "serde",
+ "serde_json",
+ "tracing",
+]
+
+[[package]]
+name = "ever-async-llm-compat"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "ever-async-core",
+ "ever-async-llm-shared",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tracing",
+]
+
+[[package]]
+name = "ever-async-llm-gemini"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "ever-async-core",
+ "ever-async-llm-shared",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tracing",
+]
+
+[[package]]
+name = "ever-async-llm-grok"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "ever-async-core",
+ "ever-async-llm-shared",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tracing",
+]
+
+[[package]]
+name = "ever-async-llm-ollama"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "ever-async-core",
+ "ever-async-llm-shared",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tracing",
+]
+
+[[package]]
+name = "ever-async-llm-openai"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "ever-async-core",
+ "ever-async-llm-shared",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tracing",
+]
+
+[[package]]
+name = "ever-async-llm-openrouter"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "ever-async-core",
+ "ever-async-llm-shared",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tracing",
+]
+
+[[package]]
+name = "ever-async-llm-shared"
+version = "0.1.0"
+dependencies = [
+ "ever-async-core",
  "serde",
  "serde_json",
  "tracing",

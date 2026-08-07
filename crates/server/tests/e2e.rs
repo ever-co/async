@@ -24,7 +24,8 @@ use tower::ServiceExt;
 use ever_async_channel_slack::SlackChannel;
 use ever_async_connector_github::GithubConnector;
 use ever_async_core::{
-    toml, ChannelPolicy, Charter, MemoryStorage, Pipeline, PluginRegistry, PluginSection,
+    toml, ChannelPolicy, Charter, DigestConfig, MemoryStorage, Pipeline, PluginRegistry,
+    PluginSection,
 };
 
 /// Nudge grace window used by every test (seconds).
@@ -245,7 +246,9 @@ impl Harness {
             Charter::default(),
         );
         Self {
-            router: ever_async_server::router(pipeline),
+            // Digest delivery is disabled by default and no test triggers a
+            // send, so the built-in defaults are the honest test value.
+            router: ever_async_server::router(pipeline, DigestConfig::default()),
             slack: slack_rec,
             github: github_rec,
             signing_secret,

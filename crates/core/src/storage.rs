@@ -4,17 +4,68 @@
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use std::collections::HashMap;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
+use crate::charter::Charter;
 use crate::digest::DigestCounters;
 use crate::error::{AsyncError, Result};
 use crate::event::InboundEvent;
 use crate::policy::ChannelPolicy;
 
+/// A nudge waiting out its grace period, persisted so a restart does not
+/// silently drop every pending nudge.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PendingNudge {
+    pub message_key: String,
+    pub channel: String,
+    pub workspace: String,
+    pub conversation: String,
+    pub message_id: String,
+    pub author_id: String,
+    /// The original message text — the rewrite suggestion is generated when
+    /// the nudge fires, so it survives a restart with the nudge.
+    #[serde(default)]
+    pub text: String,
+    pub reasons: Vec<String>,
+    /// When the grace period started (self-correction is judged from here).
+    pub scheduled_at: DateTime<Utc>,
+    /// When the nudge becomes due.
+    pub due_at: DateTime<Utc>,
+}
+
+impl PendingNudge {
+    /// Rebuild the minimal event the LLM needs to suggest a rewrite.
+    pub fn to_event(&self) -> InboundEvent {
+        InboundEvent {
+            channel: self.channel.clone(),
+            workspace: self.workspace.clone(),
+            conversation: self.conversation.clone(),
+            message_id: self.message_id.clone(),
+            thread_root: None,
+            author: crate::event::UserRef {
+                id: self.author_id.clone(),
+                display_name: String::new(),
+                is_bot: false,
+            },
+            text: self.text.clone(),
+            links: Vec::new(),
+            mentions: Vec::new(),
+            is_edit: false,
+            received_at: self.scheduled_at,
+        }
+    }
+}
+
 #[async_trait]
 pub trait Storage: Send + Sync {
     async fn record_event(&self, event: &InboundEvent) -> Result<()>;
+
+    /// Idempotency gate: `true` the first time a message key is seen,
+    /// `false` for redeliveries. Platforms retry webhooks aggressively
+    /// (Slack resends on any slow ack) and a double nudge is unforgivable.
+    async fn claim_event(&self, message_key: &str) -> Result<bool>;
 
     /// Did the author add a thread reply (or edit) under `root` after `since`?
     async fn has_author_followup(
@@ -34,6 +85,15 @@ pub trait Storage: Send + Sync {
         policy: &ChannelPolicy,
     ) -> Result<()>;
 
+    /// Workspace charter override; `None` means "use the configured default".
+    async fn get_charter(&self) -> Result<Option<Charter>>;
+    async fn set_charter(&self, charter: &Charter) -> Result<()>;
+
+    async fn save_pending_nudge(&self, nudge: &PendingNudge) -> Result<()>;
+    async fn delete_pending_nudge(&self, message_key: &str) -> Result<()>;
+    /// Every nudge still pending, for restoring the schedule after a restart.
+    async fn load_pending_nudges(&self) -> Result<Vec<PendingNudge>>;
+
     async fn record_nudge(&self, message_key: &str, author_id: &str) -> Result<()>;
     async fn record_context_attached(&self, message_key: &str, items: u32) -> Result<()>;
 
@@ -45,7 +105,10 @@ pub trait Storage: Send + Sync {
 #[derive(Default)]
 struct MemoryInner {
     events: Vec<InboundEvent>,
+    claimed: HashSet<String>,
     policies: HashMap<(String, String), ChannelPolicy>,
+    charter: Option<Charter>,
+    pending: HashMap<String, PendingNudge>,
     nudges: Vec<(String, String, DateTime<Utc>)>,
     contexts: Vec<(String, u32, DateTime<Utc>)>,
 }
@@ -73,6 +136,10 @@ impl Storage for MemoryStorage {
     async fn record_event(&self, event: &InboundEvent) -> Result<()> {
         self.lock()?.events.push(event.clone());
         Ok(())
+    }
+
+    async fn claim_event(&self, message_key: &str) -> Result<bool> {
+        Ok(self.lock()?.claimed.insert(message_key.to_string()))
     }
 
     async fn has_author_followup(
@@ -111,6 +178,31 @@ impl Storage for MemoryStorage {
             policy.clone(),
         );
         Ok(())
+    }
+
+    async fn get_charter(&self) -> Result<Option<Charter>> {
+        Ok(self.lock()?.charter.clone())
+    }
+
+    async fn set_charter(&self, charter: &Charter) -> Result<()> {
+        self.lock()?.charter = Some(charter.clone());
+        Ok(())
+    }
+
+    async fn save_pending_nudge(&self, nudge: &PendingNudge) -> Result<()> {
+        self.lock()?
+            .pending
+            .insert(nudge.message_key.clone(), nudge.clone());
+        Ok(())
+    }
+
+    async fn delete_pending_nudge(&self, message_key: &str) -> Result<()> {
+        self.lock()?.pending.remove(message_key);
+        Ok(())
+    }
+
+    async fn load_pending_nudges(&self) -> Result<Vec<PendingNudge>> {
+        Ok(self.lock()?.pending.values().cloned().collect())
     }
 
     async fn record_nudge(&self, message_key: &str, author_id: &str) -> Result<()> {
@@ -164,7 +256,8 @@ mod sqlite {
             let conn = Connection::open(path)
                 .map_err(|e| AsyncError::Storage(format!("open {path}: {e}")))?;
             conn.execute_batch(
-                "CREATE TABLE IF NOT EXISTS events (
+                "PRAGMA journal_mode=WAL;
+                CREATE TABLE IF NOT EXISTS events (
                     channel TEXT NOT NULL,
                     conversation TEXT NOT NULL,
                     message_id TEXT NOT NULL,
@@ -175,11 +268,24 @@ mod sqlite {
                 );
                 CREATE INDEX IF NOT EXISTS idx_events_thread
                     ON events (channel, conversation, author_id, received_at_ms);
+                CREATE TABLE IF NOT EXISTS seen_events (
+                    message_key TEXT PRIMARY KEY,
+                    at_ms INTEGER NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS policies (
                     channel TEXT NOT NULL,
                     conversation TEXT NOT NULL,
                     json TEXT NOT NULL,
                     PRIMARY KEY (channel, conversation)
+                );
+                CREATE TABLE IF NOT EXISTS settings (
+                    key TEXT PRIMARY KEY,
+                    json TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS pending_nudges (
+                    message_key TEXT PRIMARY KEY,
+                    json TEXT NOT NULL,
+                    due_at_ms INTEGER NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS nudges (
                     message_key TEXT NOT NULL,
@@ -225,6 +331,17 @@ mod sqlite {
                 )
                 .map_err(|e| AsyncError::Storage(e.to_string()))?;
             Ok(())
+        }
+
+        async fn claim_event(&self, message_key: &str) -> Result<bool> {
+            let inserted = self
+                .lock()?
+                .execute(
+                    "INSERT OR IGNORE INTO seen_events (message_key, at_ms) VALUES (?1, ?2)",
+                    rusqlite::params![message_key, Utc::now().timestamp_millis()],
+                )
+                .map_err(|e| AsyncError::Storage(e.to_string()))?;
+            Ok(inserted == 1)
         }
 
         async fn has_author_followup(
@@ -298,6 +415,85 @@ mod sqlite {
             Ok(())
         }
 
+        async fn get_charter(&self) -> Result<Option<Charter>> {
+            let json: Option<String> = self
+                .lock()?
+                .query_row(
+                    "SELECT json FROM settings WHERE key = 'charter'",
+                    [],
+                    |row| row.get(0),
+                )
+                .map(Some)
+                .or_else(|e| match e {
+                    rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                    other => Err(AsyncError::Storage(other.to_string())),
+                })?;
+            match json {
+                None => Ok(None),
+                Some(j) => serde_json::from_str(&j)
+                    .map(Some)
+                    .map_err(|e| AsyncError::Storage(format!("charter decode: {e}"))),
+            }
+        }
+
+        async fn set_charter(&self, charter: &Charter) -> Result<()> {
+            let json = serde_json::to_string(charter)
+                .map_err(|e| AsyncError::Storage(format!("charter encode: {e}")))?;
+            self.lock()?
+                .execute(
+                    "INSERT INTO settings (key, json) VALUES ('charter', ?1)
+                     ON CONFLICT (key) DO UPDATE SET json = excluded.json",
+                    rusqlite::params![json],
+                )
+                .map_err(|e| AsyncError::Storage(e.to_string()))?;
+            Ok(())
+        }
+
+        async fn save_pending_nudge(&self, nudge: &PendingNudge) -> Result<()> {
+            let json = serde_json::to_string(nudge)
+                .map_err(|e| AsyncError::Storage(format!("nudge encode: {e}")))?;
+            self.lock()?
+                .execute(
+                    "INSERT INTO pending_nudges (message_key, json, due_at_ms) VALUES (?1, ?2, ?3)
+                     ON CONFLICT (message_key) DO UPDATE SET
+                        json = excluded.json, due_at_ms = excluded.due_at_ms",
+                    rusqlite::params![nudge.message_key, json, nudge.due_at.timestamp_millis()],
+                )
+                .map_err(|e| AsyncError::Storage(e.to_string()))?;
+            Ok(())
+        }
+
+        async fn delete_pending_nudge(&self, message_key: &str) -> Result<()> {
+            self.lock()?
+                .execute(
+                    "DELETE FROM pending_nudges WHERE message_key = ?1",
+                    rusqlite::params![message_key],
+                )
+                .map_err(|e| AsyncError::Storage(e.to_string()))?;
+            Ok(())
+        }
+
+        async fn load_pending_nudges(&self) -> Result<Vec<PendingNudge>> {
+            let conn = self.lock()?;
+            let mut stmt = conn
+                .prepare("SELECT json FROM pending_nudges ORDER BY due_at_ms ASC")
+                .map_err(|e| AsyncError::Storage(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(|e| AsyncError::Storage(e.to_string()))?;
+            let mut out = Vec::new();
+            for row in rows {
+                let json = row.map_err(|e| AsyncError::Storage(e.to_string()))?;
+                match serde_json::from_str(&json) {
+                    Ok(n) => out.push(n),
+                    // A row written by an older schema is dropped, not fatal:
+                    // losing one nudge beats refusing to boot.
+                    Err(e) => tracing::warn!(error = %e, "skipping undecodable pending nudge"),
+                }
+            }
+            Ok(out)
+        }
+
         async fn record_nudge(&self, message_key: &str, author_id: &str) -> Result<()> {
             self.lock()?
                 .execute(
@@ -338,3 +534,48 @@ mod sqlite {
 
 #[cfg(feature = "sqlite")]
 pub use sqlite::SqliteStorage;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn claim_event_is_idempotent() {
+        let s = MemoryStorage::new();
+        assert!(s.claim_event("slack:C1:1.1").await.unwrap());
+        assert!(!s.claim_event("slack:C1:1.1").await.unwrap());
+        assert!(s.claim_event("slack:C1:2.2").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn pending_nudges_roundtrip() {
+        let s = MemoryStorage::new();
+        let n = PendingNudge {
+            message_key: "slack:C1:1.1".into(),
+            channel: "slack".into(),
+            workspace: "T1".into(),
+            conversation: "C1".into(),
+            message_id: "1.1".into(),
+            author_id: "U1".into(),
+            text: "I finished the PR".into(),
+            reasons: vec!["no link".into()],
+            scheduled_at: Utc::now(),
+            due_at: Utc::now(),
+        };
+        s.save_pending_nudge(&n).await.unwrap();
+        assert_eq!(s.load_pending_nudges().await.unwrap(), vec![n.clone()]);
+        s.delete_pending_nudge(&n.message_key).await.unwrap();
+        assert!(s.load_pending_nudges().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn charter_override_roundtrips() {
+        let s = MemoryStorage::new();
+        assert!(s.get_charter().await.unwrap().is_none());
+        let c = Charter {
+            rules: vec!["Always link the ticket.".into()],
+        };
+        s.set_charter(&c).await.unwrap();
+        assert_eq!(s.get_charter().await.unwrap(), Some(c));
+    }
+}

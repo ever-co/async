@@ -1,14 +1,23 @@
-//! Ingress payload parsing: Events API JSON → [`IngressOutcome`], and
-//! form-encoded slash commands → [`SlashCommand`].
+//! Ingress payload parsing: Events API JSON → [`IngressOutcome`],
+//! form-encoded slash commands → [`SlashCommand`], and form-encoded Block Kit
+//! interactivity → [`Interaction`].
 //!
 //! Only plain user messages (no subtype) and `message_changed` edits become
 //! [`InboundEvent`]s; every bot-authored or otherwise-subtyped message is
 //! `Ignored` — valid traffic the pipeline must not act on.
+//!
+//! Two decisions are deliberately NOT made here: whether a
+//! `member_joined_channel` event is about our own bot user (that needs the id
+//! `auth.test` returns — see [`join_outcome`]), and whether a signature is
+//! valid (that happens before any of this runs).
 
 use std::collections::HashMap;
 
 use ever_async_core::chrono::Utc;
-use ever_async_core::{AsyncError, InboundEvent, IngressOutcome, Result, SlashCommand, UserRef};
+use ever_async_core::{
+    AsyncError, ChannelJoin, InboundEvent, IngressOutcome, Interaction, Result, SlashCommand,
+    UserRef,
+};
 use serde::Deserialize;
 
 #[derive(Debug, Deserialize)]
@@ -161,13 +170,7 @@ fn split_label(token: &str) -> (&str, Option<&str>) {
 /// Parse a (signature-verified) `application/x-www-form-urlencoded` slash
 /// command body.
 pub(crate) fn parse_command(body: &[u8]) -> Result<IngressOutcome> {
-    let raw = std::str::from_utf8(body)
-        .map_err(|_| AsyncError::Channel("slack command: body is not UTF-8".into()))?;
-    let mut fields: HashMap<String, String> = HashMap::new();
-    for pair in raw.split('&').filter(|p| !p.is_empty()) {
-        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-        fields.insert(form_decode(key)?, form_decode(value)?);
-    }
+    let fields = form_fields(body, "slack command")?;
     for required in ["team_id", "channel_id", "user_id"] {
         if fields.get(required).map(String::is_empty).unwrap_or(true) {
             return Err(AsyncError::Channel(format!(
@@ -193,12 +196,178 @@ pub(crate) fn parse_command(body: &[u8]) -> Result<IngressOutcome> {
     }))
 }
 
+/// Split an `application/x-www-form-urlencoded` body into decoded fields.
+/// `what` names the caller so errors stay attributable ("slack command").
+fn form_fields(body: &[u8], what: &str) -> Result<HashMap<String, String>> {
+    let raw = std::str::from_utf8(body)
+        .map_err(|_| AsyncError::Channel(format!("{what}: body is not UTF-8")))?;
+    let mut fields: HashMap<String, String> = HashMap::new();
+    for pair in raw.split('&').filter(|p| !p.is_empty()) {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        fields.insert(form_decode(key, what)?, form_decode(value, what)?);
+    }
+    Ok(fields)
+}
+
 /// Form decoding: '+' means space, THEN percent-decode (so `%2B` survives).
-fn form_decode(component: &str) -> Result<String> {
+fn form_decode(component: &str, what: &str) -> Result<String> {
     let spaced = component.replace('+', " ");
     urlencoding::decode(&spaced)
         .map(|decoded| decoded.into_owned())
-        .map_err(|e| AsyncError::Channel(format!("slack command: bad encoding: {e}")))
+        .map_err(|e| AsyncError::Channel(format!("{what}: bad encoding: {e}")))
+}
+
+// ─── Block Kit interactivity ────────────────────────────────────────────
+
+/// The JSON Slack sends inside the form field `payload` when an interactive
+/// component is used. Only `block_actions` (a button press) concerns us.
+#[derive(Debug, Deserialize)]
+struct InteractionPayload {
+    #[serde(rename = "type", default)]
+    kind: String,
+    #[serde(default)]
+    actions: Vec<InteractionAction>,
+    user: Option<InteractionUser>,
+    channel: Option<IdRef>,
+    team: Option<IdRef>,
+    response_url: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct InteractionAction {
+    #[serde(default)]
+    action_id: String,
+    /// Absent for buttons carrying no payload (our "Dismiss").
+    #[serde(default)]
+    value: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct InteractionUser {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    username: String,
+}
+
+impl InteractionUser {
+    /// Slack fills `name` on some payload versions and `username` on others.
+    fn display_name(&self) -> String {
+        if self.name.is_empty() {
+            self.username.clone()
+        } else {
+            self.name.clone()
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct IdRef {
+    #[serde(default)]
+    id: String,
+}
+
+/// Parse a (signature-verified) interactivity request body.
+///
+/// The transport is form-encoded with a single `payload` field holding JSON —
+/// which is why the signature is checked over the RAW body, before any of
+/// this decoding happens. Payload types other than `block_actions` (view
+/// submissions, shortcuts, select menus) are valid traffic we do not act on.
+pub(crate) fn parse_interaction(body: &[u8]) -> Result<IngressOutcome> {
+    let fields = form_fields(body, "slack interaction")?;
+    let raw = fields
+        .get("payload")
+        .filter(|payload| !payload.is_empty())
+        .ok_or_else(|| AsyncError::Channel("slack interaction: missing payload field".into()))?;
+    let payload: InteractionPayload = serde_json::from_str(raw)
+        .map_err(|e| AsyncError::Channel(format!("slack interaction: bad payload JSON: {e}")))?;
+    if payload.kind != "block_actions" {
+        return Ok(IngressOutcome::Ignored);
+    }
+    // Slack sends one entry per component used; a button press is always one.
+    let Some(action) = payload.actions.into_iter().next() else {
+        return Ok(IngressOutcome::Ignored);
+    };
+    let user = payload.user.unwrap_or_default();
+    Ok(IngressOutcome::Interaction(Interaction {
+        channel: "slack".to_string(),
+        workspace: payload.team.unwrap_or_default().id,
+        conversation: payload.channel.unwrap_or_default().id,
+        user: UserRef {
+            id: user.id.clone(),
+            display_name: user.display_name(),
+            is_bot: false,
+        },
+        action_id: action.action_id,
+        value: action.value,
+        response_url: payload.response_url.filter(|url| !url.is_empty()),
+    }))
+}
+
+// ─── Channel joins ──────────────────────────────────────────────────────
+
+/// A `member_joined_channel` event, before we know whether the member is us.
+#[derive(Debug, Clone)]
+pub(crate) struct MemberJoined {
+    pub workspace: String,
+    pub conversation: String,
+    /// Platform id of the member who joined.
+    pub user: String,
+    /// Slack marks app members with `bot_id`; the fallback signal used when
+    /// our own user id could not be resolved.
+    pub has_bot_id: bool,
+}
+
+/// Pick a `member_joined_channel` event out of a (signature-verified) Events
+/// API body. `Ok(None)` for every other body, including malformed-but-parsable
+/// ones — the caller has already tried the message path.
+pub(crate) fn parse_member_joined(body: &[u8]) -> Result<Option<MemberJoined>> {
+    let envelope: Envelope = serde_json::from_slice(body)
+        .map_err(|e| AsyncError::Channel(format!("slack events: bad JSON: {e}")))?;
+    if envelope.kind != "event_callback" {
+        return Ok(None);
+    }
+    let Some(event) = envelope.event else {
+        return Ok(None);
+    };
+    if event.kind != "member_joined_channel" {
+        return Ok(None);
+    }
+    let (Some(conversation), Some(user)) = (event.channel, event.user) else {
+        return Ok(None);
+    };
+    if conversation.is_empty() || user.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(MemberJoined {
+        workspace: envelope.team_id.unwrap_or_default(),
+        conversation,
+        user,
+        has_bot_id: event.bot_id.is_some(),
+    }))
+}
+
+/// Decide whether a join is OURS — the only join Ever Async answers, because
+/// the answer is the charter and nobody wants it re-posted per human arrival.
+///
+/// `bot_user_id` is `None` only when `auth.test` could not be reached; the
+/// `bot_id` marker is then the best signal left, and it over-matches (any app
+/// joining looks like us) rather than going silent.
+pub(crate) fn join_outcome(join: &MemberJoined, bot_user_id: Option<&str>) -> IngressOutcome {
+    let ours = match bot_user_id {
+        Some(id) => join.user == id,
+        None => join.has_bot_id,
+    };
+    if !ours {
+        return IngressOutcome::Ignored;
+    }
+    IngressOutcome::Joined(ChannelJoin {
+        channel: "slack".to_string(),
+        workspace: join.workspace.clone(),
+        conversation: join.conversation.clone(),
+    })
 }
 
 #[cfg(test)]
@@ -350,5 +519,143 @@ mod tests {
     fn command_missing_ids_is_an_error() {
         let err = parse_command(b"text=hello").unwrap_err();
         assert!(matches!(err, AsyncError::Channel(_)));
+    }
+
+    /// Slack's real shape: one form field, url-encoded JSON.
+    fn interaction_body(payload: &str) -> Vec<u8> {
+        format!("payload={}", urlencoding::encode(payload)).into_bytes()
+    }
+
+    #[test]
+    fn parses_a_block_actions_button_press() {
+        let payload = r#"{
+            "type": "block_actions",
+            "user": {"id":"U061F7AUR","username":"steve","name":"steve"},
+            "team": {"id":"T024BE7LD","domain":"ever"},
+            "channel": {"id":"C0123456","name":"general"},
+            "response_url": "https://hooks.slack.com/actions/T024BE7LD/1234/abcd",
+            "actions": [{
+                "type": "button",
+                "action_id": "post_rewrite",
+                "value": "{\"t\":\"1355517523.000005\",\"r\":\"with context\"}"
+            }]
+        }"#;
+        let interaction = match parse_interaction(&interaction_body(payload)).unwrap() {
+            IngressOutcome::Interaction(interaction) => interaction,
+            other => panic!("expected Interaction, got {other:?}"),
+        };
+        assert_eq!(interaction.channel, "slack");
+        assert_eq!(interaction.workspace, "T024BE7LD");
+        assert_eq!(interaction.conversation, "C0123456");
+        assert_eq!(interaction.user.id, "U061F7AUR");
+        assert_eq!(interaction.user.display_name, "steve");
+        assert!(!interaction.user.is_bot);
+        assert_eq!(interaction.action_id, "post_rewrite");
+        assert_eq!(
+            interaction.value,
+            r#"{"t":"1355517523.000005","r":"with context"}"#
+        );
+        assert_eq!(
+            interaction.response_url.as_deref(),
+            Some("https://hooks.slack.com/actions/T024BE7LD/1234/abcd")
+        );
+    }
+
+    #[test]
+    fn non_block_actions_payloads_are_ignored_and_a_missing_one_errors() {
+        let submission = interaction_body(r#"{"type":"view_submission","user":{"id":"U1"}}"#);
+        assert!(matches!(
+            parse_interaction(&submission).unwrap(),
+            IngressOutcome::Ignored
+        ));
+        let empty = interaction_body(r#"{"type":"block_actions","actions":[]}"#);
+        assert!(matches!(
+            parse_interaction(&empty).unwrap(),
+            IngressOutcome::Ignored
+        ));
+        let err = parse_interaction(b"token=abc").unwrap_err();
+        assert!(matches!(err, AsyncError::Channel(_)));
+    }
+
+    const JOIN_EVENT: &[u8] = br#"{
+        "type": "event_callback",
+        "team_id": "T024BE7LD",
+        "event": {
+            "type": "member_joined_channel",
+            "user": "U0BOTSELF",
+            "channel": "C0123456",
+            "channel_type": "C",
+            "inviter": "U061F7AUR"
+        }
+    }"#;
+
+    #[test]
+    fn member_joined_channel_is_ours_only_for_our_own_user_id() {
+        let join = parse_member_joined(JOIN_EVENT).unwrap().expect("a join");
+        assert_eq!(join.workspace, "T024BE7LD");
+        assert_eq!(join.conversation, "C0123456");
+        assert_eq!(join.user, "U0BOTSELF");
+        assert!(!join.has_bot_id);
+
+        match join_outcome(&join, Some("U0BOTSELF")) {
+            IngressOutcome::Joined(joined) => {
+                assert_eq!(joined.channel, "slack");
+                assert_eq!(joined.workspace, "T024BE7LD");
+                assert_eq!(joined.conversation, "C0123456");
+            }
+            other => panic!("expected Joined, got {other:?}"),
+        }
+        // A human joining the channel is not our concern.
+        assert!(matches!(
+            join_outcome(&join, Some("U9OTHERBOT")),
+            IngressOutcome::Ignored
+        ));
+    }
+
+    #[test]
+    fn a_human_join_maps_to_ignored_on_both_paths() {
+        let human = br#"{
+            "type": "event_callback",
+            "team_id": "T1",
+            "event": {"type":"member_joined_channel","user":"U061F7AUR","channel":"C1"}
+        }"#;
+        let join = parse_member_joined(human).unwrap().expect("a join");
+        assert!(!join.has_bot_id);
+        // Unresolved bot id: only an app-marked join is taken as ours.
+        assert!(matches!(join_outcome(&join, None), IngressOutcome::Ignored));
+        assert!(matches!(
+            join_outcome(&join, Some("U0BOTSELF")),
+            IngressOutcome::Ignored
+        ));
+        // The message path never sees joins as messages.
+        assert!(matches!(
+            parse_events(human).unwrap(),
+            IngressOutcome::Ignored
+        ));
+    }
+
+    #[test]
+    fn bot_id_is_the_fallback_when_our_user_id_is_unknown() {
+        let app_join = br#"{
+            "type": "event_callback",
+            "team_id": "T1",
+            "event": {"type":"member_joined_channel","user":"U0BOTSELF","channel":"C1","bot_id":"B1"}
+        }"#;
+        let join = parse_member_joined(app_join).unwrap().expect("a join");
+        assert!(join.has_bot_id);
+        assert!(matches!(
+            join_outcome(&join, None),
+            IngressOutcome::Joined(_)
+        ));
+    }
+
+    #[test]
+    fn ordinary_messages_are_not_joins() {
+        let message = br#"{
+            "type": "event_callback",
+            "team_id": "T1",
+            "event": {"type":"message","channel":"C1","user":"U1","text":"hi","ts":"1.0"}
+        }"#;
+        assert!(parse_member_joined(message).unwrap().is_none());
     }
 }

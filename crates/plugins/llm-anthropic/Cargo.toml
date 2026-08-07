@@ -11,6 +11,9 @@ rust-version.workspace = true
 
 [dependencies]
 ever-async-core = { workspace = true }
+# Prompts + strict-JSON parsing shared by every provider, so a verdict never
+# depends on which vendor answered.
+ever-async-llm-shared = { workspace = true }
 async-trait = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }

@@ -74,3 +74,33 @@ pub struct SlashCommand {
     #[serde(default)]
     pub response_url: Option<String>,
 }
+
+/// A button press on an interactive message (the "Post this" flow).
+///
+/// Nudges carry buttons so accepting a suggestion is one click instead of
+/// homework — the product only works if the nudge *saves* the author time.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Interaction {
+    pub channel: String,
+    pub workspace: String,
+    pub conversation: String,
+    pub user: UserRef,
+    /// Which button: [`crate::action::ACTION_POST_REWRITE`] / [`crate::action::ACTION_DISMISS`].
+    pub action_id: String,
+    /// Opaque payload the button carried (see [`crate::action::RewritePayload`]).
+    pub value: String,
+    /// Platform callback URL used to replace the interactive message in place.
+    #[serde(default)]
+    pub response_url: Option<String>,
+}
+
+/// A lifecycle event on a conversation — the bot was invited to a channel.
+///
+/// Ever Async answers this by posting the team charter, so members learn the
+/// rules the bot will cite before it ever nudges anyone.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChannelJoin {
+    pub channel: String,
+    pub workspace: String,
+    pub conversation: String,
+}

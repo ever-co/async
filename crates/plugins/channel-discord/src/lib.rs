@@ -68,12 +68,12 @@ impl DiscordChannel {
 #[async_trait]
 impl ChannelPlugin for DiscordChannel {
     fn info(&self) -> PluginInfo {
-        PluginInfo {
-            id: "discord".to_string(),
-            name: "Discord".to_string(),
-            version: env!("CARGO_PKG_VERSION").to_string(),
-            kind: PluginKind::Channel,
-        }
+        PluginInfo::new(
+            "discord",
+            "Discord",
+            env!("CARGO_PKG_VERSION"),
+            PluginKind::Channel,
+        )
     }
 
     /// Stub: nothing is verified or parsed, so every request is [`IngressOutcome::Ignored`].

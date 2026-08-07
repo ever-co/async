@@ -3,10 +3,13 @@
 //! Four kinds of plugin, all object-safe, all swappable:
 //! - [`ChannelPlugin`]  — moves messages in/out of a platform (Slack, Discord, ...)
 //! - [`ConnectorPlugin`] — resolves references into context (GitHub, Jira, Gauzy, ...)
-//! - [`LlmProvider`]     — classification + rewrite suggestions (Anthropic, ...)
+//! - [`LlmProvider`]     — classification + rewrite suggestions (OpenAI, OpenRouter,
+//!   Anthropic, Gemini, Grok, Ollama, ...)
 //! - [`NotifyProvider`]  — out-of-band delivery (Novu, email, ...)
 //!
 //! Plugins depend ONLY on `ever-async-core`. The core never depends on a plugin.
+//! (LLM plugins may additionally share `ever-async-llm-shared`, which is itself
+//! a core-only crate holding the prompts every provider sends.)
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -16,7 +19,7 @@ use crate::charter::Charter;
 use crate::classify::Classification;
 use crate::context::{ContextItem, ResolveQuery};
 use crate::error::Result;
-use crate::event::{InboundEvent, SlashCommand};
+use crate::event::{ChannelJoin, InboundEvent, Interaction, SlashCommand};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -29,18 +32,41 @@ pub enum PluginKind {
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PluginInfo {
-    /// Registry id, stable and lowercase ("slack", "github", "anthropic").
+    /// Registry id, stable and lowercase ("slack", "github", "openrouter").
     pub id: String,
     pub name: String,
     pub version: String,
     pub kind: PluginKind,
+    /// For LLM providers: the model currently selected. Surfaced by
+    /// `GET /api/v1/status` so operators can see what is actually running.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+impl PluginInfo {
+    /// Convenience constructor for the common (non-LLM) case.
+    pub fn new(id: &str, name: &str, version: &str, kind: PluginKind) -> Self {
+        Self {
+            id: id.to_string(),
+            name: name.to_string(),
+            version: version.to_string(),
+            kind,
+            model: None,
+        }
+    }
+
+    pub fn with_model(mut self, model: impl Into<String>) -> Self {
+        self.model = Some(model.into());
+        self
+    }
 }
 
 /// A raw inbound HTTP request handed to a channel plugin for verification
 /// and parsing (`POST /ingress/{channel_id}`).
 #[derive(Debug, Clone)]
 pub struct IngressRequest {
-    /// Path suffix after `/ingress/{channel_id}` ("", "/events", "/commands").
+    /// Path suffix after `/ingress/{channel_id}` ("", "/events", "/commands",
+    /// "/interactions").
     pub path: String,
     /// Lower-cased header names.
     pub headers: HashMap<String, String>,
@@ -56,6 +82,10 @@ pub enum IngressOutcome {
     Challenge(String),
     /// A `/async` slash-command invocation; reply text goes back to the user.
     Command(SlashCommand),
+    /// A button press on a nudge ("Post this" / "Dismiss").
+    Interaction(Interaction),
+    /// Ever Async was added to a conversation — answer with the charter.
+    Joined(ChannelJoin),
     /// Valid but irrelevant (bot echoes, unsupported subtypes).
     Ignored,
 }
@@ -85,6 +115,9 @@ pub trait ConnectorPlugin: Send + Sync {
 
     /// Return context items for the query, best-first. An empty vec is a
     /// normal answer ("nothing relevant"), errors are for real failures.
+    ///
+    /// Queries may contain link references ([`crate::refs::ExtractedRef::url`]);
+    /// a connector claims the URLs on hosts it owns and ignores the rest.
     async fn resolve(&self, query: &ResolveQuery) -> Result<Vec<ContextItem>>;
 
     async fn health(&self) -> Result<()> {
@@ -109,6 +142,29 @@ pub trait LlmProvider: Send + Sync {
         context: &[ContextItem],
         charter: &Charter,
     ) -> Result<String>;
+
+    /// Models this provider can be pointed at, for the dashboard's model
+    /// picker. Providers with a catalog API (OpenRouter) return it live;
+    /// others return their statically known list or an empty vec.
+    async fn list_models(&self) -> Result<Vec<ModelInfo>> {
+        Ok(Vec::new())
+    }
+}
+
+/// One selectable model, as shown in the dashboard's provider view.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ModelInfo {
+    /// Provider-native model id, e.g. "anthropic/claude-sonnet-5".
+    pub id: String,
+    /// Human label; falls back to `id` when the provider gives no name.
+    #[serde(default)]
+    pub name: String,
+    /// Context window in tokens, when the provider publishes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_length: Option<u64>,
+    /// Free-form pricing note ("$3/M in · $15/M out"), when published.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pricing: Option<String>,
 }
 
 /// A notification to deliver outside the originating channel (digests, ...).

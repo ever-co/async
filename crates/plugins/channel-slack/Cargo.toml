@@ -20,3 +20,8 @@ serde_json = { workspace = true }
 sha2 = { workspace = true }
 tracing = { workspace = true }
 urlencoding = { workspace = true }
+
+[dev-dependencies]
+# `#[tokio::test]` for the async ingest/egress paths; the egress tests drive a
+# one-shot std::net server, so no extra tokio features are needed.
+tokio = { workspace = true }

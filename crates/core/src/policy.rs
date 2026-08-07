@@ -1,5 +1,5 @@
 //! Per-conversation behavior policy: on/off, sensitivity, nudge delay,
-//! quiet hours, confidence threshold.
+//! quiet hours, confidence threshold, link enrichment.
 
 use chrono::{NaiveTime, Timelike, Utc};
 use serde::{Deserialize, Serialize};
@@ -38,6 +38,10 @@ impl QuietHours {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChannelPolicy {
     pub enabled: bool,
@@ -49,6 +53,11 @@ pub struct ChannelPolicy {
     pub min_confidence: f32,
     #[serde(default)]
     pub quiet_hours: Option<QuietHours>,
+    /// Enrich links the author already posted with live status from the
+    /// connectors. Platform previews show a title; this shows whether the
+    /// PR is approved or the ticket is blocked.
+    #[serde(default = "default_true")]
+    pub unfurl_links: bool,
 }
 
 impl Default for ChannelPolicy {
@@ -59,6 +68,7 @@ impl Default for ChannelPolicy {
             nudge_delay_secs: 150,
             min_confidence: 0.7,
             quiet_hours: None,
+            unfurl_links: true,
         }
     }
 }

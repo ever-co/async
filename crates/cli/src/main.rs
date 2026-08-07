@@ -3,7 +3,8 @@
 //! Three subcommands:
 //! - `serve`  — assemble plugins from config + features, run the HTTP server.
 //! - `init`   — write a fully commented `everasync.toml` starter config.
-//! - `doctor` — assemble everything, then health-check channels + connectors.
+//! - `doctor` — assemble everything, then health-check channels + connectors
+//!   and report the LLM routing chain.
 
 mod assemble;
 mod init;
@@ -64,20 +65,40 @@ async fn serve(config_path: &str) -> anyhow::Result<()> {
 
     let config =
         AppConfig::load(config_path).with_context(|| format!("loading `{config_path}`"))?;
-    let (pipeline, registry) = assemble::assemble(&config)?;
+    let assembled = assemble::assemble(&config)?;
 
-    let plugins: Vec<String> = registry.inventory().into_iter().map(|p| p.id).collect();
+    let plugins: Vec<String> = assembled
+        .registry
+        .inventory()
+        .into_iter()
+        .map(|p| p.id)
+        .collect();
     tracing::info!(bind = %config.server.bind, ?plugins, "starting everasync");
 
-    ever_async_server::run(&config.server.bind, pipeline)
-        .await
-        .context("server exited with an error")
+    ever_async_server::run(
+        &config.server.bind,
+        assembled.pipeline,
+        config.digest.clone(),
+    )
+    .await
+    .context("server exited with an error")
+}
+
+/// One line of the `doctor` table.
+struct Row {
+    kind: &'static str,
+    id: String,
+    /// Shown after the id on a passing row (an LLM provider's model).
+    detail: String,
+    /// `None` for informational rows that were never probed.
+    outcome: Option<Result<(), String>>,
 }
 
 async fn doctor(config_path: &str) -> anyhow::Result<()> {
     let config =
         AppConfig::load(config_path).with_context(|| format!("loading `{config_path}`"))?;
-    let (_pipeline, registry) = assemble::assemble(&config)?;
+    let assembled = assemble::assemble(&config)?;
+    let registry = assembled.registry;
 
     // Health-check every channel and connector concurrently; errors are
     // collected as strings so one bad plugin never aborts the sweep.
@@ -106,33 +127,65 @@ async fn doctor(config_path: &str) -> anyhow::Result<()> {
         });
     }
 
-    let mut rows: Vec<(&str, String, Result<(), String>)> = Vec::new();
+    let mut rows: Vec<Row> = Vec::new();
     while let Some(joined) = checks.join_next().await {
-        match joined {
-            Ok(row) => rows.push(row),
-            Err(e) => rows.push(("task", "<panicked>".to_string(), Err(e.to_string()))),
-        }
+        let (kind, id, outcome) = match joined {
+            Ok(row) => row,
+            Err(e) => ("task", "<panicked>".to_string(), Err(e.to_string())),
+        };
+        rows.push(Row {
+            kind,
+            id,
+            detail: String::new(),
+            outcome: Some(outcome),
+        });
     }
-    rows.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    rows.sort_by(|a, b| (a.kind, &a.id).cmp(&(b.kind, &b.id)));
+
+    // The LLM chain in routing order: primary first, then each fallback.
+    // `LlmProvider` has no health check — probing one would spend tokens on
+    // every `doctor` run — so these rows are informational, not verdicts.
+    for info in &assembled.llm_chain {
+        rows.push(Row {
+            kind: "llm",
+            id: info.id.clone(),
+            detail: info.model.clone().unwrap_or_else(|| "—".to_string()),
+            outcome: None,
+        });
+    }
 
     if rows.is_empty() {
-        println!("no channels or connectors configured — nothing to check");
+        println!("no channels, connectors, or llm providers configured — nothing to check");
         return Ok(());
     }
 
-    let width = rows.iter().map(|(_, id, _)| id.len()).max().unwrap_or(0);
+    let width = rows.iter().map(|row| row.id.len()).max().unwrap_or(0);
+    let mut checked = 0usize;
     let mut failed = 0usize;
-    for (kind, id, outcome) in &rows {
-        match outcome {
-            Ok(()) => println!("✓ {kind:<9} {id}"),
-            Err(err) => {
-                failed += 1;
-                println!("✗ {kind:<9} {id:<width$}  {err}");
+    for row in &rows {
+        let (mark, note) = match &row.outcome {
+            Some(Ok(())) => {
+                checked += 1;
+                ("✓", row.detail.as_str())
             }
-        }
+            Some(Err(err)) => {
+                checked += 1;
+                failed += 1;
+                ("✗", err.as_str())
+            }
+            None => ("·", row.detail.as_str()),
+        };
+        let kind = row.kind;
+        let id = &row.id;
+        // Padding is for the note column; without a note it would be trailing
+        // whitespace on the line.
+        println!(
+            "{}",
+            format!("{mark} {kind:<9} {id:<width$}  {note}").trim_end()
+        );
     }
     if failed > 0 {
-        anyhow::bail!("{failed} of {} health checks failed", rows.len());
+        anyhow::bail!("{failed} of {checked} health checks failed");
     }
     Ok(())
 }

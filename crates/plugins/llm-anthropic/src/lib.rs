@@ -1,16 +1,34 @@
 //! Anthropic LLM provider — classifies the ambiguous middle and suggests
 //! message rewrites via the Claude Messages API.
 //!
-//! The provider is deliberately narrow: two prompts, strict-JSON replies for
-//! classification, and errors (never guesses) on anything malformed — the
-//! pipeline treats an LLM error as "no opinion" and falls back to heuristics.
+//! The provider is deliberately narrow: it owns the Anthropic-native HTTP
+//! shape (`POST /v1/messages`, `x-api-key` + `anthropic-version`) and nothing
+//! else. Prompts, strict-JSON parsing and rewrite cleanup come from
+//! `ever-async-llm-shared`, so Claude is asked exactly what every other
+//! provider is asked — a verdict must not depend on which vendor answered.
+//!
+//! Malformed replies are errors, never guesses: the pipeline reads an LLM
+//! error as "no opinion" and falls back to heuristics.
+//!
+//! ```toml
+//! [llm]
+//! provider = "anthropic"
+//!
+//! [llm.providers.anthropic]
+//! api_key_env = "ANTHROPIC_API_KEY"
+//! model = "claude-haiku-4-5-20251001"
+//! max_tokens = 512
+//! ```
 
 use std::time::Duration;
 
 use ever_async_core::{
-    async_trait, section_secret, section_str, ArtifactKind, AsyncError, Charter, Classification,
-    ContextItem, InboundEvent, LlmProvider, Missing, PluginInfo, PluginKind, PluginSection, Result,
-    Verdict,
+    async_trait, section_secret, section_str, AsyncError, Charter, Classification, ContextItem,
+    InboundEvent, LlmProvider, ModelInfo, PluginInfo, PluginKind, PluginSection, Result,
+};
+use ever_async_llm_shared::{
+    classify_system_prompt, classify_user_prompt, clean_rewrite, error_excerpt,
+    parse_classification, rewrite_system_prompt, rewrite_user_prompt,
 };
 use serde::Deserialize;
 
@@ -18,12 +36,16 @@ const DEFAULT_MODEL: &str = "claude-haiku-4-5-20251001";
 const DEFAULT_API_BASE: &str = "https://api.anthropic.com";
 const DEFAULT_MAX_TOKENS: u32 = 512;
 const ANTHROPIC_VERSION: &str = "2023-06-01";
-/// Non-2xx body excerpts are capped so an HTML error page can't flood logs.
-const ERROR_EXCERPT_CHARS: usize = 300;
 
-/// The exact reply shape the classifier must produce; cited verbatim in the
-/// system prompt so the model has no format latitude.
-const CLASSIFY_SCHEMA: &str = r#"{"verdict":"clear"|"low_context","confidence":0.0-1.0,"missing":["details"|"link"|"recipients"],"reasons":["short human sentence for the author"]}"#;
+/// Models the dashboard offers for this provider. Anthropic publishes no
+/// catalog endpoint on the Messages API, so the current family is static and
+/// travels with the crate version.
+const CLAUDE_FAMILY: &[(&str, &str)] = &[
+    ("claude-fable-5", "Claude Fable 5"),
+    ("claude-opus-5", "Claude Opus 5"),
+    ("claude-sonnet-5", "Claude Sonnet 5"),
+    ("claude-haiku-4-5-20251001", "Claude Haiku 4.5"),
+];
 
 /// [`LlmProvider`] backed by the Anthropic Messages API.
 pub struct AnthropicProvider {
@@ -35,7 +57,7 @@ pub struct AnthropicProvider {
 }
 
 impl AnthropicProvider {
-    /// Build from the `[llm]` config section.
+    /// Build from the `[llm.providers.anthropic]` config section.
     ///
     /// Keys: `api_key_env` (required — names the env var holding the key),
     /// `model` (default `claude-haiku-4-5-20251001`; classification is
@@ -68,8 +90,10 @@ impl AnthropicProvider {
     }
 
     /// One system + one user turn against `POST /v1/messages`; returns the
-    /// first content block's text. Error messages carry the status and a body
-    /// excerpt — never the API key.
+    /// first content block's text. Anthropic takes the system prompt as a
+    /// top-level field rather than a message, which is why this provider keeps
+    /// its own request shape instead of the shared chat-completions body.
+    /// Error messages carry the status and a body excerpt — never the API key.
     async fn complete(&self, system: &str, user_content: &str) -> Result<String> {
         let body = serde_json::json!({
             "model": self.model,
@@ -96,7 +120,7 @@ impl AnthropicProvider {
         if !status.is_success() {
             return Err(AsyncError::Llm(format!(
                 "anthropic returned {status}: {}",
-                excerpt(&text)
+                error_excerpt(&text)
             )));
         }
         let parsed: MessagesResponse = serde_json::from_str(&text)
@@ -113,39 +137,22 @@ impl AnthropicProvider {
 #[async_trait]
 impl LlmProvider for AnthropicProvider {
     fn info(&self) -> PluginInfo {
-        PluginInfo {
-            id: "anthropic".to_string(),
-            name: "Anthropic Claude".to_string(),
-            version: env!("CARGO_PKG_VERSION").to_string(),
-            kind: PluginKind::Llm,
-        }
+        PluginInfo::new(
+            "anthropic",
+            "Anthropic Claude",
+            env!("CARGO_PKG_VERSION"),
+            PluginKind::Llm,
+        )
+        .with_model(&self.model)
     }
 
     async fn classify(&self, event: &InboundEvent, charter: &Charter) -> Result<Classification> {
-        let system = format!(
-            "You are an async-communication reviewer. Judge ONLY whether the chat message \
-             below gives readers enough context to act on it without a discovery round-trip \
-             (\"what do you need?\", \"which PR?\", \"who is this for?\"). Judge it against \
-             the team charter:\n\n{charter}\nAnswer with STRICT JSON only — no prose, no \
-             markdown, no code fences:\n{schema}\n`missing` names what the message lacks; \
-             `reasons` are short sentences addressed to the author, suitable for a private \
-             nudge. When the message is fine, answer verdict \"clear\" with empty `missing` \
-             and `reasons`.",
-            charter = charter.render(),
-            schema = CLASSIFY_SCHEMA,
-        );
-        let placement = if event.is_thread_reply() {
-            "a thread reply"
-        } else {
-            "a top-level message"
-        };
-        let user = format!(
-            "Message ({placement}, {links} link(s) included):\n{text}",
-            links = event.links.len(),
-            text = event.text,
-        );
-
-        let reply = self.complete(&system, &user).await?;
+        let reply = self
+            .complete(
+                &classify_system_prompt(charter),
+                &classify_user_prompt(event),
+            )
+            .await?;
         let classification = parse_classification(&reply)?;
         tracing::debug!(
             verdict = ?classification.verdict,
@@ -161,26 +168,33 @@ impl LlmProvider for AnthropicProvider {
         context: &[ContextItem],
         charter: &Charter,
     ) -> Result<String> {
-        let system = format!(
-            "Rewrite the user's chat message so it follows the team charter below. Keep the \
-             author's voice and language. Weave in the provided context items (title + URL) \
-             where they belong. Stay under 120 words. Return ONLY the rewritten message — no \
-             preamble, no explanation, no surrounding quotes.\n\nCharter:\n{charter}",
-            charter = charter.render(),
-        );
-        let mut user = format!("Message:\n{}\n", event.text);
-        if context.is_empty() {
-            user.push_str("\nNo resolved context items — improve wording and structure only.");
-        } else {
-            user.push_str("\nResolved context items:\n");
-            for item in context {
-                user.push_str(&format!("- {} — {}\n", item.title, item.url));
-            }
-        }
-
-        let reply = self.complete(&system, &user).await?;
-        Ok(reply.trim().to_string())
+        let reply = self
+            .complete(
+                &rewrite_system_prompt(charter),
+                &rewrite_user_prompt(event, context),
+            )
+            .await?;
+        Ok(clean_rewrite(&reply))
     }
+
+    async fn list_models(&self) -> Result<Vec<ModelInfo>> {
+        Ok(claude_family())
+    }
+}
+
+/// The Claude models this provider is meant to be pointed at, newest family
+/// first. Context windows and pricing are omitted rather than guessed — the
+/// dashboard renders those fields only when a provider publishes them.
+fn claude_family() -> Vec<ModelInfo> {
+    CLAUDE_FAMILY
+        .iter()
+        .map(|(id, name)| ModelInfo {
+            id: (*id).to_string(),
+            name: (*name).to_string(),
+            context_length: None,
+            pricing: None,
+        })
+        .collect()
 }
 
 /// Wire shape of a Messages API success response — only what we read.
@@ -196,119 +210,107 @@ struct ContentBlock {
     text: String,
 }
 
-/// The strict-JSON reply the classifier prompt demands.
-#[derive(Deserialize)]
-struct ClassifyReply {
-    verdict: String,
-    confidence: f32,
-    #[serde(default)]
-    missing: Vec<String>,
-    #[serde(default)]
-    reasons: Vec<String>,
-}
-
-/// Parse a classifier reply into a [`Classification`]. Anything that is not
-/// the demanded strict JSON is an error — the pipeline must never act on a
-/// guessed verdict.
-fn parse_classification(raw: &str) -> Result<Classification> {
-    let reply: ClassifyReply = serde_json::from_str(strip_fences(raw))
-        .map_err(|e| AsyncError::Llm(format!("classifier reply was not valid JSON: {e}")))?;
-    let verdict = match reply.verdict.as_str() {
-        "clear" => Verdict::Clear,
-        "low_context" => Verdict::LowContext,
-        other => {
-            return Err(AsyncError::Llm(format!(
-                "classifier verdict `{other}` is not recognized"
-            )))
-        }
-    };
-    let missing = reply
-        .missing
-        .iter()
-        .filter_map(|label| match label.as_str() {
-            "details" => Some(Missing::Details),
-            "link" => Some(Missing::Link {
-                artifact: ArtifactKind::Other,
-            }),
-            "recipients" => Some(Missing::Recipients),
-            _ => None, // Unknown labels are dropped, never guessed at.
-        })
-        .collect();
-    Ok(Classification {
-        verdict,
-        missing,
-        reasons: reply.reasons,
-        confidence: reply.confidence.clamp(0.0, 1.0),
-    })
-}
-
-/// Strip an optional Markdown code fence (with or without a language tag)
-/// wrapped around the JSON body.
-fn strip_fences(raw: &str) -> &str {
-    let trimmed = raw.trim();
-    let Some(rest) = trimmed.strip_prefix("```") else {
-        return trimmed;
-    };
-    // Drop the info string ("json") up to and including the first newline.
-    let rest = match rest.find('\n') {
-        Some(idx) => &rest[idx + 1..],
-        None => rest,
-    };
-    let rest = rest.trim_end();
-    rest.strip_suffix("```").unwrap_or(rest).trim()
-}
-
-/// First `ERROR_EXCERPT_CHARS` characters of an error body, ellipsized.
-fn excerpt(body: &str) -> String {
-    let mut cut: String = body.chars().take(ERROR_EXCERPT_CHARS).collect();
-    if cut.len() < body.len() {
-        cut.push('…');
-    }
-    cut
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ever_async_core::{toml, Missing, Verdict};
 
-    #[test]
-    fn parses_clear_reply() {
-        let raw = r#"{"verdict":"clear","confidence":0.92,"missing":[],"reasons":[]}"#;
-        let c = parse_classification(raw).expect("clear reply parses");
-        assert_eq!(c.verdict, Verdict::Clear);
-        assert!(c.missing.is_empty());
-        assert!(c.reasons.is_empty());
-        assert!((c.confidence - 0.92).abs() < f32::EPSILON);
+    /// Env var is unique to this crate's tests so a parallel crate cannot race it.
+    const TEST_KEY_VAR: &str = "EVER_ASYNC_ANTHROPIC_TEST_KEY";
+
+    fn section(toml_src: &str) -> PluginSection {
+        toml::from_str(toml_src).expect("test section parses")
+    }
+
+    fn provider(extra: &str) -> AnthropicProvider {
+        std::env::set_var(TEST_KEY_VAR, "sk-ant-test");
+        let src = format!("api_key_env = \"{TEST_KEY_VAR}\"\n{extra}");
+        AnthropicProvider::from_config(&section(&src)).expect("section builds")
     }
 
     #[test]
-    fn parses_fenced_low_context_reply_and_maps_missing() {
-        let raw = concat!(
+    fn defaults_to_the_fast_model_and_the_public_api_base() {
+        let p = provider("");
+        assert_eq!(p.model, DEFAULT_MODEL);
+        assert_eq!(p.api_base, DEFAULT_API_BASE);
+        assert_eq!(p.max_tokens, DEFAULT_MAX_TOKENS);
+    }
+
+    #[test]
+    fn info_reports_the_configured_model_to_the_dashboard() {
+        let p = provider("model = \"claude-sonnet-5\"\n");
+        let info = p.info();
+        assert_eq!(info.id, "anthropic");
+        assert_eq!(info.name, "Anthropic Claude");
+        assert_eq!(info.kind, PluginKind::Llm);
+        assert_eq!(info.model.as_deref(), Some("claude-sonnet-5"));
+    }
+
+    #[test]
+    fn a_missing_key_variable_is_a_config_error() {
+        // `unwrap_err` would demand `Debug` on the provider, and a derived
+        // `Debug` would print the resolved API key.
+        let err = match AnthropicProvider::from_config(&section(
+            "api_key_env = \"EVER_ASYNC_ANTHROPIC_UNSET_VAR\"",
+        )) {
+            Ok(_) => panic!("an unset key variable must be rejected"),
+            Err(e) => e,
+        };
+        assert!(matches!(err, AsyncError::Config(_)));
+    }
+
+    #[test]
+    fn list_models_offers_the_current_claude_family() {
+        let ids: Vec<String> = claude_family().into_iter().map(|m| m.id).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "claude-fable-5",
+                "claude-opus-5",
+                "claude-sonnet-5",
+                "claude-haiku-4-5-20251001",
+            ]
+        );
+        // Every entry carries a human label; none invents a context window.
+        assert!(claude_family()
+            .iter()
+            .all(|m| !m.name.is_empty() && m.context_length.is_none()));
+        // The default model must be one the picker offers.
+        assert!(ids.iter().any(|id| id == DEFAULT_MODEL));
+    }
+
+    /// Reply parsing now lives in `ever-async-llm-shared`; these cases guard
+    /// the wiring — a fenced, prose-wrapped or malformed Claude reply must be
+    /// handled the same way here as for every other provider.
+    #[test]
+    fn classifier_replies_are_parsed_by_the_shared_parser() {
+        let clear = parse_classification(r#"{"verdict":"clear","confidence":0.92}"#)
+            .expect("clear reply parses");
+        assert_eq!(clear.verdict, Verdict::Clear);
+
+        let fenced = concat!(
             "```json\n",
             "{\"verdict\":\"low_context\",\"confidence\":0.8,",
-            "\"missing\":[\"link\",\"details\",\"recipients\",\"telepathy\"],",
+            "\"missing\":[\"link\",\"telepathy\"],",
             "\"reasons\":[\"No link to the PR.\"]}\n",
             "```",
         );
-        let c = parse_classification(raw).expect("fenced reply parses");
+        let c = parse_classification(fenced).expect("fenced reply parses");
         assert_eq!(c.verdict, Verdict::LowContext);
         // "telepathy" is unknown and must be ignored, not guessed at.
-        assert_eq!(
-            c.missing,
-            vec![
-                Missing::Link {
-                    artifact: ArtifactKind::Other
-                },
-                Missing::Details,
-                Missing::Recipients,
-            ]
-        );
+        assert_eq!(c.missing.len(), 1);
+        assert!(matches!(c.missing[0], Missing::Link { .. }));
         assert_eq!(c.reasons, vec!["No link to the PR.".to_string()]);
+
+        let err = parse_classification("The message looks fine to me!").unwrap_err();
+        assert!(matches!(err, AsyncError::Llm(_)));
     }
 
     #[test]
-    fn malformed_reply_is_an_error() {
-        let err = parse_classification("The message looks fine to me!").unwrap_err();
-        assert!(matches!(err, AsyncError::Llm(_)));
+    fn rewrite_replies_are_cleaned_by_the_shared_cleaner() {
+        assert_eq!(
+            clean_rewrite("Here's the rewritten message:\n```\nShip it by Friday.\n```"),
+            "Ship it by Friday."
+        );
     }
 }

@@ -22,7 +22,17 @@ members = [
     "crates/plugins/connector-github",
     "crates/plugins/connector-jira",
     "crates/plugins/connector-gauzy",
+    # LLM providers. `llm-shared` holds the prompts + strict-JSON parsing every
+    # provider sends, so a new provider crate is only its HTTP shape. It is
+    # core-only itself, so the "plugins depend on core" rule still holds.
+    "crates/plugins/llm-shared",
     "crates/plugins/llm-anthropic",
+    "crates/plugins/llm-openai",
+    "crates/plugins/llm-openrouter",
+    "crates/plugins/llm-gemini",
+    "crates/plugins/llm-grok",
+    "crates/plugins/llm-ollama",
+    "crates/plugins/llm-compat",
     "crates/plugins/notify-novu",
 
     # ── Tier 2: Binary surface (depend on core + plugins) ─────────────
@@ -50,7 +60,14 @@ ever-async-channel-discord = { path = "crates/plugins/channel-discord", version 
 ever-async-connector-github = { path = "crates/plugins/connector-github", version = "0.1.0" }
 ever-async-connector-jira = { path = "crates/plugins/connector-jira", version = "0.1.0" }
 ever-async-connector-gauzy = { path = "crates/plugins/connector-gauzy", version = "0.1.0" }
+ever-async-llm-shared = { path = "crates/plugins/llm-shared", version = "0.1.0" }
 ever-async-llm-anthropic = { path = "crates/plugins/llm-anthropic", version = "0.1.0" }
+ever-async-llm-openai = { path = "crates/plugins/llm-openai", version = "0.1.0" }
+ever-async-llm-openrouter = { path = "crates/plugins/llm-openrouter", version = "0.1.0" }
+ever-async-llm-gemini = { path = "crates/plugins/llm-gemini", version = "0.1.0" }
+ever-async-llm-grok = { path = "crates/plugins/llm-grok", version = "0.1.0" }
+ever-async-llm-ollama = { path = "crates/plugins/llm-ollama", version = "0.1.0" }
+ever-async-llm-compat = { path = "crates/plugins/llm-compat", version = "0.1.0" }
 ever-async-notify-novu = { path = "crates/plugins/notify-novu", version = "0.1.0" }
 ever-async-server = { path = "crates/server", version = "0.1.0" }
 

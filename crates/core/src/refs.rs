@@ -1,5 +1,6 @@
 //! Reference extraction — finds the vague and concrete artifact references
-//! inside a message ("the PR", "my last task", "ABC-123", "#482").
+//! inside a message ("the PR", "my last task", "ABC-123", "#482"), plus the
+//! links it already carries so connectors can enrich them with live status.
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -17,6 +18,39 @@ pub struct ExtractedRef {
     /// — `None` means the connector must infer from author + recency.
     #[serde(default)]
     pub key: Option<String>,
+    /// Set when this reference came from a URL the author already posted.
+    /// Connectors match their own host and enrich it (status, assignee)
+    /// beyond what the platform's own link preview shows.
+    #[serde(default)]
+    pub url: Option<String>,
+}
+
+impl ExtractedRef {
+    /// A reference parsed out of message prose.
+    pub fn phrase(kind: ArtifactKind, phrase: impl Into<String>, key: Option<String>) -> Self {
+        Self {
+            kind,
+            phrase: phrase.into(),
+            key,
+            url: None,
+        }
+    }
+
+    /// A reference to a link the author already included.
+    pub fn link(url: impl Into<String>) -> Self {
+        let url = url.into();
+        Self {
+            kind: ArtifactKind::Other,
+            phrase: url.clone(),
+            key: None,
+            url: Some(url),
+        }
+    }
+
+    /// True when this reference is a bare link (no prose key to match on).
+    pub fn is_link(&self) -> bool {
+        self.url.is_some()
+    }
 }
 
 fn issue_key_re() -> &'static Regex {
@@ -56,28 +90,28 @@ pub fn extract_refs(text: &str) -> Vec<ExtractedRef> {
     let mut out = Vec::new();
 
     for cap in issue_key_re().captures_iter(text) {
-        out.push(ExtractedRef {
-            kind: ArtifactKind::Issue,
-            phrase: cap[1].to_string(),
-            key: Some(cap[1].to_string()),
-        });
+        out.push(ExtractedRef::phrase(
+            ArtifactKind::Issue,
+            &cap[1],
+            Some(cap[1].to_string()),
+        ));
     }
 
     for cap in pr_number_re().captures_iter(text) {
-        out.push(ExtractedRef {
-            kind: ArtifactKind::PullRequest,
-            phrase: cap[0].to_string(),
-            key: Some(cap[1].to_string()),
-        });
+        out.push(ExtractedRef::phrase(
+            ArtifactKind::PullRequest,
+            &cap[0],
+            Some(cap[1].to_string()),
+        ));
     }
 
     if out.iter().all(|r| r.kind != ArtifactKind::PullRequest) {
         if let Some(m) = vague_pr_re().find(text) {
-            out.push(ExtractedRef {
-                kind: ArtifactKind::PullRequest,
-                phrase: m.as_str().to_string(),
-                key: None,
-            });
+            out.push(ExtractedRef::phrase(
+                ArtifactKind::PullRequest,
+                m.as_str(),
+                None,
+            ));
         }
     }
 
@@ -86,15 +120,24 @@ pub fn extract_refs(text: &str) -> Vec<ExtractedRef> {
         .all(|r| r.kind != ArtifactKind::Issue && r.kind != ArtifactKind::Task)
     {
         if let Some(m) = vague_task_re().find(text) {
-            out.push(ExtractedRef {
-                kind: ArtifactKind::Task,
-                phrase: m.as_str().to_string(),
-                key: None,
-            });
+            out.push(ExtractedRef::phrase(ArtifactKind::Task, m.as_str(), None));
         }
     }
 
     out
+}
+
+/// Turn the links a message already carries into references, so connectors
+/// can attach live status to them (feature: enriched unfurls).
+///
+/// The core deliberately does not know which host belongs to which tool —
+/// every connector inspects [`ExtractedRef::url`] and claims its own.
+pub fn refs_from_links(links: &[String]) -> Vec<ExtractedRef> {
+    links
+        .iter()
+        .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+        .map(ExtractedRef::link)
+        .collect()
 }
 
 #[cfg(test)]
@@ -127,5 +170,19 @@ mod tests {
     #[test]
     fn clean_text_has_no_refs() {
         assert!(extract_refs("lunch at noon works for me").is_empty());
+    }
+
+    #[test]
+    fn links_become_link_refs() {
+        let refs = refs_from_links(&[
+            "https://github.com/ever-co/ever-async/pull/7".to_string(),
+            "not-a-url".to_string(),
+        ]);
+        assert_eq!(refs.len(), 1);
+        assert!(refs[0].is_link());
+        assert_eq!(
+            refs[0].url.as_deref(),
+            Some("https://github.com/ever-co/ever-async/pull/7")
+        );
     }
 }

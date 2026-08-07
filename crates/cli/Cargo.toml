@@ -14,13 +14,38 @@ name = "everasync"
 path = "src/main.rs"
 
 [features]
-default = ["slack", "discord", "github", "jira", "gauzy", "anthropic", "novu"]
+# Every plugin ships in the default binary; a section that is absent from the
+# config leaves its plugin unregistered, so compiling one in costs nothing at
+# runtime. Trim the list to shrink a purpose-built image.
+default = [
+    "slack",
+    "discord",
+    "github",
+    "jira",
+    "gauzy",
+    "anthropic",
+    "openai",
+    "openrouter",
+    "gemini",
+    "grok",
+    "ollama",
+    "compat",
+    "novu",
+]
 slack = ["dep:ever-async-channel-slack"]
 discord = ["dep:ever-async-channel-discord"]
 github = ["dep:ever-async-connector-github"]
 jira = ["dep:ever-async-connector-jira"]
 gauzy = ["dep:ever-async-connector-gauzy"]
+# LLM providers. `ever-async-llm-shared` is a transitive dependency of each,
+# not a feature of its own — it carries prompts, never a provider.
 anthropic = ["dep:ever-async-llm-anthropic"]
+openai = ["dep:ever-async-llm-openai"]
+openrouter = ["dep:ever-async-llm-openrouter"]
+gemini = ["dep:ever-async-llm-gemini"]
+grok = ["dep:ever-async-llm-grok"]
+ollama = ["dep:ever-async-llm-ollama"]
+compat = ["dep:ever-async-llm-compat"]
 novu = ["dep:ever-async-notify-novu"]
 
 [dependencies]
@@ -32,6 +57,12 @@ ever-async-connector-github = { workspace = true, optional = true }
 ever-async-connector-jira = { workspace = true, optional = true }
 ever-async-connector-gauzy = { workspace = true, optional = true }
 ever-async-llm-anthropic = { workspace = true, optional = true }
+ever-async-llm-openai = { workspace = true, optional = true }
+ever-async-llm-openrouter = { workspace = true, optional = true }
+ever-async-llm-gemini = { workspace = true, optional = true }
+ever-async-llm-grok = { workspace = true, optional = true }
+ever-async-llm-ollama = { workspace = true, optional = true }
+ever-async-llm-compat = { workspace = true, optional = true }
 ever-async-notify-novu = { workspace = true, optional = true }
 anyhow = { workspace = true }
 clap = { workspace = true }

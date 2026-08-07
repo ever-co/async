@@ -17,8 +17,11 @@ const TEMPLATE: &str = r#"# everasync.toml — Ever Async configuration.
 # corresponding plugin.
 
 [server]
-# Address the HTTP server binds. Webhooks arrive at POST /ingress/{channel}.
+# Address the HTTP server binds. Webhooks arrive at POST /ingress/{channel};
+# Prometheus scrapes GET /metrics; the dashboard talks to /api/v1.
 bind = "0.0.0.0:8100"
+# Public base URL, when Ever Async needs to link back to itself.
+# public_url = "https://async.your-team.com"
 
 [storage]
 # "sqlite" (default: one file, survives restarts) or "memory" (ephemeral).
@@ -36,13 +39,18 @@ sensitivity = "conservative"
 nudge_delay_secs = 150
 # Minimum connector confidence before context is posted publicly.
 min_confidence = 0.7
+# Resolve the links the author already posted, not just prose references
+# ("the PR"): the platform preview shows a title, Ever Async shows whether it
+# is approved, blocked, or waiting on someone.
+unfurl_links = true
 # Suppress nudges inside this UTC window (start > end wraps midnight).
 # quiet_hours = { start = "22:00", end = "07:00" }
 
 [charter]
 # The team's own async-communication rules; every nudge cites them, so the
 # bot enforces YOUR norms. The three rules below are the built-in defaults —
-# replace them with your workspace's charter.
+# replace them with your workspace's charter. The dashboard can edit this at
+# runtime, and a charter saved there wins over this file.
 rules = [
     "Give context immediately — explain what you need in the first message; link a document for anything complex.",
     "Tag the relevant people — untagged messages get missed in busy channels.",
@@ -52,16 +60,100 @@ rules = [
 # ── LLM (optional) ───────────────────────────────────────────────────────
 # Classifies the ambiguous middle and drafts rewrite suggestions. Without it
 # the deterministic heuristics still run — zero tokens, microseconds.
+#
+# `provider` answers first; each entry of `fallback` is tried, in order, only
+# when the one before it errors (rate limit, outage, spend cap). A local
+# Ollama makes a good last resort: it keeps the feature alive with no key and
+# no data leaving the network.
 # [llm]
-# provider = "anthropic"
-# model = "claude-opus-5"
+# provider = "openrouter"
+# fallback = ["ollama"]
+
+# Every provider named above needs its own section below, and the section key
+# must be one of the ids this binary ships (`everasync doctor` lists them).
+# Sections for providers you do not name are ignored, so leaving several
+# configured is harmless — handy for switching primaries without re-entering
+# keys.
+
+# [llm.providers.openai]
+# api_key_env = "OPENAI_API_KEY"
+# model = "gpt-5-mini"                      # set explicitly; the default is a
+#                                           # cheap fast classification model
+# api_base = "https://api.openai.com/v1"    # or an Azure OpenAI deployment URL
+# organization = "org-..."                  # only when the key spans several
+# max_tokens = 512
+
+# [llm.providers.openrouter]
+# # One key, hundreds of models, and a live catalog behind the dashboard's
+# # model picker (GET /api/v1/llm/models).
+# api_key_env = "OPENROUTER_API_KEY"
+# model = "anthropic/claude-sonnet-5"
+# # Pin which upstreams may serve the model, in preference order. Omit the key
+# # entirely to let OpenRouter route: an EMPTY list means "no provider is
+# # acceptable", not "any".
+# provider_order = ["anthropic", "google-vertex"]
+# allow_fallbacks = true
+# site_url = "https://your-team.com"        # attribution, sent as HTTP-Referer
+# app_name = "Ever Async"                   # attribution, sent as X-Title
+# max_tokens = 512
+
+# [llm.providers.anthropic]
 # api_key_env = "ANTHROPIC_API_KEY"
+# model = "claude-haiku-4-5-20251001"
+# max_tokens = 512
+
+# [llm.providers.gemini]
+# api_key_env = "GEMINI_API_KEY"
+# model = "gemini-2.5-flash"
+# max_tokens = 512
+
+# [llm.providers.grok]
+# api_key_env = "XAI_API_KEY"
+# model = "grok-4"
+# max_tokens = 512
+
+# [llm.providers.ollama]
+# # Fully local: no key required, nothing leaves the network. A bare section
+# # with nothing in it is already a complete configuration.
+# model = "llama3.1:8b"
+# api_base = "http://localhost:11434/v1"
+# max_tokens = 512
+# # Only when a reverse proxy in front of Ollama demands a bearer token.
+# # api_key_env = "OLLAMA_API_KEY"
+
+# [llm.providers.compat]
+# # Any other OpenAI-compatible endpoint — Groq, DeepSeek, Mistral, Together,
+# # vLLM, LM Studio. `api_base` is required. `id` only relabels the provider in
+# # the dashboard and in metrics; the section key stays `compat`, and that is
+# # what `[llm] provider` / `fallback` refer to.
+# api_base = "https://api.groq.com/openai/v1"
+# id = "groq"
+# model = "llama-3.3-70b-versatile"
+# api_key_env = "GROQ_API_KEY"
+# max_tokens = 512
+
+# ── Digest (optional) ────────────────────────────────────────────────────
+# The value-proof loop: what Ever Async did over the reporting window,
+# delivered on a schedule. Also sendable on demand from the dashboard
+# (POST /api/v1/digest/send).
+[digest]
+enabled = false
+# How often to deliver; 168 hours = weekly.
+interval_hours = 168
+# Reporting window in days.
+days = 7
+# Channel plugin used to DM the recipients below.
+# channel = "slack"
+# recipients = ["U0123ABC"]
+# Also hand the digest to every configured notify provider.
+notify = false
 
 # ── Channels ─────────────────────────────────────────────────────────────
 # [channels.slack]
 # # Slack app config:
 # #   Event Subscriptions -> https://<your-host>/ingress/slack/events
 # #   /async slash command -> https://<your-host>/ingress/slack/commands
+# #   Interactivity        -> https://<your-host>/ingress/slack/interactions
 # signing_secret_env = "SLACK_SIGNING_SECRET"
 # bot_token_env = "SLACK_BOT_TOKEN"
 
@@ -112,8 +204,9 @@ pub fn run(force: bool) -> anyhow::Result<()> {
     println!("Next steps:");
     println!("  1. Uncomment the sections you need and export the *_env environment");
     println!("     variables they reference — secrets never live in the file.");
-    println!("  2. Start the server:  everasync serve");
-    println!("  3. Point your platform webhooks at it, e.g. Slack Event Subscriptions");
+    println!("  2. Check the wiring:   everasync doctor");
+    println!("  3. Start the server:   everasync serve");
+    println!("  4. Point your platform webhooks at it, e.g. Slack Event Subscriptions");
     println!("     -> https://<your-host>/ingress/slack/events");
     Ok(())
 }
