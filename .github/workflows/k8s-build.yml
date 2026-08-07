@@ -109,3 +109,28 @@ jobs:
           cache-to: type=registry,ref=${{ matrix.image }}:buildcache,mode=max
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
+
+      # ── Smoke test: does the artifact we just published actually RUN? ─────────────
+      # Added 2026-08-07 after a build that was green in every respect shipped a
+      # binary that died instantly on start. Bumping Rust for SeaORM moved the
+      # builder from bookworm to trixie (`rust:<v>-slim` floats across Debian
+      # releases), so the binary linked glibc 2.39 while the runtime stage stayed on
+      # bookworm's 2.36 — every container exited with `GLIBC_2.39 not found`.
+      #
+      # 451 unit tests, clippy, a successful build and a successful push all passed.
+      # Nothing in the pipeline executed the binary inside its own runtime image,
+      # which is the only place that class of failure lives. This step does.
+      - name: Smoke test the published image
+        run: |
+          set -euo pipefail
+          IMAGE="${{ matrix.image }}:sha-${{ github.sha }}"
+          echo "::group::running $IMAGE"
+          if [ "${{ matrix.name }}" = "server" ]; then
+            # Must start and report its version. A dynamic-linker failure exits
+            # non-zero here and fails the leg before anything can deploy it.
+            docker run --rm "$IMAGE" --version
+          else
+            # nginx image: -t validates the config and exercises the entrypoint.
+            docker run --rm --entrypoint nginx "$IMAGE" -t
+          fi
+          echo "::endgroup::"
