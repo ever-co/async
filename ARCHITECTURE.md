@@ -133,7 +133,10 @@ shape — the core stays ignorant of plugin config. Secrets are always
   (plain data in/out, no lifetimes in signatures) so an ever-os-style
   `wasm32-wasip1` guest ABI can follow without redesign.
 - **Why SQLite?** "Easy to run" beats scale we don't have yet. The trait
-  boundary keeps the exit open.
+  boundary keeps the exit open — and it has been used: `Storage` now has four
+  implementations (memory, rusqlite, tokio-postgres, and a SeaORM one that
+  covers SQLite/Postgres/MySQL from a single query set), with nothing above the
+  storage layer aware of which is running.
 
 ## Future direction (post-MVP, explicitly out of scope now)
 

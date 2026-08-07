@@ -44,6 +44,10 @@ members = [
     # needs; it implements the same `Storage` trait, so nothing above the
     # storage layer knows which backend it is talking to.
     "crates/plugins/storage-postgres",
+    # The SeaORM backend: ONE implementation of `Storage` that serves SQLite,
+    # Postgres and MySQL, so a schema change is written once instead of being
+    # edited into every hand-written backend and drifting between them.
+    "crates/plugins/storage-orm",
 
     # ── Tier 2: Binary surface (depend on core + plugins) ─────────────
     # server = axum HTTP ingress/egress + dashboard API (library),
@@ -83,6 +87,7 @@ ever-async-auth-token = { path = "crates/plugins/auth-token", version = "0.1.0" 
 ever-async-auth-local = { path = "crates/plugins/auth-local", version = "0.1.0" }
 ever-async-auth-oauth = { path = "crates/plugins/auth-oauth", version = "0.1.0" }
 ever-async-storage-postgres = { path = "crates/plugins/storage-postgres", version = "0.1.0" }
+ever-async-storage-orm = { path = "crates/plugins/storage-orm", version = "0.1.0" }
 ever-async-server = { path = "crates/server", version = "0.1.0" }
 
 # ── Async runtime + HTTP ──────────────────────────────────────────────
@@ -131,6 +136,13 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 # self-host. No OpenSSL and no libpq — same static-friendly story as the rest.
 tokio-postgres = "0.7"
 deadpool-postgres = "0.14"
+# SeaORM: one `Storage` implementation across SQLite, Postgres and MySQL, with
+# versioned migrations instead of a hand-rolled `CREATE TABLE IF NOT EXISTS`
+# per backend. `rustls`, never native-tls/OpenSSL — same static-friendly,
+# small-image story as reqwest and argon2 above. MySQL is opt-in behind the
+# storage-orm crate's own `mysql` feature, so the default build stays lean.
+sea-orm = { version = "2", default-features = false, features = ["macros", "runtime-tokio-rustls", "sqlx-sqlite", "sqlx-postgres"] }
+sea-orm-migration = { version = "2", default-features = false, features = ["runtime-tokio-rustls", "sqlx-sqlite", "sqlx-postgres"] }
 
 [profile.release]
 lto = "thin"

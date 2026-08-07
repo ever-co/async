@@ -1,9 +1,10 @@
-//! OAuth 2.0 / OpenID Connect single sign-on — Slack, Discord, GitHub, Google.
+//! OAuth 2.0 / OpenID Connect single sign-on — Slack, Discord, GitHub, Google
+//! and Ever Gauzy.
 //!
 //! This is the auth provider a **SaaS** deployment runs: people sign in with an
 //! account they already have, and each login arrives carrying a verified email
-//! and — for Slack — the id of the workspace they came from, which is how a
-//! login resolves to a tenant with no picker in the way.
+//! and — for Slack and Ever Gauzy — the id of the workspace they came from,
+//! which is how a login resolves to a tenant with no picker in the way.
 //!
 //! Like every auth provider here it is **optional and off by default**. A
 //! company self-hosting on a private network configures nothing, stays in
@@ -29,6 +30,11 @@
 //! [auth.providers.oauth.google]
 //! client_id = "…apps.googleusercontent.com"
 //! client_secret_env = "EVERASYNC_GOOGLE_CLIENT_SECRET"
+//!
+//! [auth.providers.oauth.gauzy]
+//! base_url = "https://api.gauzy.co"        # optional, this is the default
+//! client_id = "gauzy_…"                    # issued by POST /api/oauth/clients
+//! client_secret_env = "EVERASYNC_GAUZY_CLIENT_SECRET"
 //! ```
 //!
 //! Each identity provider is configured and enabled on its own: a section turns
@@ -37,6 +43,33 @@
 //! the set further. Client **secrets** are never written in the file; the
 //! `client_secret_env` key names the environment variable holding one, exactly
 //! like every other plugin.
+//!
+//! `base_url` is accepted **only** by `gauzy`, because Gauzy is the only one of
+//! the five that is software a customer can deploy themselves; the other four
+//! each have exactly one deployment on the internet and their endpoints are
+//! constants. A `base_url` on any other section is a startup error rather than
+//! a key that quietly does nothing.
+//!
+//! ## 🛑 Ever Gauzy: the token is opaque, and no signing key is configurable
+//!
+//! Gauzy signs its access tokens **HS256 with a single global secret**. Any
+//! holder of that secret can *mint* a token for any user in any Gauzy tenant,
+//! so Ever Async must never hold one — which rules out verifying a Gauzy token
+//! locally, however convenient that would be.
+//!
+//! So this crate does not. A Gauzy access token is used exactly once, as a
+//! bearer against Gauzy's own API, and whatever Gauzy answers *is* the
+//! identity. There is no signature check, no JWT decode (not even an
+//! unverified one for a "hint"), and **no config key anywhere that names a
+//! signing key** — one carrying that shape is refused at startup with an
+//! explanation rather than ignored. Two things fall out of it for free:
+//! a revoked Gauzy token stops working here immediately instead of remaining
+//! valid until it expires, and a Gauzy security incident cannot become an
+//! Ever Async one.
+//!
+//! The identity Gauzy returns carries its **`tenantId`** in
+//! [`OAuthIdentity::workspace`], which is what binds a Gauzy tenant to an
+//! Ever Async tenant — the same no-picker path a Slack team id takes.
 //!
 //! ## ⚠ `allowed_domains`, and why an empty list is a real decision
 //!
@@ -108,7 +141,9 @@ use serde_json::Value;
 mod crypto;
 mod providers;
 
-pub use providers::{ProviderKind, SLACK_TEAM_ID_CLAIM};
+pub use providers::{
+    ProviderKind, GAUZY_DEFAULT_BASE_URL, GAUZY_TENANT_ID_FIELD, SLACK_TEAM_ID_CLAIM,
+};
 
 /// Registry id of this provider, as written in `[auth] provider = "…"`.
 pub const PROVIDER_ID: &str = "oauth";
@@ -154,6 +189,18 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// The one sentence any failure in this crate produces. Nothing about *why*.
 pub(crate) const GENERIC_FAILURE: &str = "invalid credentials";
 
+/// Config keys that would mean holding a provider's **token-signing** key.
+///
+/// There is no such setting, and there must never be one. A key of this shape
+/// is refused at startup with an explanation rather than quietly ignored: an
+/// operator who wrote it believed Ever Async would verify tokens locally, and
+/// they need to be told it does not — before they paste the most dangerous
+/// secret Ever Gauzy has into a config file and consider the job done.
+///
+/// Matching also covers the `_env` suffix every other secret here uses, so
+/// `jwt_secret_env` is caught alongside `jwt_secret`.
+const REFUSED_SIGNING_KEYS: [&str; 3] = ["jwt_secret", "signing_key", "token_secret"];
+
 /// Record why a credential was refused, and return the answer everyone gets.
 ///
 /// The reason reaches the operator's logs; the caller gets [`GENERIC_FAILURE`]
@@ -182,11 +229,13 @@ pub struct OAuthIdentity {
     pub email: String,
     /// Best available human name, falling back to the email.
     pub display_name: String,
-    /// The chat workspace this login came from — a Slack team id today.
+    /// The workspace this login came from — a Slack team id, or an Ever Gauzy
+    /// `tenantId`.
     ///
     /// This is what lets a login resolve to a tenant: look it up as a
-    /// [`ever_async_core::WorkspaceBinding`]. `None` for providers that have no
-    /// such concept, and for a Slack response that carried no team claim.
+    /// [`ever_async_core::WorkspaceBinding`] keyed by
+    /// `(provider, workspace)`. `None` for providers that have no such
+    /// concept, and for a response that carried no workspace of its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<String>,
 }
@@ -213,6 +262,11 @@ struct ProviderCredentials {
     /// Whether to send PKCE parameters — defaults to
     /// [`ProviderKind::supports_pkce`], overridable per deployment.
     pkce: bool,
+    /// Origin this provider's endpoints hang off, for a provider that can be
+    /// deployed more than once. `None` uses
+    /// [`ProviderKind::default_base_url`], and is the only possibility for the
+    /// four providers that have no such concept.
+    base_url: Option<String>,
 }
 
 /// Everything [`OAuthProvider`] needs, separated from the running state so it
@@ -272,6 +326,7 @@ impl OAuthConfig {
                 client_id: client_id.into(),
                 client_secret: client_secret.into(),
                 pkce: kind.supports_pkce(),
+                base_url: None,
             },
         );
         self
@@ -282,6 +337,23 @@ impl OAuthConfig {
     pub fn with_pkce(mut self, kind: ProviderKind, pkce: bool) -> Self {
         if let Some(credentials) = self.providers.get_mut(&kind) {
             credentials.pkce = pkce;
+        }
+        self
+    }
+
+    /// Point `kind` at a specific deployment of itself — a self-hosted Ever
+    /// Gauzy rather than `api.gauzy.co`.
+    ///
+    /// Only meaningful for a provider with a
+    /// [`ProviderKind::default_base_url`]; ignored for the four that are single
+    /// hosted services, and for a provider that is not configured. A trailing
+    /// slash is trimmed so the joined endpoint never grows a double one.
+    pub fn with_base_url(mut self, kind: ProviderKind, base_url: impl Into<String>) -> Self {
+        if kind.default_base_url().is_none() {
+            return self;
+        }
+        if let Some(credentials) = self.providers.get_mut(&kind) {
+            credentials.base_url = Some(base_url.into().trim_end_matches('/').to_string());
         }
         self
     }
@@ -318,8 +390,8 @@ impl OAuthConfig {
         if self.providers.is_empty() {
             return Err(AsyncError::Config(
                 "the oauth auth provider has no identity providers enabled — add at least one \
-                 `[auth.providers.oauth.<slack|discord|github|google>]` section, or every login \
-                 would be refused"
+                 `[auth.providers.oauth.<slack|discord|github|google|gauzy>]` section, or every \
+                 login would be refused"
                     .to_string(),
             ));
         }
@@ -334,6 +406,16 @@ impl OAuthConfig {
                     "`[auth.providers.oauth.{kind}]` resolved an empty client secret — the \
                      environment variable named by `client_secret_env` is set but blank"
                 )));
+            }
+            // A `base_url` that is not an absolute origin would send the whole
+            // flow — including the client secret — somewhere unintended.
+            if let Some(base_url) = &credentials.base_url {
+                if !(base_url.starts_with("https://") || base_url.starts_with("http://")) {
+                    return Err(AsyncError::Config(format!(
+                        "`[auth.providers.oauth.{kind}] base_url` must be an absolute http(s) \
+                         URL, got `{base_url}`"
+                    )));
+                }
             }
         }
         Ok(())
@@ -496,7 +578,7 @@ impl OAuthProvider {
                     let kind = ProviderKind::from_id(&name).ok_or_else(|| {
                         AsyncError::Config(format!(
                             "`[auth.providers.oauth] enabled` names unknown provider `{name}` — \
-                             use slack, discord, github or google"
+                             use slack, discord, github, google or gauzy"
                         ))
                     })?;
                     kinds.push(kind);
@@ -511,7 +593,7 @@ impl OAuthProvider {
             if value.as_table().is_some() && ProviderKind::from_id(key).is_none() {
                 return Err(AsyncError::Config(format!(
                     "`[auth.providers.oauth.{key}]` is not a known identity provider — use \
-                     slack, discord, github or google"
+                     slack, discord, github, google or gauzy"
                 )));
             }
         }
@@ -539,6 +621,10 @@ impl OAuthProvider {
                 continue;
             }
 
+            // Before reading anything: refuse a section that tries to hand
+            // this crate a token-signing key. See `REFUSED_SIGNING_KEYS`.
+            reject_signing_keys(kind, table)?;
+
             let client_id = section_str(table, "client_id").ok_or_else(|| {
                 AsyncError::Config(format!("`[auth.providers.oauth.{kind}]` needs `client_id`"))
             })?;
@@ -548,6 +634,20 @@ impl OAuthProvider {
             config = config.with_provider(kind, client_id, client_secret);
             if let Some(pkce) = section_bool(table, "pkce") {
                 config = config.with_pkce(kind, pkce);
+            }
+            match (section_str(table, "base_url"), kind.default_base_url()) {
+                (Some(base_url), Some(_)) => config = config.with_base_url(kind, base_url),
+                // A `base_url` on a single-service provider is a
+                // misunderstanding, and silently ignoring it would leave an
+                // operator convinced they had pointed the flow somewhere.
+                (Some(_), None) => {
+                    return Err(AsyncError::Config(format!(
+                        "`[auth.providers.oauth.{kind}]` sets `base_url`, but {kind} is one \
+                         hosted service with fixed endpoints — only `gauzy` can be deployed \
+                         more than once and accepts a `base_url`"
+                    )));
+                }
+                (None, _) => {}
             }
         }
 
@@ -622,7 +722,9 @@ impl OAuthProvider {
                 params.push(("code_challenge", challenge));
                 params.push(("code_challenge_method", "S256"));
             }
-            format!("{}?{}", kind.authorize_endpoint(), encode_form(&params))
+            let endpoint =
+                kind.endpoint_on(kind.authorize_endpoint(), credentials.base_url.as_deref());
+            format!("{endpoint}?{}", encode_form(&params))
         };
 
         self.states.insert(
@@ -677,12 +779,19 @@ impl OAuthProvider {
             params.push(("code_verifier", verifier));
         }
 
-        let access_token = self.request_token(kind, &params).await?;
-        let profile = self
-            .fetch_json(kind, kind.userinfo_endpoint(), &access_token)
-            .await?;
+        let base_url = credentials.base_url.as_deref();
+        let token_url = kind.endpoint_on(kind.token_endpoint(), base_url);
+        let access_token = self.request_token(kind, &token_url, &params).await?;
+
+        // The access token is now used the only way this crate ever uses one:
+        // presented back to the provider that issued it. Nothing decodes it,
+        // nothing verifies it, and it is dropped when this function returns.
+        let profile = self.fetch_profile(kind, base_url, &access_token).await?;
         let emails = match kind.emails_endpoint() {
-            Some(url) => Some(self.fetch_json(kind, url, &access_token).await?),
+            Some(url) => {
+                let url = kind.endpoint_on(url, base_url);
+                Some(self.fetch_json(kind, &url, &access_token).await?)
+            }
             None => None,
         };
 
@@ -838,13 +947,54 @@ impl OAuthProvider {
         ))
     }
 
+    /// Read the profile document, following the provider's fallback when its
+    /// documented profile endpoint does not answer with one.
+    ///
+    /// Only Ever Gauzy has a fallback: `GET /api/auth/authenticated` is a
+    /// public route that answers a bare `true`/`false` with HTTP 200 — never a
+    /// 401 — so a `false` there is the provider affirmatively refusing the
+    /// token and is the end of it, while a `true` means "live token, wrong
+    /// endpoint" and the identity comes from `GET /api/user/me`.
+    async fn fetch_profile(
+        &self,
+        kind: ProviderKind,
+        base_url: Option<&str>,
+        access_token: &str,
+    ) -> Result<Value> {
+        let url = kind.endpoint_on(kind.userinfo_endpoint(), base_url);
+        let first = self.fetch_json(kind, &url, access_token).await?;
+
+        match providers::probe_profile(kind, &first) {
+            providers::ProfileProbe::Profile => Ok(first),
+            providers::ProfileProbe::Denied => Err(reject(
+                kind.id(),
+                "the provider reported that this access token is not authenticated",
+            )),
+            providers::ProfileProbe::TryFallback => match kind.profile_fallback_endpoint() {
+                Some(fallback) => {
+                    let url = kind.endpoint_on(fallback, base_url);
+                    self.fetch_json(kind, &url, access_token).await
+                }
+                None => Err(reject(
+                    kind.id(),
+                    "profile response was not a profile document",
+                )),
+            },
+        }
+    }
+
     /// Redeem the authorization code. The request body carries the client
     /// secret and the response carries the access token, so neither is ever
     /// logged — only the status code and the provider's own error code are.
-    async fn request_token(&self, kind: ProviderKind, params: &[(&str, &str)]) -> Result<String> {
+    async fn request_token(
+        &self,
+        kind: ProviderKind,
+        url: &str,
+        params: &[(&str, &str)],
+    ) -> Result<String> {
         let response = self
             .http
-            .post(kind.token_endpoint())
+            .post(url)
             .header(reqwest::header::ACCEPT, "application/json")
             .header(
                 reqwest::header::CONTENT_TYPE,
@@ -1020,6 +1170,28 @@ fn normalize_domain(domain: &str) -> String {
         .to_ascii_lowercase()
 }
 
+/// Refuse a provider section that names a token-signing key.
+///
+/// Loud rather than ignored, because the operator who wrote it believes this
+/// crate verifies tokens locally, and everything downstream of that belief is
+/// wrong. See [`REFUSED_SIGNING_KEYS`].
+fn reject_signing_keys(kind: ProviderKind, table: &PluginSection) -> Result<()> {
+    for key in table.keys() {
+        let lowered = key.to_ascii_lowercase();
+        let stem = lowered.strip_suffix("_env").unwrap_or(&lowered);
+        if REFUSED_SIGNING_KEYS.contains(&stem) {
+            return Err(AsyncError::Config(format!(
+                "`[auth.providers.oauth.{kind}]` sets `{key}`, and there is no such setting. \
+                 Ever Async never holds a provider's token-signing secret — one global secret \
+                 signs every token in every Ever Gauzy tenant, so holding it would let this \
+                 deployment mint a token for any user anywhere. An access token is treated as \
+                 opaque and identity is resolved by calling the provider with it. Remove the key."
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Read a TOML array of strings. `Ok(None)` when the key is absent;
 /// [`AsyncError::Config`] when it is present but not an array of strings.
 fn string_array(section: &PluginSection, key: &str) -> Result<Option<Vec<String>>> {
@@ -1171,6 +1343,48 @@ mod tests {
         let p = OAuthProvider::new(config).expect("provider");
         let (url, _) = p.authorize_url("google", REDIRECT).expect("authorize url");
         assert!(!url.contains("code_challenge"));
+    }
+
+    /// The exact URL a browser is sent to for "Sign in with Ever Gauzy" —
+    /// against Ever's own Gauzy and against a self-hosted one.
+    #[test]
+    fn the_gauzy_authorize_url_is_gauzys_own_oauth_endpoint() {
+        let p = provider();
+        let (url, state) = p.authorize_url("gauzy", REDIRECT).expect("authorize url");
+        let (endpoint, params) = query_pairs(&url);
+
+        assert_eq!(
+            endpoint,
+            "https://api.gauzy.co/api/integration/ever-gauzy/oauth/authorize"
+        );
+        assert_eq!(params["client_id"], "gauzy-client-id");
+        assert_eq!(params["redirect_uri"], REDIRECT);
+        assert_eq!(params["response_type"], "code");
+        assert_eq!(params["scope"], "profile email");
+        assert_eq!(params["state"], state);
+        // Gauzy has no PKCE yet, and an authorization server can reject a
+        // request carrying parameters it does not know.
+        assert!(!params.contains_key("code_challenge"));
+        assert!(!params.contains_key("code_challenge_method"));
+        assert!(
+            !url.contains("client_secret"),
+            "leaked the secret to a browser"
+        );
+
+        // A self-hosted Gauzy moves the whole flow, not just some of it.
+        let config = OAuthConfig::new(BASE)
+            .with_provider(ProviderKind::Gauzy, "id", "secret")
+            .with_base_url(ProviderKind::Gauzy, "https://gauzy.internal.example/");
+        let p = OAuthProvider::new(config).expect("provider");
+        let (url, _) = p.authorize_url("gauzy", REDIRECT).expect("authorize url");
+        assert!(
+            url.starts_with(
+                "https://gauzy.internal.example/api/integration/ever-gauzy/oauth/authorize?"
+            ),
+            "{url}"
+        );
+        // The trailing slash on base_url did not become a double slash.
+        assert!(!url.contains("example//"), "{url}");
     }
 
     #[test]
@@ -1632,6 +1846,204 @@ mod tests {
         );
         assert!(message.contains("client secret"), "{message}");
         std::env::remove_var(VAR);
+    }
+
+    // ── Ever Gauzy configuration ──────────────────────────────────────
+
+    #[test]
+    fn from_config_reads_a_gauzy_section_with_its_base_url() {
+        const VAR: &str = "EVERASYNC_TEST_OAUTH_GAUZY_SECRET_E1";
+        std::env::set_var(VAR, "gauzy-secret");
+
+        let p = OAuthProvider::from_config(&section(&format!(
+            r#"
+            base_url = "https://app-async.ever.co"
+
+            [gauzy]
+            base_url = "https://gauzy.internal.example"
+            client_id = "gauzy_abc123"
+            client_secret_env = "{VAR}"
+            "#
+        )))
+        .expect("provider should build");
+
+        assert_eq!(p.enabled_providers(), vec![ProviderKind::Gauzy]);
+        // This is the URI that has to be registered in Gauzy's `oauth_clients`.
+        assert_eq!(
+            p.callback_url("gauzy").expect("callback"),
+            "https://app-async.ever.co/api/v1/auth/oauth/gauzy/callback"
+        );
+        let (url, _) = p.authorize_url("gauzy", REDIRECT).expect("authorize url");
+        assert!(
+            url.starts_with("https://gauzy.internal.example/api/"),
+            "{url}"
+        );
+
+        // With no `base_url` of its own, the section means Ever's own Gauzy.
+        let p = OAuthProvider::from_config(&section(&format!(
+            "base_url = \"https://app-async.ever.co\"\n[gauzy]\nclient_id = \"g\"\nclient_secret_env = \"{VAR}\"\n"
+        )))
+        .expect("provider should build");
+        let (url, _) = p.authorize_url("gauzy", REDIRECT).expect("authorize url");
+        assert!(url.starts_with(GAUZY_DEFAULT_BASE_URL), "{url}");
+
+        std::env::remove_var(VAR);
+    }
+
+    #[test]
+    fn a_base_url_on_a_single_service_provider_is_a_config_error() {
+        const VAR: &str = "EVERASYNC_TEST_OAUTH_SECRET_E2";
+        std::env::set_var(VAR, "secret");
+
+        let message = config_message(
+            OAuthProvider::from_config(&section(&format!(
+                "base_url = \"https://app-async.ever.co\"\n[google]\nbase_url = \"https://evil.example\"\nclient_id = \"g\"\nclient_secret_env = \"{VAR}\"\n"
+            )))
+            .unwrap_err(),
+        );
+        assert!(message.contains("base_url"), "{message}");
+        assert!(message.contains("gauzy"), "{message}");
+
+        // And a Gauzy base_url that is not an origin never reaches the wire.
+        let message = config_message(
+            OAuthProvider::from_config(&section(&format!(
+                "base_url = \"https://app-async.ever.co\"\n[gauzy]\nbase_url = \"gauzy.internal.example\"\nclient_id = \"g\"\nclient_secret_env = \"{VAR}\"\n"
+            )))
+            .unwrap_err(),
+        );
+        assert!(message.contains("base_url"), "{message}");
+
+        std::env::remove_var(VAR);
+    }
+
+    // ── The rule this provider exists to keep ─────────────────────────
+
+    /// 🛑 There is **no** setting that hands this crate a token-signing key,
+    /// and a section that tries is refused rather than quietly ignored.
+    ///
+    /// Ignoring it would be the dangerous outcome: the operator who wrote it
+    /// believes Ever Async verifies Gauzy tokens locally, and would have
+    /// pasted the one secret that can mint a token for any user in any Gauzy
+    /// tenant into a config file for nothing.
+    #[test]
+    fn a_section_naming_a_signing_key_is_refused_at_startup() {
+        const VAR: &str = "EVERASYNC_TEST_OAUTH_SECRET_F1";
+        std::env::set_var(VAR, "secret");
+
+        for key in [
+            "jwt_secret",
+            "jwt_secret_env",
+            "JWT_SECRET",
+            "signing_key",
+            "signing_key_env",
+            "token_secret_env",
+        ] {
+            let message = config_message(
+                OAuthProvider::from_config(&section(&format!(
+                    "base_url = \"https://app-async.ever.co\"\n[gauzy]\nclient_id = \"g\"\nclient_secret_env = \"{VAR}\"\n{key} = \"anything\"\n"
+                )))
+                .unwrap_err(),
+            );
+            assert!(message.contains(key), "did not name the key: {message}");
+            assert!(
+                message.contains("never holds"),
+                "did not say why: {message}"
+            );
+        }
+
+        // The one secret that *is* read is the OAuth client secret, and it
+        // still comes from the environment rather than the file.
+        assert!(OAuthProvider::from_config(&section(&format!(
+            "base_url = \"https://app-async.ever.co\"\n[gauzy]\nclient_id = \"g\"\nclient_secret_env = \"{VAR}\"\n"
+        )))
+        .is_ok());
+
+        std::env::remove_var(VAR);
+    }
+
+    /// The crate's own source, up to its test module, with whole-line comments
+    /// dropped.
+    ///
+    /// Both exclusions are load-bearing. The test module is cut because a test
+    /// that scans for a forbidden word cannot also be the only place that word
+    /// appears. Comments are cut because the *documentation* must be free to
+    /// name what the code does not do — the module docs say "HS256" precisely
+    /// because verifying an HS256 signature is the thing being refused. Only
+    /// whole-line comments are dropped: a trailing `//` cannot be cut without
+    /// also cutting the one inside every `https://` literal, so nothing here
+    /// puts these words in a trailing comment.
+    fn crate_code_lines() -> Vec<String> {
+        const SOURCES: [&str; 4] = [
+            include_str!("lib.rs"),
+            include_str!("providers.rs"),
+            include_str!("crypto.rs"),
+            include_str!("../Cargo.toml"),
+        ];
+        SOURCES
+            .iter()
+            .flat_map(|source| {
+                let code = match source.find("#[cfg(test)]") {
+                    Some(at) => &source[..at],
+                    None => source,
+                };
+                code.lines()
+            })
+            .filter(|line| {
+                let trimmed = line.trim_start();
+                !(trimmed.starts_with("//")
+                    || trimmed.starts_with('#')
+                    || trimmed.starts_with('*')
+                    || trimmed.is_empty())
+            })
+            .map(|line| line.to_ascii_lowercase())
+            .collect()
+    }
+
+    /// 🛑 Nothing in this crate verifies or decodes a provider's token.
+    ///
+    /// A Gauzy access token is opaque here: presented back to Gauzy, and
+    /// whatever Gauzy answers is the identity. This asserts that mechanically,
+    /// because the failure mode is someone adding "just a quick decode to read
+    /// `tenantId`" — which is how Ever Teams ended up with a comment claiming
+    /// a decode proves a signature.
+    #[test]
+    fn the_crate_contains_no_token_verification_path() {
+        let code = crate_code_lines();
+        assert!(code.len() > 200, "the scan found almost no code to check");
+
+        // Vocabulary that can only belong to an implementation that verifies
+        // or decodes a token. `sha2` is a dependency but is not on this list:
+        // it hashes our own random PKCE verifier, which is nobody's signature.
+        for needle in [
+            "jsonwebtoken",
+            "jwt-simple",
+            "josekit",
+            "hs256",
+            "rs256",
+            "decodingkey",
+            "decoding_key",
+            "verify_signature",
+            "jwtdecode",
+            "from_secret",
+            "hmac",
+            "jwks",
+        ] {
+            let found = code.iter().find(|line| line.contains(needle));
+            assert!(
+                found.is_none(),
+                "`{needle}` appears in this crate's code: {}",
+                found.map(String::as_str).unwrap_or_default()
+            );
+        }
+
+        // The one key name that does appear in code appears *only* in the list
+        // of keys the config reader refuses — never as one it reads.
+        for line in code.iter().filter(|line| line.contains("jwt_secret")) {
+            assert!(
+                line.contains("refused_signing_keys"),
+                "`jwt_secret` outside the refusal list: {line}"
+            );
+        }
     }
 
     // ── plugin surface + secrecy ──────────────────────────────────────

@@ -209,9 +209,62 @@ async fn assemble_storage(config: &AppConfig) -> anyhow::Result<(Arc<dyn Storage
             ))
         }
 
+        // One driver id, three databases. The URL scheme picks which — and with
+        // no `url_env` at all it opens `path` as SQLite, which is what lets an
+        // existing self-hosted install switch to it by changing one word. The
+        // hand-written backends above stay exactly where they are: this runs
+        // beside them so the swap can be tried and undone.
+        #[cfg(feature = "orm")]
+        "orm" => {
+            let mut section = PluginSection::new();
+            let detail = match config.storage.url_env.as_deref() {
+                Some(var) => {
+                    // The connection string is a secret, so it is read once,
+                    // inside the backend, and never passes through a log line,
+                    // an error or a `Debug` here.
+                    section.insert(
+                        "url_env".to_string(),
+                        ever_async_core::toml::Value::String(var.to_string()),
+                    );
+                    format!("connection string from ${var} (sea-orm)")
+                }
+                None => {
+                    section.insert(
+                        "path".to_string(),
+                        ever_async_core::toml::Value::String(config.storage.path.clone()),
+                    );
+                    format!("{} — sqlite via sea-orm", config.storage.path)
+                }
+            };
+            if let Some(size) = config.storage.pool_size {
+                section.insert(
+                    "pool_size".to_string(),
+                    ever_async_core::toml::Value::Integer(size),
+                );
+            }
+
+            let storage = ever_async_storage_orm::OrmStorage::from_config(&section)
+                .await
+                .context("[storage] driver = \"orm\"")?;
+            Ok((
+                Arc::new(storage),
+                StorageReport {
+                    driver: "orm",
+                    detail,
+                },
+            ))
+        }
+
         // Naming a driver that was compiled out deserves a different sentence
         // from naming one that does not exist: the config is right and the
         // binary is wrong, which is fixed by a rebuild, not an edit.
+        #[cfg(not(feature = "orm"))]
+        "orm" => Err(anyhow!(
+            "[storage] driver = \"orm\" but this binary was built without the `orm` feature — \
+             rebuild it with `--features orm` (it is in the default set), or choose one of: {}.",
+            supported_storage_drivers()
+        )),
+
         #[cfg(not(feature = "postgres"))]
         "postgres" => Err(anyhow!(
             "[storage] driver = \"postgres\" but this binary was built without the `postgres` \
@@ -231,8 +284,10 @@ async fn assemble_storage(config: &AppConfig) -> anyhow::Result<(Arc<dyn Storage
 fn supported_storage_drivers() -> String {
     // SQLite and memory live in the core and are always present; only Postgres
     // is feature-gated.
-    #[allow(unused_mut)] // Never pushed to when `postgres` is compiled out.
+    #[allow(unused_mut)] // Never pushed to when both plugins are compiled out.
     let mut ids: Vec<&'static str> = vec!["memory", "sqlite"];
+    #[cfg(feature = "orm")]
+    ids.push("orm");
     #[cfg(feature = "postgres")]
     ids.push("postgres");
     ids.join(", ")
@@ -562,6 +617,64 @@ mod tests {
     async fn a_compiled_out_driver_names_the_missing_feature() {
         let message = storage_error("[storage]\ndriver = \"postgres\"\n").await;
         assert!(message.contains("`postgres` feature"), "{message}");
+    }
+
+    /// **The switch has to be one word.** An existing self-hosted install sets
+    /// `driver = "orm"` and keeps its `path`; nothing else in the file changes,
+    /// and the same `everasync.db` is opened and migrated in place.
+    #[cfg(feature = "orm")]
+    #[tokio::test]
+    async fn the_orm_driver_opens_the_same_sqlite_path_with_no_other_config() {
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "ever-async-cli-orm-{}.db",
+            std::process::id() as u64 * 7 + 1
+        ));
+        let path = path.to_string_lossy().replace('\\', "/");
+
+        let (_storage, report) = assemble_storage(&config(&format!(
+            "[storage]\ndriver = \"orm\"\npath = \"{path}\"\n"
+        )))
+        .await
+        .expect("the orm driver should open a sqlite file from `path` alone");
+        assert_eq!(report.driver, "orm");
+        assert!(report.detail.contains("sqlite"), "{}", report.detail);
+
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{path}{suffix}"));
+        }
+    }
+
+    /// A Postgres or MySQL URL is a secret, so `doctor` reports the *name* of
+    /// the variable holding it and never the string itself.
+    #[cfg(feature = "orm")]
+    #[tokio::test]
+    async fn the_orm_driver_never_reports_the_connection_string() {
+        const VAR: &str = "EVERASYNC_TEST_ORM_URL";
+        std::env::set_var(VAR, "postgresql://everasync:hunter2@127.0.0.1:1/everasync");
+
+        // Nothing is listening, so this cannot succeed — what matters is that
+        // the failure names the variable and not its value.
+        let message = storage_error(&format!(
+            "[storage]\ndriver = \"orm\"\nurl_env = \"{VAR}\"\n"
+        ))
+        .await;
+        assert!(
+            !message.contains("hunter2"),
+            "the password leaked: {message}"
+        );
+
+        std::env::remove_var(VAR);
+    }
+
+    /// Every id the unknown-driver error advertises must be one this binary can
+    /// actually open.
+    #[tokio::test]
+    async fn the_orm_driver_is_advertised_only_when_it_was_built_in() {
+        let advertised = supported_storage_drivers();
+        assert_eq!(advertised.contains("orm"), cfg!(feature = "orm"));
+        assert!(advertised.contains("memory"));
+        assert!(advertised.contains("sqlite"));
     }
 
     /// `[auth] provider = "oauth"` has to reach the crate, not 404 at startup

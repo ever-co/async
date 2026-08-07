@@ -3,12 +3,15 @@
 # dashboard. `docker run -p 8100:8100 everasync` is a complete server.
 
 # ── Stage 1: Rust builder ─────────────────────────────────────────────────
-# Base pinned to the rust-toolchain.toml channel (1.88). The toolchain file
-# is deliberately NOT copied in: the image already ships that toolchain, and
-# copying the file would make rustup re-download it plus dev components.
-FROM rust:1.88-slim AS rust-builder
+# Base pinned to the rust-toolchain.toml channel (1.94 — the floor SeaORM 2 and
+# sqlx 0.9 declare). The toolchain file is deliberately NOT copied in: the image
+# already ships that toolchain, and copying the file would make rustup
+# re-download it plus dev components.
+FROM rust:1.94-slim AS rust-builder
 
-# rusqlite's `bundled` feature compiles SQLite from C source.
+# rusqlite's and sqlx-sqlite's `bundled` SQLite compiles from C source. Both
+# resolve to the same libsqlite3-sys, so the two SQLite backends coexist in one
+# binary rather than colliding over the native library.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends build-essential pkg-config \
     && rm -rf /var/lib/apt/lists/*

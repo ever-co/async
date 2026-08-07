@@ -35,6 +35,7 @@ default = [
     "auth-local",
     "auth-oauth",
     "postgres",
+    "orm",
 ]
 slack = ["dep:ever-async-channel-slack"]
 discord = ["dep:ever-async-channel-discord"]
@@ -66,6 +67,12 @@ auth-oauth = ["dep:ever-async-auth-oauth"]
 # deployment wanting more than one replica needs and a single self-host does
 # not. `[storage] driver` selects between them at runtime.
 postgres = ["dep:ever-async-storage-postgres"]
+# The SeaORM backend: one implementation for SQLite, Postgres and MySQL, with
+# versioned migrations. It does NOT replace the two above — it ships beside them
+# so a deployment can switch to `driver = "orm"` and back without a dump and
+# restore. `orm-mysql` additionally compiles in the MySQL driver.
+orm = ["dep:ever-async-storage-orm"]
+orm-mysql = ["orm", "ever-async-storage-orm?/mysql"]
 
 [dependencies]
 ever-async-core = { workspace = true }
@@ -87,6 +94,7 @@ ever-async-auth-token = { workspace = true, optional = true }
 ever-async-auth-local = { workspace = true, optional = true }
 ever-async-auth-oauth = { workspace = true, optional = true }
 ever-async-storage-postgres = { workspace = true, optional = true }
+ever-async-storage-orm = { workspace = true, optional = true }
 anyhow = { workspace = true }
 clap = { workspace = true }
 # `everasync auth hash` compares the two typed passwords; secrets are never

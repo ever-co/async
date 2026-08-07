@@ -449,7 +449,7 @@ mod tests {
     /// behind the gate.
     #[test]
     fn the_sso_wildcard_covers_one_segment_and_two_routes() {
-        for id in ["slack", "discord", "github", "google"] {
+        for id in ["slack", "discord", "github", "google", "gauzy"] {
             assert!(public(&format!("/api/v1/auth/oauth/{id}/start")));
             assert!(public(&format!("/api/v1/auth/oauth/{id}/callback")));
         }

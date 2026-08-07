@@ -1,9 +1,14 @@
 # Pins the workspace toolchain so CI, rust-analyzer, and local builds agree.
-# Channel matches ever-co/ever-os (1.88); MSRV in Cargo.toml stays 1.85 —
-# same MSRV-vs-toolchain split ever-os uses (toolchain bumps may track
-# transitive-dependency needs without the crates adopting newer language
-# features).
+#
+# 1.94 is a *transitive-dependency* floor, not a language-feature one: SeaORM 2
+# and the sqlx 0.9 stack under it declare `rust-version = 1.94`, and cargo
+# refuses to build them on anything older rather than failing later in rustc.
+# `ever-async-storage-orm` is the only crate that needs it, and it says so in
+# its own `rust-version`; every other crate still compiles on the workspace MSRV
+# of 1.85 in Cargo.toml. That is the same MSRV-vs-toolchain split ever-co/ever-os
+# uses — the toolchain tracks what dependencies need, the MSRV tracks what the
+# code needs.
 [toolchain]
-channel = "1.88"
+channel = "1.94"
 components = ["clippy", "rustfmt", "rust-src", "rust-analyzer"]
 profile = "default"

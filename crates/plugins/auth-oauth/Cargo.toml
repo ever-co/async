@@ -1,6 +1,6 @@
 [package]
 name = "ever-async-auth-oauth"
-description = "Ever Async auth provider: OAuth 2.0 / OpenID Connect single sign-on — Slack, Discord, GitHub and Google."
+description = "Ever Async auth provider: OAuth 2.0 / OpenID Connect single sign-on — Slack, Discord, GitHub, Google and Ever Gauzy."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

@@ -1,10 +1,19 @@
-//! The four identity providers, and the pure functions that turn their
+//! The five identity providers, and the pure functions that turn their
 //! profile JSON into an [`OAuthIdentity`].
 //!
 //! Everything in this module is deliberately free of I/O: endpoints and scopes
 //! are constants, and mapping a profile is a function from JSON to an identity.
 //! That is what lets the whole shape of every provider be tested against
 //! recorded fixtures without a network.
+//!
+//! ## There is no token verification anywhere in this crate
+//!
+//! Not for any provider, and least of all for Ever Gauzy. A provider's access
+//! token is treated as an **opaque bearer**: the only thing done with it is to
+//! present it back to the provider and read what the provider says. No
+//! signature is checked, no JWT is decoded, and no signing key of any kind is
+//! configurable — see [`ProviderKind::Gauzy`] for why that matters more there
+//! than anywhere else.
 
 use serde_json::Value;
 
@@ -25,13 +34,32 @@ pub const SLACK_TEAM_ID_CLAIM: &str = "https://slack.com/team_id";
 /// Slack's non-standard claim for the user id, used if `sub` is ever absent.
 const SLACK_USER_ID_CLAIM: &str = "https://slack.com/user_id";
 
+/// The field Ever Gauzy reports a user's **tenant** in.
+///
+/// Gauzy's own root isolation boundary is its `Tenant`, and every Gauzy user
+/// belongs to exactly one — so this is Gauzy's answer to
+/// [`SLACK_TEAM_ID_CLAIM`], and it lands in [`OAuthIdentity::workspace`] for
+/// the same reason: a [`ever_async_core::WorkspaceBinding`] on
+/// `("gauzy", <tenantId>)` is what maps a Gauzy tenant onto an Ever Async
+/// tenant with no picker in the way. Resolving it is the server's job; this
+/// crate only reports what Gauzy asserted.
+pub const GAUZY_TENANT_ID_FIELD: &str = "tenantId";
+
+/// Ever's own hosted Gauzy API — the default when the `gauzy` section names no
+/// `base_url`.
+///
+/// Unlike the other four providers, Gauzy is software anyone can deploy:
+/// `api.gauzy.co` is merely *Ever's* instance, and a self-hosted one answers
+/// the same paths under a different origin.
+pub const GAUZY_DEFAULT_BASE_URL: &str = "https://api.gauzy.co";
+
 /// One supported identity provider.
 ///
 /// Each is configured and enabled independently: a deployment may offer only
-/// "Sign in with Slack", or all four, or none at all.
+/// "Sign in with Slack", or all five, or none at all.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ProviderKind {
-    /// Slack, over OpenID Connect. The only one that yields a workspace id.
+    /// Slack, over OpenID Connect. Yields a workspace id (the team).
     Slack,
     /// Discord OAuth2.
     Discord,
@@ -39,15 +67,29 @@ pub enum ProviderKind {
     GitHub,
     /// Google, over OpenID Connect.
     Google,
+    /// **Ever Gauzy**, over its own OAuth 2.0 authorization-code server at
+    /// `/api/integration/ever-gauzy/oauth/*`. Yields a workspace id (the Gauzy
+    /// tenant), so someone signed in at `app.gauzy.co` lands in the Ever Async
+    /// tenant their Gauzy tenant is bound to.
+    ///
+    /// 🛑 **Gauzy signs its access tokens HS256 with a single global secret.**
+    /// Verifying one locally would mean holding that secret — and anything
+    /// holding it can *mint* tokens for any user in any Gauzy tenant. So this
+    /// crate never verifies, never decodes, and never accepts a signing key in
+    /// config: the token is opaque, and identity is resolved by asking Gauzy.
+    /// A revoked token then stops working immediately rather than staying
+    /// valid until it expires.
+    Gauzy,
 }
 
 impl ProviderKind {
     /// Every provider this crate speaks, in a stable order.
-    pub const ALL: [ProviderKind; 4] = [
+    pub const ALL: [ProviderKind; 5] = [
         ProviderKind::Slack,
         ProviderKind::Discord,
         ProviderKind::GitHub,
         ProviderKind::Google,
+        ProviderKind::Gauzy,
     ];
 
     /// Parse a registry id (`"slack"`, `"github"`, …), case-insensitively.
@@ -65,6 +107,7 @@ impl ProviderKind {
             Self::Discord => "discord",
             Self::GitHub => "github",
             Self::Google => "google",
+            Self::Gauzy => "gauzy",
         }
     }
 
@@ -75,6 +118,7 @@ impl ProviderKind {
             Self::Discord => "Discord",
             Self::GitHub => "GitHub",
             Self::Google => "Google",
+            Self::Gauzy => "Ever Gauzy",
         }
     }
 
@@ -85,6 +129,7 @@ impl ProviderKind {
             Self::Discord => "https://discord.com/oauth2/authorize",
             Self::GitHub => "https://github.com/login/oauth/authorize",
             Self::Google => "https://accounts.google.com/o/oauth2/v2/auth",
+            Self::Gauzy => "https://api.gauzy.co/api/integration/ever-gauzy/oauth/authorize",
         }
     }
 
@@ -95,16 +140,38 @@ impl ProviderKind {
             Self::Discord => "https://discord.com/api/oauth2/token",
             Self::GitHub => "https://github.com/login/oauth/access_token",
             Self::Google => "https://oauth2.googleapis.com/token",
+            Self::Gauzy => "https://api.gauzy.co/api/integration/ever-gauzy/oauth/token",
         }
     }
 
     /// Where the profile is read once the token is in hand.
+    ///
+    /// For Gauzy this is the *documented* endpoint, which is not necessarily
+    /// the one that answers with a profile — see
+    /// [`ProviderKind::profile_fallback_endpoint`].
     pub const fn userinfo_endpoint(self) -> &'static str {
         match self {
             Self::Slack => "https://slack.com/api/openid.connect.userInfo",
             Self::Discord => "https://discord.com/api/users/@me",
             Self::GitHub => "https://api.github.com/user",
             Self::Google => "https://openidconnect.googleapis.com/v1/userinfo",
+            Self::Gauzy => "https://api.gauzy.co/api/auth/authenticated",
+        }
+    }
+
+    /// A profile endpoint to fall back to when [`Self::userinfo_endpoint`]
+    /// does not answer with a profile document. Only Gauzy needs it.
+    ///
+    /// Gauzy's documented `GET /api/auth/authenticated` is a *token check*: it
+    /// answers a bare `true` or `false` with HTTP 200 and carries no identity
+    /// at all. It is still called first — it is the cheapest and most explicit
+    /// "this token is not valid" signal there is, and a Gauzy that starts
+    /// answering it with a user object would then be used with no code change
+    /// — but the id, email and `tenantId` come from `GET /api/user/me`.
+    pub const fn profile_fallback_endpoint(self) -> Option<&'static str> {
+        match self {
+            Self::Gauzy => Some("https://api.gauzy.co/api/user/me"),
+            _ => None,
         }
     }
 
@@ -114,6 +181,39 @@ impl ProviderKind {
         match self {
             Self::GitHub => Some("https://api.github.com/user/emails"),
             _ => None,
+        }
+    }
+
+    /// The origin every endpoint above is written against, for a provider that
+    /// is software a customer can deploy rather than one hosted service.
+    ///
+    /// Only Gauzy. Slack, Discord, GitHub and Google each have exactly one
+    /// deployment on the internet, so their URLs are fixed and a `base_url` in
+    /// their config section would be meaningless. A deployment that names one
+    /// for Gauzy gets every Gauzy endpoint rebased onto it by
+    /// [`Self::endpoint_on`].
+    pub const fn default_base_url(self) -> Option<&'static str> {
+        match self {
+            Self::Gauzy => Some(GAUZY_DEFAULT_BASE_URL),
+            _ => None,
+        }
+    }
+
+    /// Rebase one of this provider's table endpoints onto a configured
+    /// `base_url`, leaving it alone for a provider that has no such concept.
+    ///
+    /// `base_url` is expected without a trailing slash (the config reader
+    /// trims one); the table entries all begin with a `/` path.
+    pub fn endpoint_on(self, endpoint: &str, base_url: Option<&str>) -> String {
+        match (self.default_base_url(), base_url) {
+            (Some(default), Some(configured)) => match endpoint.strip_prefix(default) {
+                Some(path) => format!("{configured}{path}"),
+                // Unreachable while every entry is written against the default,
+                // and a silent wrong-host request would be far worse than an
+                // unrebased one — so keep the table value rather than guess.
+                None => endpoint.to_string(),
+            },
+            _ => endpoint.to_string(),
         }
     }
 
@@ -131,17 +231,28 @@ impl ProviderKind {
             Self::Discord => "identify email",
             Self::GitHub => "read:user user:email",
             Self::Google => "openid email profile",
+            // The two scopes Gauzy's own client registry documents. Gauzy does
+            // not currently narrow a token by scope, so this is a statement of
+            // intent shown on its consent screen rather than an enforced
+            // ceiling — which is one more reason the token is read once and
+            // dropped instead of being kept for standing access.
+            Self::Gauzy => "profile email",
         }
     }
 
     /// Whether the provider understands PKCE (`code_challenge` + `S256`).
     ///
-    /// Google and Discord document support; **GitHub's OAuth apps and Slack's
-    /// OpenID Connect do not**, and some authorization servers reject requests
-    /// carrying parameters they do not know, so the default here is per
-    /// provider rather than "always on". A deployment can override it with
-    /// `pkce = true|false` in the provider's config section if an upstream
-    /// changes its mind before this constant does.
+    /// Google and Discord document support; **GitHub's OAuth apps, Slack's
+    /// OpenID Connect and Ever Gauzy do not**, and some authorization servers
+    /// reject requests carrying parameters they do not know, so the default
+    /// here is per provider rather than "always on". A deployment can override
+    /// it with `pkce = true|false` in the provider's config section if an
+    /// upstream changes its mind before this constant does.
+    ///
+    /// Gauzy's own code is explicit that this is deferred: its client registry
+    /// refuses to register a public client at all ("Public (PKCE) client
+    /// support is pending"), and its `/token` handler reads no `code_verifier`.
+    /// Sending a challenge today would be at best ignored.
     ///
     /// PKCE is not what makes the flow safe here — this is a confidential
     /// client with a secret, and the single-use `state` is what defeats replay.
@@ -149,7 +260,7 @@ impl ProviderKind {
     pub const fn supports_pkce(self) -> bool {
         match self {
             Self::Google | Self::Discord => true,
-            Self::Slack | Self::GitHub => false,
+            Self::Slack | Self::GitHub | Self::Gauzy => false,
         }
     }
 
@@ -211,6 +322,42 @@ fn reject_with_code(kind: ProviderKind, reason: &str, body: &Value) -> ever_asyn
     }
 }
 
+/// What the body of [`ProviderKind::userinfo_endpoint`] turned out to be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProfileProbe {
+    /// A profile document — hand it to [`map_profile`].
+    Profile,
+    /// Not a profile, but not a refusal either: try
+    /// [`ProviderKind::profile_fallback_endpoint`].
+    TryFallback,
+    /// The provider said, in as many words, that this token is not
+    /// authenticated. Nothing to fall back to.
+    Denied,
+}
+
+/// Classify what came back from the first profile call.
+///
+/// Every provider but Gauzy answers its userinfo endpoint with a profile, so
+/// this is [`ProfileProbe::Profile`] for them and the fallback machinery costs
+/// nothing. Gauzy's documented endpoint is a **token check** that answers a
+/// bare boolean with HTTP 200 — including for a token it rejects, because the
+/// route is `@Public()` and therefore never 401s. Reading that `false` here is
+/// what turns a dud token into one refusal instead of a pointless second call.
+pub(crate) fn probe_profile(kind: ProviderKind, body: &Value) -> ProfileProbe {
+    match kind {
+        ProviderKind::Gauzy => match body {
+            // `{"id": …, "email": …, "tenantId": …}` — the real thing.
+            Value::Object(_) => ProfileProbe::Profile,
+            // `false` is Gauzy's answer for a token it does not accept.
+            Value::Bool(false) => ProfileProbe::Denied,
+            // `true`, and anything else that is not a document, means the
+            // token is live but this endpoint has no identity to give.
+            _ => ProfileProbe::TryFallback,
+        },
+        _ => ProfileProbe::Profile,
+    }
+}
+
 /// Turn a provider's profile JSON into an [`OAuthIdentity`].
 ///
 /// `emails` is the body of [`ProviderKind::emails_endpoint`] when the provider
@@ -228,6 +375,12 @@ fn reject_with_code(kind: ProviderKind, reason: &str, body: &Value) -> ever_asyn
 /// - GitHub publishes no flag on `/user` at all (that address is the public
 ///   profile one and may be anything), so the address is taken from
 ///   `/user/emails` and must be both `primary` **and** `verified`.
+/// - Gauzy publishes `emailVerifiedAt` (a timestamp) and derives
+///   `isEmailVerified` from it; either will do, and neither being set counts as
+///   unverified. **Gauzy itself does not block an unverified account from
+///   signing in** — registration sends a confirmation mail and lets the person
+///   in regardless — so this check is Ever Async's, not a restatement of one
+///   Gauzy already made.
 ///
 /// Anything else is rejected. Trusting an unverified address would let someone
 /// claim an address they do not control — and on a deployment with a domain
@@ -308,6 +461,37 @@ pub(crate) fn map_profile(
                 workspace: None,
             })
         }
+        ProviderKind::Gauzy => {
+            // Everything below comes from a document Gauzy *sent us* in answer
+            // to the token, not from anything read out of the token itself.
+            // There is deliberately no decode step here, not even an
+            // unverified one for a hint: Ever Teams' middleware contains a
+            // comment claiming a `jwtDecode` result means "signature OK",
+            // which is simply false, and the cheapest way not to reproduce
+            // that mistake is to have no decode to misread.
+            let subject =
+                id_field(profile, "id").ok_or_else(|| reject(id, "profile carried no user id"))?;
+            let email = require_gauzy_verified_email(kind, profile)?;
+            let workspace = string_field(profile, GAUZY_TENANT_ID_FIELD)
+                .or_else(|| profile.get("tenant").and_then(|t| string_field(t, "id")));
+            if workspace.is_none() {
+                // Not fatal — the server falls through to its other tenant
+                // rules — but it is why this login cannot land in the Gauzy
+                // tenant's Ever Async tenant on its own, so say so out loud.
+                tracing::warn!(
+                    provider = id,
+                    "gauzy profile carried no tenantId; this login cannot resolve a workspace \
+                     binding on its own"
+                );
+            }
+            Ok(OAuthIdentity {
+                display_name: display_name(profile, &["name", "firstName", "username"], &email),
+                provider: id.to_string(),
+                subject,
+                email,
+                workspace,
+            })
+        }
     }
 }
 
@@ -330,6 +514,41 @@ fn require_verified_email(
         ));
     }
     Ok(email)
+}
+
+/// Gauzy's `email`, insisting Gauzy has confirmed the address.
+///
+/// Gauzy stamps `emailVerifiedAt` when someone follows the confirmation link,
+/// and a database subscriber derives the boolean `isEmailVerified` from it.
+/// Either is accepted; **absent, null or empty is unverified**, exactly as for
+/// every other provider here.
+fn require_gauzy_verified_email(kind: ProviderKind, profile: &Value) -> Result<String> {
+    let Some(email) = string_field(profile, "email") else {
+        return Err(reject(kind.id(), "profile carried no email address"));
+    };
+    let verified =
+        flag(profile.get("isEmailVerified")) || timestamp(profile.get(GAUZY_VERIFIED_AT_FIELD));
+    if !verified {
+        // Never echo the address: trace output is not a private channel.
+        return Err(reject(
+            kind.id(),
+            "gauzy has not confirmed this account's email address",
+        ));
+    }
+    Ok(email)
+}
+
+/// The field Gauzy stamps when an address is confirmed.
+const GAUZY_VERIFIED_AT_FIELD: &str = "emailVerifiedAt";
+
+/// Is this a timestamp that was actually set? `null`, an empty string and a
+/// missing key are all "not yet", which is what makes them unverified.
+fn timestamp(value: Option<&Value>) -> bool {
+    match value {
+        Some(Value::String(text)) => !text.trim().is_empty(),
+        Some(Value::Number(_)) => true,
+        _ => false,
+    }
 }
 
 /// GitHub's `/user/emails` entry that is both primary and verified.
@@ -435,6 +654,7 @@ mod tests {
             ProviderKind::Slack,
             ProviderKind::Discord,
             ProviderKind::Google,
+            ProviderKind::Gauzy,
         ] {
             assert_eq!(kind.emails_endpoint(), None);
         }
@@ -446,6 +666,90 @@ mod tests {
         assert_eq!(ProviderKind::Discord.scope(), "identify email");
         assert_eq!(ProviderKind::GitHub.scope(), "read:user user:email");
         assert_eq!(ProviderKind::Google.scope(), "openid email profile");
+        assert_eq!(ProviderKind::Gauzy.scope(), "profile email");
+    }
+
+    // ── Ever Gauzy's endpoint table ───────────────────────────────────
+
+    #[test]
+    fn gauzy_endpoints_are_the_paths_gauzys_own_controllers_serve() {
+        let gauzy = ProviderKind::Gauzy;
+        assert_eq!(gauzy.id(), "gauzy");
+        assert_eq!(gauzy.display_name(), "Ever Gauzy");
+        assert_eq!(
+            gauzy.authorize_endpoint(),
+            "https://api.gauzy.co/api/integration/ever-gauzy/oauth/authorize"
+        );
+        assert_eq!(
+            gauzy.token_endpoint(),
+            "https://api.gauzy.co/api/integration/ever-gauzy/oauth/token"
+        );
+        // Documented first, then the one that actually carries the identity.
+        assert_eq!(
+            gauzy.userinfo_endpoint(),
+            "https://api.gauzy.co/api/auth/authenticated"
+        );
+        assert_eq!(
+            gauzy.profile_fallback_endpoint(),
+            Some("https://api.gauzy.co/api/user/me")
+        );
+
+        // Gauzy's own registry refuses to register a public client at all, and
+        // its `/token` handler reads no `code_verifier`.
+        assert!(!gauzy.supports_pkce());
+    }
+
+    /// Gauzy is the only provider anyone can deploy a second copy of, so it is
+    /// the only one with a `base_url` — and every one of its endpoints has to
+    /// move when that is set, or half the flow would talk to the wrong host.
+    #[test]
+    fn only_gauzy_rebases_onto_a_configured_base_url() {
+        let gauzy = ProviderKind::Gauzy;
+        assert_eq!(gauzy.default_base_url(), Some(GAUZY_DEFAULT_BASE_URL));
+
+        let base = Some("https://gauzy.internal.example");
+        for endpoint in [
+            gauzy.authorize_endpoint(),
+            gauzy.token_endpoint(),
+            gauzy.userinfo_endpoint(),
+            gauzy.profile_fallback_endpoint().expect("fallback"),
+        ] {
+            let moved = gauzy.endpoint_on(endpoint, base);
+            assert!(
+                moved.starts_with("https://gauzy.internal.example/api/"),
+                "{endpoint} did not move: {moved}"
+            );
+            assert!(
+                !moved.contains("api.gauzy.co"),
+                "left the default in: {moved}"
+            );
+            // The path is preserved exactly, only the origin changes.
+            assert_eq!(
+                moved.trim_start_matches("https://gauzy.internal.example"),
+                endpoint.trim_start_matches(GAUZY_DEFAULT_BASE_URL)
+            );
+        }
+
+        // No base configured: the table value stands.
+        assert_eq!(
+            gauzy.endpoint_on(gauzy.token_endpoint(), None),
+            gauzy.token_endpoint()
+        );
+
+        // The other four have exactly one deployment, so a base is ignored.
+        for kind in [
+            ProviderKind::Slack,
+            ProviderKind::Discord,
+            ProviderKind::GitHub,
+            ProviderKind::Google,
+        ] {
+            assert_eq!(kind.default_base_url(), None);
+            assert_eq!(kind.profile_fallback_endpoint(), None);
+            assert_eq!(
+                kind.endpoint_on(kind.token_endpoint(), base),
+                kind.token_endpoint()
+            );
+        }
     }
 
     // ── Token responses ───────────────────────────────────────────────
@@ -535,6 +839,25 @@ mod tests {
         })
     }
 
+    /// Shaped after a real `GET /api/user/me` response, trimmed to the fields
+    /// this crate reads. `tenantId` is the one that matters: it is what binds
+    /// a Gauzy tenant to an Ever Async tenant.
+    fn gauzy_profile() -> Value {
+        json!({
+            "id": "4f9a1f2e-8c3b-4a52-9d1e-0b7c6a5d4e3f",
+            "tenantId": "9c8b7a65-4321-4def-8abc-1234567890ab",
+            "tenant": { "id": "9c8b7a65-4321-4def-8abc-1234567890ab", "name": "Acme Corp" },
+            "firstName": "Alice",
+            "lastName": "Adams",
+            "name": "Alice Adams",
+            "email": "alice@acme.example",
+            "emailVerifiedAt": "2026-03-04T09:15:00.000Z",
+            "isEmailVerified": true,
+            "imageUrl": "https://api.gauzy.co/avatars/alice.png",
+            "isActive": true
+        })
+    }
+
     #[test]
     fn slack_maps_including_the_workspace_id() {
         let identity =
@@ -598,6 +921,177 @@ mod tests {
         let mut profile = google_profile();
         profile["email_verified"] = json!("true");
         assert!(map_profile(ProviderKind::Google, &profile, None).is_ok());
+    }
+
+    // ── Ever Gauzy ────────────────────────────────────────────────────
+
+    /// The whole reason this provider exists: Gauzy's `tenantId` arrives as
+    /// the identity's `workspace`, which is what
+    /// `crates/server/src/oauth.rs` looks up as a `WorkspaceBinding` to land
+    /// the login in the right Ever Async tenant with no picker.
+    #[test]
+    fn gauzy_maps_including_the_tenant_id() {
+        let identity =
+            map_profile(ProviderKind::Gauzy, &gauzy_profile(), None).expect("gauzy identity");
+        assert_eq!(identity.provider, "gauzy");
+        assert_eq!(identity.subject, "4f9a1f2e-8c3b-4a52-9d1e-0b7c6a5d4e3f");
+        assert_eq!(identity.email, "alice@acme.example");
+        assert_eq!(identity.display_name, "Alice Adams");
+        assert_eq!(
+            identity.workspace.as_deref(),
+            Some("9c8b7a65-4321-4def-8abc-1234567890ab")
+        );
+        assert_eq!(
+            identity.user_id(),
+            "gauzy:4f9a1f2e-8c3b-4a52-9d1e-0b7c6a5d4e3f"
+        );
+    }
+
+    #[test]
+    fn gauzy_reads_the_tenant_from_the_nested_object_and_survives_without_one() {
+        // Older shapes embed the tenant rather than flattening its id.
+        let mut profile = gauzy_profile();
+        profile
+            .as_object_mut()
+            .expect("object")
+            .remove(GAUZY_TENANT_ID_FIELD);
+        let identity = map_profile(ProviderKind::Gauzy, &profile, None).expect("identity");
+        assert_eq!(
+            identity.workspace.as_deref(),
+            Some("9c8b7a65-4321-4def-8abc-1234567890ab")
+        );
+
+        // No tenant at all is not fatal — the server falls through to its
+        // other rules — but the login then resolves no binding on its own.
+        let object = profile.as_object_mut().expect("object");
+        object.remove("tenant");
+        let identity = map_profile(ProviderKind::Gauzy, &profile, None).expect("identity");
+        assert_eq!(identity.workspace, None);
+
+        // The display name degrades through the fields Gauzy actually has.
+        let object = profile.as_object_mut().expect("object");
+        object.remove("name");
+        let identity = map_profile(ProviderKind::Gauzy, &profile, None).expect("identity");
+        assert_eq!(identity.display_name, "Alice");
+    }
+
+    /// Gauzy lets an unconfirmed account sign in — it mails a confirmation
+    /// link and does not block the login — so this check is Ever Async's own.
+    /// An unverified address would otherwise walk straight through a
+    /// deployment's `allowed_domains` and match an invitation by email.
+    #[test]
+    fn an_unverified_gauzy_email_is_rejected() {
+        for (verified_at, flag) in [
+            (json!(null), json!(false)),
+            (json!(""), json!(false)),
+            (json!(null), json!(null)),
+        ] {
+            let mut profile = gauzy_profile();
+            profile["emailVerifiedAt"] = verified_at;
+            profile["isEmailVerified"] = flag;
+            assert_generic_unauthorized(
+                map_profile(ProviderKind::Gauzy, &profile, None).unwrap_err(),
+            );
+        }
+
+        // Both fields absent is unverified, not "probably fine".
+        let mut profile = gauzy_profile();
+        let object = profile.as_object_mut().expect("object");
+        object.remove("emailVerifiedAt");
+        object.remove("isEmailVerified");
+        assert_generic_unauthorized(map_profile(ProviderKind::Gauzy, &profile, None).unwrap_err());
+
+        // Either field on its own is enough, since Gauzy derives one from the
+        // other and older responses may carry only the timestamp.
+        let mut profile = gauzy_profile();
+        profile
+            .as_object_mut()
+            .expect("object")
+            .remove("isEmailVerified");
+        assert!(map_profile(ProviderKind::Gauzy, &profile, None).is_ok());
+
+        let mut profile = gauzy_profile();
+        profile["emailVerifiedAt"] = json!(null);
+        assert!(map_profile(ProviderKind::Gauzy, &profile, None).is_ok());
+    }
+
+    #[test]
+    fn a_gauzy_profile_without_an_id_or_an_email_is_rejected() {
+        for key in ["id", "email"] {
+            let mut profile = gauzy_profile();
+            profile.as_object_mut().expect("object").remove(key);
+            assert_generic_unauthorized(
+                map_profile(ProviderKind::Gauzy, &profile, None).unwrap_err(),
+            );
+        }
+    }
+
+    /// `GET /api/auth/authenticated` is a `@Public()` route that answers a
+    /// bare boolean with HTTP 200 — including for a token it rejects — so the
+    /// body, not the status, is what has to be read.
+    #[test]
+    fn the_gauzy_profile_probe_reads_a_bare_boolean() {
+        assert_eq!(
+            probe_profile(ProviderKind::Gauzy, &json!(true)),
+            ProfileProbe::TryFallback
+        );
+        assert_eq!(
+            probe_profile(ProviderKind::Gauzy, &json!(false)),
+            ProfileProbe::Denied
+        );
+        assert_eq!(
+            probe_profile(ProviderKind::Gauzy, &gauzy_profile()),
+            ProfileProbe::Profile
+        );
+        // Anything else is "live token, wrong endpoint", not a refusal.
+        for odd in [json!(null), json!("ok"), json!([])] {
+            assert_eq!(
+                probe_profile(ProviderKind::Gauzy, &odd),
+                ProfileProbe::TryFallback
+            );
+        }
+
+        // No other provider has a second endpoint, so nothing else probes.
+        for kind in [
+            ProviderKind::Slack,
+            ProviderKind::Discord,
+            ProviderKind::GitHub,
+            ProviderKind::Google,
+        ] {
+            assert_eq!(probe_profile(kind, &json!(false)), ProfileProbe::Profile);
+        }
+    }
+
+    /// Gauzy's token endpoint answers a failure with a NestJS error body and a
+    /// non-2xx status. Either way there is no `access_token`, and the caller
+    /// learns nothing beyond "invalid credentials".
+    #[test]
+    fn a_failed_gauzy_token_exchange_is_a_bare_unauthorized() {
+        let bodies = [
+            json!({"statusCode": 401, "message": "Invalid client credentials"}),
+            json!({"statusCode": 400, "message": "Invalid redirect_uri"}),
+            json!({"statusCode": 401, "message": "Authorization code already used"}),
+            json!({"token_type": "Bearer", "expires_in": 86400}),
+        ];
+        for body in bodies {
+            let error = extract_access_token(ProviderKind::Gauzy, &body).unwrap_err();
+            let text = error.to_string();
+            assert!(!text.contains("Invalid"), "leaked the reason: {text}");
+            assert!(!text.contains("redirect_uri"), "leaked the reason: {text}");
+            assert_generic_unauthorized(error);
+        }
+
+        // And the success shape Gauzy documents.
+        let good = json!({
+            "access_token": "gauzy-fixture-token",
+            "token_type": "Bearer",
+            "expires_in": 86400,
+            "scope": "profile email"
+        });
+        assert_eq!(
+            extract_access_token(ProviderKind::Gauzy, &good).expect("token"),
+            "gauzy-fixture-token"
+        );
     }
 
     // ── Verification is mandatory ─────────────────────────────────────
@@ -689,5 +1183,18 @@ mod tests {
         let text = error.to_string();
         assert!(!text.contains("alice@acme.example"), "leaked: {text}");
         assert!(!text.contains("110248495921238986420"), "leaked: {text}");
+
+        // A Gauzy refusal names neither the person nor their tenant — the
+        // tenant id is the one field here that identifies a whole customer.
+        let mut profile = gauzy_profile();
+        profile["emailVerifiedAt"] = json!(null);
+        profile["isEmailVerified"] = json!(false);
+        let error = map_profile(ProviderKind::Gauzy, &profile, None).unwrap_err();
+        let text = error.to_string();
+        assert!(!text.contains("alice@acme.example"), "leaked: {text}");
+        assert!(
+            !text.contains("9c8b7a65-4321-4def-8abc-1234567890ab"),
+            "leaked the tenant id: {text}"
+        );
     }
 }

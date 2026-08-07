@@ -15,7 +15,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # No explicit toolchain input: rustup honors rust-toolchain.toml (1.88),
+      # No explicit toolchain input: rustup honors rust-toolchain.toml (1.94),
       # which overrides the action's default and pins CI to the same toolchain
       # as local builds.
       - uses: dtolnay/rust-toolchain@stable

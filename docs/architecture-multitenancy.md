@@ -77,7 +77,7 @@ change — only who constructs them, and when.
 
 ## Picking a database
 
-Three supported choices, one config line apart:
+Supported choices, one config line apart:
 
 ```toml
 [storage]
@@ -85,6 +85,9 @@ driver = "sqlite"                  # default — one file, nothing to run
 path   = "everasync.db"
 
 # driver = "postgres"              # self-hosted or SaaS
+# url_env = "EVERASYNC_DATABASE_URL"
+
+# driver = "orm"                   # SQLite, Postgres or MySQL — the URL scheme picks
 # url_env = "EVERASYNC_DATABASE_URL"
 ```
 
@@ -102,8 +105,20 @@ scaled deployment: two replicas on SQLite would each hold their own copy and
 silently break de-duplication. That is the one place the choice is made for you.
 
 The `Storage` trait is what makes this a configuration decision rather than a
-fork — both backends implement the same interface, including the tenant column,
+fork — every backend implements the same interface, including the tenant column,
 so no application code knows which one it is talking to.
+
+**`driver = "orm"` is the same storage written once.** The SQLite and Postgres
+backends are two hand-written copies of one schema, and two copies drift: the
+Postgres one creates `idx_events_tenant_at` and `idx_pending_due`, the SQLite one
+never got either. The SeaORM backend describes the tables in a single place, adds
+MySQL as a build feature rather than a third backend, and replaces the ad-hoc
+`CREATE TABLE IF NOT EXISTS` with versioned migrations.
+
+It ships **beside** the hand-written backends rather than replacing them, and it
+adopts an existing database in place instead of demanding a fresh one — including
+a pre-tenancy `everasync.db`, whose rows all land in the default tenant. Both can
+be pointed at the same file, so switching to it is reversible.
 
 ## Tenant switching
 

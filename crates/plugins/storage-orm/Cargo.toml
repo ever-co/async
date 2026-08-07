@@ -1,0 +1,43 @@
+[package]
+name = "ever-async-storage-orm"
+description = "Ever Async storage backend: one SeaORM implementation of the tenant-scoped Storage trait, serving SQLite, Postgres and MySQL from a single query set."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+# Inherited (1.85) like every other crate, even though SeaORM 2 and the sqlx 0.9
+# stack under it declare `rust-version = 1.94` and so raise this crate's real
+# floor. Declaring 1.94 here instead would make clippy warn — once per target,
+# on every run — that the workspace `clippy.toml` msrv disagrees with it, and it
+# would buy nothing: cargo already refuses the build with an exact message
+# ("sea-orm@2.0.1 requires rustc 1.94.0"), and rust-toolchain.toml pins 1.94 for
+# the whole workspace. See that file for the reasoning.
+rust-version.workspace = true
+
+[features]
+# MySQL is off by default: it costs a whole extra sqlx driver in the image, and
+# the deployments that exist today are SQLite (self-host) and Postgres (SaaS).
+# Nothing in this crate branches on it — the ORM is what makes MySQL work, so
+# enabling the feature is the entire port.
+default = []
+mysql = ["sea-orm/sqlx-mysql", "sea-orm-migration/sqlx-mysql"]
+
+[dependencies]
+ever-async-core = { workspace = true }
+sea-orm = { workspace = true }
+sea-orm-migration = { workspace = true }
+async-trait = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }
+uuid = { workspace = true }
+# The legacy-upgrade test writes a database in the PRE-TENANCY shape using the
+# very driver the old backend used, so the fixture is a genuine old file rather
+# than this crate's idea of one.
+rusqlite = { workspace = true }

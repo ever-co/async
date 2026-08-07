@@ -74,10 +74,10 @@ bearer token. Prefer `api_key_env` wherever the endpoint accepts it. See
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `driver` | `"sqlite"` | `"sqlite"` (one file, survives restarts, a single writer — so one replica), `"postgres"` (several replicas share one database) or `"memory"` (ephemeral — tests and trying it out) |
-| `path` | `"everasync.db"` | SQLite file path. In Docker point it at the mounted volume. `sqlite` only |
-| `url_env` | — | Env var holding the Postgres connection string. **Required when `driver = "postgres"`** — the URL carries a password, so it never lives in the file |
-| `pool_size` | `16` | Postgres connections. `postgres` only |
+| `driver` | `"sqlite"` | `"sqlite"` (one file, survives restarts, a single writer — so one replica), `"postgres"` (several replicas share one database), `"orm"` (SQLite, Postgres **or MySQL** through one SeaORM implementation) or `"memory"` (ephemeral — tests and trying it out) |
+| `path` | `"everasync.db"` | SQLite file path. In Docker point it at the mounted volume. `sqlite` and `orm` |
+| `url_env` | — | Env var holding the connection string. **Required when `driver = "postgres"`**; optional for `orm`, where leaving it out means "use `path` as SQLite". The URL carries a password, so it never lives in the file |
+| `pool_size` | `16` | Pool connections. `postgres` and `orm` |
 
 Any other `driver` value refuses to start and lists the ones this binary was
 built with, rather than quietly writing to a local file. Naming `"postgres"` in
@@ -90,6 +90,45 @@ url_env = "EVERASYNC_DATABASE_URL"   # postgresql://everasync:…@postgres:5432/
 ```
 
 The schema is created on first start.
+
+#### `driver = "orm"` — one backend, three databases
+
+`"orm"` is the same storage over [SeaORM](https://www.sea-ql.org/SeaORM/). It
+implements the same `Storage` trait as the two above, so nothing else in the
+product changes — but it is **one** query set instead of one per database, with
+versioned migrations rather than a `CREATE TABLE IF NOT EXISTS` batch per
+backend.
+
+Which database it opens comes from the **URL scheme**, not from a second driver
+id:
+
+```toml
+[storage]
+driver  = "orm"
+url_env = "EVERASYNC_DATABASE_URL"
+#   sqlite://everasync.db
+#   postgres://everasync:…@postgres:5432/everasync
+#   mysql://everasync:…@mysql:3306/everasync      # needs the orm-mysql feature
+```
+
+With no `url_env` at all it opens `path` as SQLite — so an existing self-hosted
+install switches by changing one word:
+
+```toml
+[storage]
+driver = "orm"          # was "sqlite"
+path   = "everasync.db" # unchanged
+```
+
+That existing `everasync.db` is **adopted in place**: the tables it already has
+are kept with their rows, anything missing is added, and a file written before
+multi-tenancy existed gains its `tenant` column with every row assigned to the
+default tenant. Nothing is wiped and nothing is rejected. Both backends can be
+pointed at the same file, so the switch can also be undone.
+
+MySQL is behind the `orm-mysql` build feature — it costs an extra driver in the
+image, and the deployments that exist today are SQLite and Postgres. Nothing in
+the code branches on it; the ORM is what makes it work.
 
 ### `[policy]`
 
@@ -227,11 +266,12 @@ session_ttl_secs = 604800
 
 #### `[auth.providers.oauth]`
 
-Browser single sign-on against Slack, Discord, GitHub and Google. There is no
-password form: the dashboard shows one button per enabled provider, the browser
-comes back with a verified email, and a session is issued. A Slack login also
-reports the workspace it came from, which is how it resolves to a tenant
-without asking anyone to pick one.
+Browser single sign-on against Slack, Discord, GitHub, Google and **Ever Gauzy**.
+There is no password form: the dashboard shows one button per enabled provider,
+the browser comes back with a verified email, and a session is issued. A Slack
+login also reports the workspace it came from — and an Ever Gauzy login its
+`tenantId` — which is how either resolves to a tenant without asking anyone to
+pick one.
 
 | Key | Required | Default | Meaning |
 | --- | --- | --- | --- |
@@ -241,10 +281,28 @@ without asking anyone to pick one.
 | `enabled` | — | every configured section | Restricts which of the sections below are offered |
 
 Each identity provider gets its own sub-section — `[auth.providers.oauth.slack]`,
-`.discord`, `.github`, `.google` — with `client_id` and `client_secret_env`.
-Having a section switches a provider on; `enabled = false` inside one switches
-it off again without losing the credentials. A sub-section whose name is not one
-of the four is a startup error, not one missing button.
+`.discord`, `.github`, `.google`, `.gauzy` — with `client_id` and
+`client_secret_env`. Having a section switches a provider on; `enabled = false`
+inside one switches it off again without losing the credentials. A sub-section
+whose name is not one of the five is a startup error, not one missing button.
+
+Only `.gauzy` also accepts a **`base_url`** (default `https://api.gauzy.co`),
+because Ever Gauzy is the only one of the five that a customer can deploy
+themselves; the other four are single hosted services with fixed endpoints and a
+`base_url` on one of them is a startup error rather than a key that does
+nothing. Setting up Ever Gauzy SSO — including the exact `POST /oauth/clients`
+call an operator runs and the redirect URI to register — is
+[Ever Gauzy SSO](./integrations/gauzy-sso.md).
+
+:::danger Ever Async never holds a provider's token-signing secret
+Ever Gauzy signs every access token, in every tenant, with one global HS256
+secret — so anything holding it can mint a token for any user anywhere. Ever
+Async therefore treats a provider's access token as **opaque**: it is presented
+back to the provider, and whatever the provider answers is the identity. There
+is no signature check, no JWT decode, and **no config key that accepts a signing
+key** — a section naming one (`jwt_secret`, `jwt_secret_env`, `signing_key`,
+`token_secret`) fails at startup with an explanation rather than being ignored.
+:::
 
 :::warning `allowed_domains` is a decision, not a default
 With no allowlist, **any** account at these providers can complete a login —

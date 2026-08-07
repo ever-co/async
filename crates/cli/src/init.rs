@@ -24,17 +24,21 @@ bind = "0.0.0.0:8100"
 # public_url = "https://async.your-team.com"
 
 [storage]
-# One of three drivers:
+# One of four drivers:
 #   "sqlite"   (default) one file, survives restarts, a single writer — which
 #              makes webhook de-duplication trivially correct and limits the
 #              deployment to ONE replica.
 #   "postgres" several replicas share one database. What SaaS runs, and what
 #              any self-host that wants more than one pod needs.
+#   "orm"      the same storage over SeaORM, which serves SQLite, Postgres AND
+#              MySQL from one implementation with versioned migrations. Give it
+#              `path` for SQLite or `url_env` for a server; the URL scheme
+#              chooses. It adopts an existing everasync.db in place.
 #   "memory"   ephemeral: conversations, policies and the charter are lost on
 #              restart. For trying it out and for tests.
 # Anything else refuses to start rather than quietly falling back.
 driver = "sqlite"
-# Database file — driver = "sqlite" only.
+# Database file — driver = "sqlite" and "orm" only.
 path = "everasync.db"
 
 # Postgres. Comment out the two lines above before uncommenting these — TOML
@@ -45,6 +49,15 @@ path = "everasync.db"
 # driver = "postgres"
 # url_env = "EVERASYNC_DATABASE_URL"
 # pool_size = 16                            # connections; default 16
+
+# SeaORM. One driver id for all three databases — the URL scheme picks:
+#   sqlite:   postgres:   mysql:
+# With `path` and no `url_env` it opens the same everasync.db the "sqlite"
+# driver does, migrating it in place, so switching is one word and reversible.
+#   export EVERASYNC_DATABASE_URL="postgresql://everasync:…@postgres:5432/everasync"
+# driver = "orm"
+# url_env = "EVERASYNC_DATABASE_URL"        # omit to use `path` above (SQLite)
+# pool_size = 16
 
 [policy]
 # Default per-conversation behavior; `/async` slash commands override it
@@ -349,7 +362,7 @@ mod tests {
     /// actually recognizes — the file is where operators learn the vocabulary.
     #[test]
     fn the_template_documents_every_driver_and_auth_provider() {
-        for driver in ["\"sqlite\"", "\"postgres\"", "\"memory\""] {
+        for driver in ["\"sqlite\"", "\"postgres\"", "\"orm\"", "\"memory\""] {
             assert!(TEMPLATE.contains(driver), "no `{driver}` driver documented");
         }
         for section in [
