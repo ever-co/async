@@ -23,3 +23,11 @@ tracing = { workspace = true }
 # `ServiceExt::oneshot` for in-process router tests; the `util` feature is
 # already unified into the build by axum's own tower dependency.
 tower = { workspace = true }
+# End-to-end tests (tests/e2e.rs): real plugins driven against fake
+# in-process Slack/GitHub APIs, with hmac/sha2/hex signing the ingress
+# webhooks exactly like Slack does.
+ever-async-channel-slack = { workspace = true }
+ever-async-connector-github = { workspace = true }
+hmac = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }

@@ -18,6 +18,12 @@ once (`pnpm install && pnpm --filter @ever-async/dashboard build`) and keep
 `packages/apps/dashboard/dist` relative to the server's working directory —
 that is where the static fallback looks.
 
+> **Windows note:** if `serve` fails with `os error 10013` on bind, the port
+> sits inside a Hyper-V/WinNAT *excluded port range* (commonly 8080–8579 —
+> which can include the default 8100). List the reserved ranges with
+> `netsh interface ipv4 show excludedportrange protocol=tcp` and pick a
+> `[server] bind` port outside them.
+
 ## Path 2 — Docker
 
 The [`Dockerfile`](../Dockerfile) builds the binary and the dashboard into one
