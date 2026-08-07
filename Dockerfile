@@ -7,7 +7,14 @@
 # sqlx 0.9 declare). The toolchain file is deliberately NOT copied in: the image
 # already ships that toolchain, and copying the file would make rustup
 # re-download it plus dev components.
-FROM rust:1.94-slim AS rust-builder
+# 🛑 The Debian suffix is EXPLICIT on purpose, and must match the runtime stage.
+# `rust:<version>-slim` floats across Debian releases: `1.88-slim` was bookworm,
+# `1.94-slim` is trixie. Taking the float silently linked the binary against
+# glibc 2.39 while the runtime below is bookworm (2.36), and every container
+# died with `GLIBC_2.39 not found` — a crash that only appears at run time, long
+# after a green build and a green test suite.
+# If you move one of these two images, move both.
+FROM rust:1.94-slim-bookworm AS rust-builder
 
 # rusqlite's and sqlx-sqlite's `bundled` SQLite compiles from C source. Both
 # resolve to the same libsqlite3-sys, so the two SQLite backends coexist in one
@@ -43,6 +50,8 @@ RUN pnpm install --no-frozen-lockfile
 RUN pnpm --filter @ever-async/dashboard build
 
 # ── Stage 3: Runtime ──────────────────────────────────────────────────────
+# Must stay on the same Debian release as the rust-builder above (see the note
+# there): the binary is dynamically linked against this image's glibc.
 FROM debian:bookworm-slim
 
 # ca-certificates: outbound TLS to Slack/GitHub/Jira/Gauzy/Anthropic/Novu.
