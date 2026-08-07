@@ -33,6 +33,8 @@ default = [
     "novu",
     "auth-token",
     "auth-local",
+    "auth-oauth",
+    "postgres",
 ]
 slack = ["dep:ever-async-channel-slack"]
 discord = ["dep:ever-async-channel-discord"]
@@ -55,6 +57,15 @@ novu = ["dep:ever-async-notify-novu"]
 # `auth token` needs `auth-token`, `auth hash` needs `auth-local`.
 auth-token = ["dep:ever-async-auth-token"]
 auth-local = ["dep:ever-async-auth-local"]
+# Browser SSO. Unlike the two above it backs no `everasync auth` subcommand:
+# the credentials it consumes are issued by Slack, Discord, GitHub or Google,
+# not by this binary.
+auth-oauth = ["dep:ever-async-auth-oauth"]
+# Storage backends. SQLite and memory are built into the core and always
+# available; Postgres is the one that ships as a plugin, because it is what a
+# deployment wanting more than one replica needs and a single self-host does
+# not. `[storage] driver` selects between them at runtime.
+postgres = ["dep:ever-async-storage-postgres"]
 
 [dependencies]
 ever-async-core = { workspace = true }
@@ -74,6 +85,8 @@ ever-async-llm-compat = { workspace = true, optional = true }
 ever-async-notify-novu = { workspace = true, optional = true }
 ever-async-auth-token = { workspace = true, optional = true }
 ever-async-auth-local = { workspace = true, optional = true }
+ever-async-auth-oauth = { workspace = true, optional = true }
+ever-async-storage-postgres = { workspace = true, optional = true }
 anyhow = { workspace = true }
 clap = { workspace = true }
 # `everasync auth hash` compares the two typed passwords; secrets are never

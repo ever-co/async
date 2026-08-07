@@ -49,6 +49,12 @@ const WWW_AUTHENTICATE: &str = "Bearer realm=\"ever-async\"";
 /// The direct analogue of ever-os's `bootstrap_methods` allowlist: an explicit,
 /// short, hand-audited list rather than a pattern, because every entry is a
 /// hole in the gate and has to justify itself.
+///
+/// Matching is on whole path segments, and a `*` segment stands for exactly one
+/// segment the router fills in (an OAuth provider id). It is deliberately not a
+/// "match anything under here" wildcard: `/api/v1/auth/oauth/*/start` exempts
+/// the two routes below and nothing else, so a route added under that prefix
+/// later has to earn its own line here instead of inheriting one.
 pub(crate) const PUBLIC_PREFIXES: &[&str] = &[
     // Webhook intake. Slack — and every other platform — posts here with no
     // credential of ours, so requiring a bearer token would break every
@@ -68,6 +74,19 @@ pub(crate) const PUBLIC_PREFIXES: &[&str] = &[
     // It reports the mode, the provider id and whether login exists; never
     // anything about a user, and never whether a given user exists.
     "/api/v1/auth/mode",
+    // Where an SSO sign-in begins: a login flow cannot require a login. The
+    // caller is by definition anonymous — that is what they came here to stop
+    // being — and the route hands back nothing but a redirect to the identity
+    // provider, which is public knowledge. The `state` it mints is single-use
+    // and capped, so an anonymous caller cannot grow the pending map.
+    "/api/v1/auth/oauth/*/start",
+    // Where the identity provider sends the browser back. Anonymous for the
+    // same reason and one more: the request is made by the *provider's*
+    // redirect, which carries no credential of ours and could not be given one.
+    // It is not unverified — the single-use `state` must match a login this
+    // server started, and the code is redeemed server-to-server — and a
+    // successful exchange is precisely what produces the first credential.
+    "/api/v1/auth/oauth/*/callback",
 ];
 
 // NOTE: `/metrics` is deliberately NOT on that list. A scrape names every
@@ -167,14 +186,36 @@ fn is_public(request: &Request) -> bool {
         .get::<OriginalUri>()
         .map(|uri| uri.path())
         .unwrap_or_else(|| request.uri().path());
-    PUBLIC_PREFIXES.iter().any(|prefix| {
-        // Prefix match on whole segments only, so `/ingressive` never inherits
-        // `/ingress`'s exemption.
-        path == *prefix
-            || path
-                .strip_prefix(prefix)
-                .is_some_and(|rest| rest.starts_with('/'))
-    })
+    PUBLIC_PREFIXES
+        .iter()
+        .any(|prefix| matches_prefix(path, prefix))
+}
+
+/// Does `path` start with `prefix`, comparing **whole segments**?
+///
+/// Segment-wise rather than textual, so `/ingressive` never inherits
+/// `/ingress`'s exemption. A `*` in the prefix matches exactly one non-empty
+/// segment — the provider id in an SSO route — and never spans a `/`, so
+/// `/api/v1/auth/oauth/*/start` cannot be talked into covering
+/// `/api/v1/auth/oauth/slack/something-else`.
+fn matches_prefix(path: &str, prefix: &str) -> bool {
+    let mut segments = path.split('/');
+    for expected in prefix.split('/') {
+        let Some(actual) = segments.next() else {
+            // The path ran out before the prefix did.
+            return false;
+        };
+        let matched = if expected == "*" {
+            !actual.is_empty()
+        } else {
+            actual == expected
+        };
+        if !matched {
+            return false;
+        }
+    }
+    // Whatever is left is below the prefix, which is what a prefix means.
+    true
 }
 
 /// The credential the caller presented, if any: `Authorization` first, then the
@@ -280,7 +321,12 @@ where
 }
 
 /// `GET /api/v1/auth/mode` — public. Tells the dashboard whether to render a
-/// login form, a token field, or nothing at all.
+/// login form, a token field, SSO buttons, or nothing at all.
+///
+/// `sso_providers` is always present and is `[]` when no OAuth provider is
+/// configured, so the sign-in screen renders the credential field alone exactly
+/// as it did before SSO existed. It names only ids and labels — which login
+/// buttons a deployment offers — and nothing about any user.
 pub(crate) async fn mode(State(state): State<AppState>) -> Response {
     let provider = state.pipeline.registry().auth();
     let (supports_login, id) = provider
@@ -290,6 +336,7 @@ pub(crate) async fn mode(State(state): State<AppState>) -> Response {
         "mode": effective_mode(&state).wire_str(),
         "supports_login": supports_login,
         "provider": id,
+        "sso_providers": crate::oauth::sso_providers(state.oauth.as_deref()),
     }))
     .into_response()
 }
@@ -351,19 +398,25 @@ mod tests {
     /// The allowlist is a security boundary, so it is pinned: adding an entry
     /// should mean editing this test on purpose.
     #[test]
-    fn allowlist_is_exactly_the_four_public_routes() {
+    fn allowlist_is_exactly_the_public_routes() {
         assert_eq!(
             PUBLIC_PREFIXES,
             [
                 "/ingress",
                 "/healthz",
                 "/api/v1/auth/login",
-                "/api/v1/auth/mode"
+                "/api/v1/auth/mode",
+                "/api/v1/auth/oauth/*/start",
+                "/api/v1/auth/oauth/*/callback",
             ]
         );
         assert!(
             !PUBLIC_PREFIXES.contains(&"/metrics"),
             "a scrape exposes operational detail and stays credentialed"
+        );
+        assert!(
+            !PUBLIC_PREFIXES.contains(&"/api/v1/auth/switch-tenant"),
+            "switching tenant re-issues a session and needs one to start with"
         );
     }
 
@@ -389,6 +442,30 @@ mod tests {
         assert!(!public("/api/v1/auth/me"));
         assert!(!public("/api/v1/status"));
         assert!(!public("/metrics"));
+    }
+
+    /// The `*` stands for one provider id and nothing more. Everything else
+    /// under `/auth/oauth` — and switching tenant, which is next door — stays
+    /// behind the gate.
+    #[test]
+    fn the_sso_wildcard_covers_one_segment_and_two_routes() {
+        for id in ["slack", "discord", "github", "google"] {
+            assert!(public(&format!("/api/v1/auth/oauth/{id}/start")));
+            assert!(public(&format!("/api/v1/auth/oauth/{id}/callback")));
+        }
+
+        assert!(!public("/api/v1/auth/switch-tenant"));
+        assert!(!public("/api/v1/auth/oauth"));
+        assert!(!public("/api/v1/auth/oauth/slack"));
+        assert!(!public("/api/v1/auth/oauth/slack/link"));
+        assert!(!public("/api/v1/auth/oauth//start"), "empty provider id");
+        assert!(
+            !public("/api/v1/auth/oauth/slack/extra/start"),
+            "a wildcard segment must never span a slash"
+        );
+        // A prefix match is still a prefix match: whatever the router does with
+        // a trailing segment, the exemption is anchored at the two routes.
+        assert!(public("/api/v1/auth/oauth/slack/start/"));
     }
 
     #[test]

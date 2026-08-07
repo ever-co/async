@@ -8,7 +8,8 @@
 //! without giving it a matching `providers.<id>` section is an error, because
 //! the operator asked for something the binary cannot deliver. For `[auth]` that
 //! is not merely tidy: booting anyway would serve a writable API with no
-//! credential to whoever asked for one.
+//! credential to whoever asked for one. `[storage]` is not optional at all —
+//! see [`assemble_storage`].
 
 use anyhow::{anyhow, Context};
 use std::net::SocketAddr;
@@ -27,18 +28,38 @@ pub struct Assembled {
     /// presents the chain as a single provider, so its `info()` reports only
     /// the primary — `doctor` reads the individual members here.
     pub llm_chain: Vec<PluginInfo>,
+    /// Which storage backend the pipeline above is actually talking to.
+    pub storage: StorageReport,
+    /// The browser-SSO provider, kept CONCRETE rather than as
+    /// `Arc<dyn AuthProvider>`.
+    ///
+    /// The registry only ever sees the type-erased trait object, but the server
+    /// mounts `/auth/oauth/{provider}/start`, its callback and
+    /// `/auth/switch-tenant` **only when it is handed this concrete handle**.
+    /// Registering the provider without also passing it through here compiles,
+    /// starts, reports `provider = "oauth"` — and then 404s every login route.
+    #[cfg(feature = "auth-oauth")]
+    pub sso: Option<Arc<ever_async_auth_oauth::OAuthProvider>>,
+}
+
+/// What `doctor` says on the storage row.
+///
+/// The pipeline hides the backend behind `dyn Storage` on purpose, so by the
+/// time anything can ask, the answer is gone. Assembly is the only place that
+/// knows, so it records it here.
+pub struct StorageReport {
+    /// The driver in use, after defaulting — never the operator's spelling of
+    /// it, always the one that was built.
+    pub driver: &'static str,
+    /// Where the data lives. Never a credential: for Postgres this is the
+    /// *name* of the environment variable, not the connection string.
+    pub detail: String,
 }
 
 /// Build storage from `config.storage`, register every compiled-in plugin
 /// that has a config section, and wire the pipeline.
-pub fn assemble(config: &AppConfig) -> anyhow::Result<Assembled> {
-    let storage: Arc<dyn Storage> = match config.storage.driver.as_str() {
-        "memory" => Arc::new(MemoryStorage::new()),
-        _ => Arc::new(
-            SqliteStorage::open(&config.storage.path)
-                .with_context(|| format!("opening sqlite database `{}`", config.storage.path))?,
-        ),
-    };
+pub async fn assemble(config: &AppConfig) -> anyhow::Result<Assembled> {
+    let (storage, storage_report) = assemble_storage(config).await?;
 
     let registry = Arc::new(PluginRegistry::new());
 
@@ -112,7 +133,109 @@ pub fn assemble(config: &AppConfig) -> anyhow::Result<Assembled> {
         pipeline,
         registry,
         llm_chain,
+        storage: storage_report,
+        #[cfg(feature = "auth-oauth")]
+        sso: assemble_sso(config)?,
     })
+}
+
+/// Open the backend named by `[storage] driver`.
+///
+/// Unlike a plugin section, this one has no "absent means off" reading: the
+/// pipeline cannot run without storage, so every branch either returns a live
+/// backend or refuses to start. A driver id this binary does not recognize is
+/// an error rather than a fallback to SQLite — silently writing a company's
+/// data to the wrong backend is worse than not booting.
+async fn assemble_storage(config: &AppConfig) -> anyhow::Result<(Arc<dyn Storage>, StorageReport)> {
+    let driver = config.storage.driver.trim();
+    match driver {
+        "memory" => Ok((
+            Arc::new(MemoryStorage::new()),
+            StorageReport {
+                driver: "memory",
+                detail: "in-process — every conversation, policy and charter edit is lost on \
+                         restart"
+                    .to_string(),
+            },
+        )),
+
+        "sqlite" => {
+            let storage = SqliteStorage::open(&config.storage.path)
+                .with_context(|| format!("opening sqlite database `{}`", config.storage.path))?;
+            Ok((
+                Arc::new(storage),
+                StorageReport {
+                    driver: "sqlite",
+                    detail: format!("{} — one writer, so one replica", config.storage.path),
+                },
+            ))
+        }
+
+        #[cfg(feature = "postgres")]
+        "postgres" => {
+            let var = config.storage.url_env.as_deref().ok_or_else(|| {
+                anyhow!(
+                    "[storage] driver = \"postgres\" needs `url_env` — the name of the \
+                     environment variable holding the connection string. A libpq URL carries a \
+                     password, so it never lives in the config file."
+                )
+            })?;
+
+            // Hand the backend its own section shape and let it resolve the
+            // variable: the connection string is a secret, so it is read once,
+            // inside the driver, and never passes through a log line, an error
+            // or a `Debug` here.
+            let mut section = PluginSection::new();
+            section.insert(
+                "url_env".to_string(),
+                ever_async_core::toml::Value::String(var.to_string()),
+            );
+            if let Some(size) = config.storage.pool_size {
+                section.insert(
+                    "pool_size".to_string(),
+                    ever_async_core::toml::Value::Integer(size),
+                );
+            }
+
+            let storage = ever_async_storage_postgres::PostgresStorage::from_config(&section)
+                .await
+                .context("[storage] driver = \"postgres\"")?;
+            Ok((
+                Arc::new(storage),
+                StorageReport {
+                    driver: "postgres",
+                    detail: format!("connection string from ${var}"),
+                },
+            ))
+        }
+
+        // Naming a driver that was compiled out deserves a different sentence
+        // from naming one that does not exist: the config is right and the
+        // binary is wrong, which is fixed by a rebuild, not an edit.
+        #[cfg(not(feature = "postgres"))]
+        "postgres" => Err(anyhow!(
+            "[storage] driver = \"postgres\" but this binary was built without the `postgres` \
+             feature — rebuild it with `--features postgres` (it is in the default set), or \
+             choose one of: {}.",
+            supported_storage_drivers()
+        )),
+
+        other => Err(anyhow!(
+            "unknown [storage] driver `{other}` — this binary supports: {}.",
+            supported_storage_drivers()
+        )),
+    }
+}
+
+/// Storage driver ids this binary can actually open, for the errors above.
+fn supported_storage_drivers() -> String {
+    // SQLite and memory live in the core and are always present; only Postgres
+    // is feature-gated.
+    #[allow(unused_mut)] // Never pushed to when `postgres` is compiled out.
+    let mut ids: Vec<&'static str> = vec!["memory", "sqlite"];
+    #[cfg(feature = "postgres")]
+    ids.push("postgres");
+    ids.join(", ")
 }
 
 /// Wire `[auth]`, or deliberately wire nothing.
@@ -128,6 +251,31 @@ pub fn assemble(config: &AppConfig) -> anyhow::Result<Assembled> {
 /// the provider rejects — all refuse to boot. Serving unauthenticated because
 /// the auth config was wrong is the one outcome that must be impossible.
 fn assemble_auth(config: &AppConfig, registry: &Arc<PluginRegistry>) -> anyhow::Result<()> {
+    assemble_auth_inner(config, registry).map(|_| ())
+}
+
+/// Like [`assemble_auth`], but also hands back the concrete SSO provider so the
+/// caller can give it to the server. See [`Assembled::sso`].
+#[cfg(feature = "auth-oauth")]
+fn assemble_sso(
+    config: &AppConfig,
+) -> anyhow::Result<Option<Arc<ever_async_auth_oauth::OAuthProvider>>> {
+    if !config.auth.mode.requires_authentication() {
+        return Ok(None);
+    }
+    if config.auth.provider.as_deref() != Some("oauth") {
+        return Ok(None);
+    }
+    let section = config.auth.providers.get("oauth").ok_or_else(|| {
+        anyhow!("[auth] provider = \"oauth\" but there is no [auth.providers.oauth] section")
+    })?;
+    Ok(Some(Arc::new(
+        ever_async_auth_oauth::OAuthProvider::from_config(section)
+            .context("[auth.providers.oauth]")?,
+    )))
+}
+
+fn assemble_auth_inner(config: &AppConfig, registry: &Arc<PluginRegistry>) -> anyhow::Result<()> {
     if !config.auth.mode.requires_authentication() {
         if !bind_is_loopback(&config.server.bind) {
             tracing::warn!(
@@ -177,6 +325,14 @@ fn build_auth_provider(id: &str, section: &PluginSection) -> anyhow::Result<Arc<
             ever_async_auth_local::LocalAuthProvider::from_config(section)
                 .context("[auth.providers.local]")?,
         )),
+        // Browser SSO. The section carries one sub-table per identity provider
+        // and refuses to build if none of them is usable, so a deployment that
+        // asked for SSO can never come up with no way to sign in.
+        #[cfg(feature = "auth-oauth")]
+        "oauth" => Ok(Arc::new(
+            ever_async_auth_oauth::OAuthProvider::from_config(section)
+                .context("[auth.providers.oauth]")?,
+        )),
         other => Err(anyhow!(
             "unknown auth provider `{other}` — this binary supports: {}",
             supported_auth_providers()
@@ -192,6 +348,8 @@ fn supported_auth_providers() -> String {
     ids.push("token");
     #[cfg(feature = "auth-local")]
     ids.push("local");
+    #[cfg(feature = "auth-oauth")]
+    ids.push("oauth");
 
     if ids.is_empty() {
         "none — this binary was built with no auth feature enabled".to_string()
@@ -348,12 +506,107 @@ mod tests {
         }
     }
 
+    /// Parse a config, or fail the test — every literal below is written here.
+    fn config(raw: &str) -> AppConfig {
+        AppConfig::from_toml(raw).expect("config should parse")
+    }
+
+    /// The message from an assembly that must not succeed.
+    ///
+    /// `expect_err` is unavailable: the `Ok` side carries a `dyn Storage`,
+    /// which has no `Debug` — deliberately, since a backend holds credentials.
+    async fn storage_error(raw: &str) -> String {
+        match assemble_storage(&config(raw)).await {
+            Ok(_) => panic!("this config should not have produced a backend:\n{raw}"),
+            Err(error) => format!("{error:#}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_memory_driver_needs_nothing_and_says_what_it_costs() {
+        let (_, report) = assemble_storage(&config("[storage]\ndriver = \"memory\"\n"))
+            .await
+            .expect("memory storage should build");
+        assert_eq!(report.driver, "memory");
+        assert!(
+            report.detail.contains("lost on restart"),
+            "{}",
+            report.detail
+        );
+    }
+
+    /// The old behaviour was to treat anything that was not `memory` as
+    /// SQLite, which turned `driver = "postgress"` into a silent local file.
+    #[tokio::test]
+    async fn an_unknown_driver_refuses_to_start_and_lists_the_real_ones() {
+        for driver in ["postgress", "mysql", "", "SQLITE"] {
+            let message = storage_error(&format!("[storage]\ndriver = \"{driver}\"\n")).await;
+            assert!(message.contains("memory, sqlite"), "{message}");
+        }
+    }
+
+    /// Postgres keeps its connection string in the environment, so a config
+    /// that names no variable cannot connect — say so before touching a
+    /// network.
+    #[cfg(feature = "postgres")]
+    #[tokio::test]
+    async fn postgres_without_url_env_fails_before_it_dials_anything() {
+        let message = storage_error("[storage]\ndriver = \"postgres\"\n").await;
+        assert!(message.contains("url_env"), "{message}");
+    }
+
+    /// With the feature compiled out the config is right and the binary is
+    /// wrong; the error has to say which.
+    #[cfg(not(feature = "postgres"))]
+    #[tokio::test]
+    async fn a_compiled_out_driver_names_the_missing_feature() {
+        let message = storage_error("[storage]\ndriver = \"postgres\"\n").await;
+        assert!(message.contains("`postgres` feature"), "{message}");
+    }
+
+    /// `[auth] provider = "oauth"` has to reach the crate, not 404 at startup
+    /// — this is the wiring the dashboard's sign-in buttons depend on.
+    #[cfg(feature = "auth-oauth")]
+    #[test]
+    fn the_oauth_provider_is_built_from_its_section() {
+        const VAR: &str = "EVERASYNC_TEST_CLI_OAUTH_SECRET";
+        std::env::set_var(VAR, "test-secret");
+
+        let registry = Arc::new(PluginRegistry::new());
+        assemble_auth(
+            &config(&format!(
+                r#"
+                [auth]
+                mode = "authenticated"
+                provider = "oauth"
+
+                [auth.providers.oauth]
+                base_url = "https://async.example.com"
+                allowed_domains = ["example.com"]
+
+                [auth.providers.oauth.slack]
+                client_id = "1234.5678"
+                client_secret_env = "{VAR}"
+                "#
+            )),
+            &registry,
+        )
+        .expect("the oauth provider should assemble");
+
+        let provider = registry.auth().expect("oauth should be registered");
+        assert_eq!(provider.info().id, "oauth");
+        // Signing in is a redirect, so there is no password form to render.
+        assert!(!provider.supports_login());
+
+        std::env::remove_var(VAR);
+    }
+
     /// Every id the unknown-provider error advertises must actually build, or
     /// the message sends operators after a provider this binary cannot make.
     #[test]
     fn advertised_auth_providers_are_the_ones_that_build() {
         let advertised = supported_auth_providers();
-        for id in ["token", "local"] {
+        for id in ["token", "local", "oauth"] {
             let recognized = !matches!(
                 build_auth_provider(id, &PluginSection::new()),
                 Err(ref e) if e.to_string().starts_with("unknown auth provider")

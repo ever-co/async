@@ -8,6 +8,7 @@
 mod api;
 mod auth;
 mod ingress;
+mod oauth;
 
 use std::path::Path as FsPath;
 use std::sync::Arc;
@@ -24,6 +25,10 @@ use tracing::{debug, warn};
 use ever_async_core::{AsyncError, AuthConfig, DigestConfig, Pipeline, Result, Role};
 
 use crate::auth::Caller;
+
+/// Re-exported so a binary can build the SSO provider and hand it to
+/// [`router_with_sso`] without naming the plugin crate itself.
+pub use ever_async_auth_oauth::OAuthProvider;
 
 /// Where the built dashboard lands, relative to the process working dir.
 const DASHBOARD_DIST: &str = "packages/apps/dashboard/dist";
@@ -44,6 +49,14 @@ pub struct AppState {
     /// The `[auth]` settings. Defaults to `local_trusted`, i.e. no login —
     /// the provider that would enforce anything else lives in the registry.
     pub(crate) auth: Arc<AuthConfig>,
+    /// The OAuth SSO provider, when one is configured.
+    ///
+    /// Held concretely rather than as the registry's `dyn AuthProvider`,
+    /// because the browser flow needs `authorize_url`, `exchange` and
+    /// `mint_session` — none of which a trait built around "verify this
+    /// credential" can express. `None` is the ordinary self-hosted shape and
+    /// mounts no SSO routes at all.
+    pub(crate) oauth: Option<Arc<OAuthProvider>>,
 }
 
 /// Build the full router: ingress, health, metrics, `/api/v1`, dashboard
@@ -53,11 +66,32 @@ pub struct AppState {
 /// With the default (`local_trusted`) every request resolves to the local board
 /// principal, which is what makes authentication opt-in rather than a
 /// migration.
+///
+/// Serves no SSO routes — see [`router_with_sso`] for a deployment that
+/// configured `[auth.providers.oauth]`.
 pub fn router(pipeline: Arc<Pipeline>, digest: DigestConfig, auth: AuthConfig) -> Router {
+    router_with_sso(pipeline, digest, auth, None)
+}
+
+/// [`router`], plus the browser SSO flow when `sso` is `Some`.
+///
+/// Pass the very same [`OAuthProvider`] that was registered in the plugin
+/// registry: the registry half verifies the session tokens it minted on every
+/// later request, and this half is what mints them in the first place. Passing
+/// `None` yields exactly [`router`] — no `/auth/oauth/…` routes and no
+/// `/auth/switch-tenant`, so there is nothing to probe on a deployment that
+/// does not use SSO.
+pub fn router_with_sso(
+    pipeline: Arc<Pipeline>,
+    digest: DigestConfig,
+    auth: AuthConfig,
+    sso: Option<Arc<OAuthProvider>>,
+) -> Router {
     let state = AppState {
         pipeline,
         digest: Arc::new(digest),
         auth: Arc::new(auth),
+        oauth: sso,
     };
 
     // Asking for enforcement the process cannot deliver is a security
@@ -98,6 +132,16 @@ pub fn router(pipeline: Arc<Pipeline>, digest: DigestConfig, auth: AuthConfig) -
     // deployment serves no login route at all, so there is nothing to probe.
     if supports_login {
         api = api.route("/auth/login", post(auth::login));
+    }
+
+    // The SSO flow, mounted only when an OAuth provider was handed in. Both
+    // browser routes are public (see `auth::PUBLIC_PREFIXES`); switching tenant
+    // is not — it re-issues a session, which needs one to start with.
+    if state.oauth.is_some() {
+        api = api
+            .route("/auth/oauth/{provider}/start", get(oauth::start))
+            .route("/auth/oauth/{provider}/callback", get(oauth::callback))
+            .route("/auth/switch-tenant", post(oauth::switch_tenant));
     }
 
     let api = api.layer(
@@ -147,7 +191,19 @@ pub async fn run(
     digest: DigestConfig,
     auth: AuthConfig,
 ) -> Result<()> {
-    let app = router(pipeline, digest, auth);
+    run_with_sso(bind, pipeline, digest, auth, None).await
+}
+
+/// [`run`], with the browser SSO flow mounted when `sso` is `Some` — the entry
+/// point a binary that configured `[auth.providers.oauth]` calls.
+pub async fn run_with_sso(
+    bind: &str,
+    pipeline: Arc<Pipeline>,
+    digest: DigestConfig,
+    auth: AuthConfig,
+    sso: Option<Arc<OAuthProvider>>,
+) -> Result<()> {
+    let app = router_with_sso(pipeline, digest, auth, sso);
     let listener = tokio::net::TcpListener::bind(bind)
         .await
         .map_err(|e| AsyncError::Http(format!("bind {bind}: {e}")))?;

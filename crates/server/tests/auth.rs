@@ -194,7 +194,14 @@ async fn defaults_leave_the_api_wide_open() {
     let mode: Value = serde_json::from_str(&body).expect("mode is json");
     assert_eq!(
         mode,
-        json!({ "mode": "local_trusted", "supports_login": false, "provider": null }),
+        json!({
+            "mode": "local_trusted",
+            "supports_login": false,
+            "provider": null,
+            // Present and empty, never absent: no SSO configured means no
+            // buttons, and the sign-in screen is the credential field alone.
+            "sso_providers": [],
+        }),
         "with nothing configured the dashboard must be told not to ask for a login"
     );
 }
@@ -511,7 +518,12 @@ async fn no_login_route_when_the_provider_issues_no_sessions() {
     let (_, body) = call(&app, anonymous_get("/api/v1/auth/mode")).await;
     assert_eq!(
         serde_json::from_str::<Value>(&body).expect("mode is json"),
-        json!({ "mode": "authenticated", "supports_login": false, "provider": "stub" }),
+        json!({
+            "mode": "authenticated",
+            "supports_login": false,
+            "provider": "stub",
+            "sso_providers": [],
+        }),
         "the dashboard must ask for a token, not render a login form"
     );
 }

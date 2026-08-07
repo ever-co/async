@@ -4,7 +4,8 @@
 //! - `serve`  — assemble plugins from config + features, run the HTTP server.
 //! - `init`   — write a fully commented `everasync.toml` starter config.
 //! - `doctor` — assemble everything, then health-check channels + connectors,
-//!   report the LLM routing chain, and say whether auth is on.
+//!   report the storage backend and the LLM routing chain, and say whether
+//!   auth is on.
 //! - `auth`   — mint the credentials `[auth]` consumes (tokens, password
 //!   hashes). Offline: it never touches a server.
 
@@ -74,7 +75,7 @@ async fn serve(config_path: &str) -> anyhow::Result<()> {
 
     let config =
         AppConfig::load(config_path).with_context(|| format!("loading `{config_path}`"))?;
-    let assembled = assemble::assemble(&config)?;
+    let assembled = assemble::assemble(&config).await?;
 
     let plugins: Vec<String> = assembled
         .registry
@@ -84,14 +85,29 @@ async fn serve(config_path: &str) -> anyhow::Result<()> {
         .collect();
     tracing::info!(bind = %config.server.bind, ?plugins, "starting everasync");
 
-    ever_async_server::run(
+    // `run_with_sso` is what mounts the browser-login routes; the concrete
+    // provider has to travel with the config, because the plugin registry only
+    // holds the type-erased trait object and the router cannot recover it.
+    #[cfg(feature = "auth-oauth")]
+    let result = ever_async_server::run_with_sso(
+        &config.server.bind,
+        assembled.pipeline,
+        config.digest.clone(),
+        config.auth.clone(),
+        assembled.sso,
+    )
+    .await;
+
+    #[cfg(not(feature = "auth-oauth"))]
+    let result = ever_async_server::run(
         &config.server.bind,
         assembled.pipeline,
         config.digest.clone(),
         config.auth.clone(),
     )
-    .await
-    .context("server exited with an error")
+    .await;
+
+    result.context("server exited with an error")
 }
 
 /// One line of the `doctor` table.
@@ -136,7 +152,9 @@ impl Row {
 async fn doctor(config_path: &str) -> anyhow::Result<()> {
     let config =
         AppConfig::load(config_path).with_context(|| format!("loading `{config_path}`"))?;
-    let assembled = assemble::assemble(&config)?;
+    let assembled = assemble::assemble(&config).await?;
+    // A partial move: `assembled.storage` and `assembled.llm_chain` are still
+    // read below.
     let registry = assembled.registry;
 
     // Health-check every channel and connector concurrently; errors are
@@ -176,6 +194,16 @@ async fn doctor(config_path: &str) -> anyhow::Result<()> {
     }
     rows.sort_by(|a, b| (a.kind, &a.id).cmp(&(b.kind, &b.id)));
 
+    // The backend everything above persists into. Assembly already opened the
+    // file or connected the pool — a broken one never reaches this line — so
+    // this reports rather than probes, and never prints a connection string.
+    rows.push(Row {
+        kind: "storage",
+        id: assembled.storage.driver.to_string(),
+        detail: assembled.storage.detail.clone(),
+        verdict: Verdict::Info,
+    });
+
     // The LLM chain in routing order: primary first, then each fallback.
     // `LlmProvider` has no health check — probing one would spend tokens on
     // every `doctor` run — so these rows are informational, not verdicts.
@@ -192,9 +220,13 @@ async fn doctor(config_path: &str) -> anyhow::Result<()> {
     // operator's eye lands on when the command finishes.
     rows.push(auth_row(&config, &registry).await);
 
-    if rows.iter().all(|row| row.kind == "auth") {
-        // Not a failure — a fresh install has nothing wired yet. The auth row
-        // still matters, so this prints and then falls through to the table.
+    if rows
+        .iter()
+        .all(|row| row.kind == "auth" || row.kind == "storage")
+    {
+        // Not a failure — a fresh install has nothing wired yet. The auth and
+        // storage rows still matter, so this prints and then falls through to
+        // the table.
         println!("no channels, connectors, or llm providers configured");
     }
 
@@ -258,6 +290,10 @@ async fn auth_row(config: &AppConfig, registry: &PluginRegistry) -> Row {
     let info = provider.info();
     let detail = if provider.supports_login() {
         "issues sessions — the dashboard shows a login form"
+    } else if info.id == "oauth" {
+        // Also session-based, but there is no form to render: the credential
+        // is issued by Slack, Discord, GitHub or Google after a redirect.
+        "browser SSO — the dashboard shows one sign-in button per identity provider"
     } else {
         "verifies credentials only — the dashboard asks for an API token"
     };

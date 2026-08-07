@@ -24,9 +24,27 @@ bind = "0.0.0.0:8100"
 # public_url = "https://async.your-team.com"
 
 [storage]
-# "sqlite" (default: one file, survives restarts) or "memory" (ephemeral).
+# One of three drivers:
+#   "sqlite"   (default) one file, survives restarts, a single writer — which
+#              makes webhook de-duplication trivially correct and limits the
+#              deployment to ONE replica.
+#   "postgres" several replicas share one database. What SaaS runs, and what
+#              any self-host that wants more than one pod needs.
+#   "memory"   ephemeral: conversations, policies and the charter are lost on
+#              restart. For trying it out and for tests.
+# Anything else refuses to start rather than quietly falling back.
 driver = "sqlite"
+# Database file — driver = "sqlite" only.
 path = "everasync.db"
+
+# Postgres. Comment out the two lines above before uncommenting these — TOML
+# allows one `driver`. The connection string carries a password, so — like
+# every other credential here — the file only names the variable holding it:
+#   export EVERASYNC_DATABASE_URL="postgresql://everasync:…@postgres:5432/everasync"
+# The schema is created on first start.
+# driver = "postgres"
+# url_env = "EVERASYNC_DATABASE_URL"
+# pool_size = 16                            # connections; default 16
 
 [policy]
 # Default per-conversation behavior; `/async` slash commands override it
@@ -162,7 +180,8 @@ notify = false
 #
 # [auth]
 # mode = "authenticated"        # or "local_trusted" (the default: no login)
-# provider = "token"            # required when mode = "authenticated"
+# provider = "token"            # required when mode = "authenticated";
+#                               # one of: token, local, oauth
 
 # Static API tokens — for machines: CI jobs, probes, anyone with `curl`. No
 # user database, no sessions, no login form. Mint an entry with
@@ -183,6 +202,59 @@ notify = false
 # [auth.providers.local]
 # users_env = "EVERASYNC_USERS"
 # session_ttl_secs = 604800                 # 7 days; clamped to 300..=2592000
+
+# Single sign-on — for people who already have an account somewhere. The
+# browser is redirected to Slack, Discord, GitHub or Google, comes back with a
+# verified email, and gets a session. Nothing to mint, no passwords to store.
+# A Slack login also reports which workspace it came from, which is how it
+# resolves to the right tenant with no picker in the way.
+# [auth.providers.oauth]
+# # The public origin of THIS deployment. Every callback URL is built from it:
+# #     <base_url>/api/v1/auth/oauth/<provider>/callback
+# # Register exactly that URL in each provider's developer console — Slack and
+# # Google refuse a redirect that was not registered, which is the point.
+# base_url = "https://async.your-team.com"
+# session_ttl_secs = 604800                 # 7 days; clamped to 300..=2592000
+# # Optional: restrict the buttons to a subset of the sections below. Leave it
+# # out and everything configured below is offered.
+# # enabled = ["slack", "google"]
+#
+# # ── WHO IS ALLOWED TO SIGN IN — decide this deliberately ──────────────
+# # With NO `allowed_domains`, ANY account at these providers can complete a
+# # login: everyone on earth with a Google account, not just your colleagues.
+# # That is not a misconfiguration, it is what a public identity provider is,
+# # and which answer is right depends on the deployment:
+# #   • Public SaaS — an empty list is CORRECT. A stranger who signs up lands
+# #     in their own new, empty tenant and can reach nothing but their own
+# #     rows. Open registration is the product.
+# #   • Private / single-tenant self-host — an empty list is WRONG. Every
+# #     successful login joins the one tenant that already holds your charter,
+# #     your channel policies and your history. Set the list.
+# # Matching is on the whole domain after the `@`: `your-team.com` admits
+# # neither `mail.your-team.com` nor `notyour-team.com`.
+# allowed_domains = ["your-team.com"]
+#
+# # One section per identity provider — each is switched on by having a
+# # section, and off again with `enabled = false` inside it (which keeps the
+# # credentials). Client secrets live in the environment, never here.
+#
+# [auth.providers.oauth.slack]
+# # The only provider that reports a workspace id, so a Slack login maps
+# # straight to the tenant that installed that workspace.
+# client_id = "1234567890.1234567890"
+# client_secret_env = "EVERASYNC_SLACK_CLIENT_SECRET"
+#
+# [auth.providers.oauth.google]
+# client_id = "1234567890-abcdef.apps.googleusercontent.com"
+# client_secret_env = "EVERASYNC_GOOGLE_CLIENT_SECRET"
+#
+# [auth.providers.oauth.github]
+# client_id = "Iv1.0123456789abcdef"
+# client_secret_env = "EVERASYNC_GITHUB_CLIENT_SECRET"
+#
+# [auth.providers.oauth.discord]
+# client_id = "0123456789012345678"
+# client_secret_env = "EVERASYNC_DISCORD_CLIENT_SECRET"
 
 # ── Channels ─────────────────────────────────────────────────────────────
 # [channels.slack]
@@ -247,4 +319,49 @@ pub fn run(force: bool) -> anyhow::Result<()> {
     println!("  5. Point your platform webhooks at it, e.g. Slack Event Subscriptions");
     println!("     -> https://<your-host>/ingress/slack/events");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TEMPLATE;
+    use ever_async_core::AppConfig;
+
+    /// The first thing `init` hands a new operator has to load. A stray
+    /// bracket in a comment block would only surface on their first
+    /// `everasync serve`.
+    #[test]
+    fn the_template_is_a_config_this_binary_can_load() {
+        let config = AppConfig::from_toml(TEMPLATE).expect("the init template should parse");
+
+        // Everything optional is off, exactly as the comments promise: a fresh
+        // file runs with no credentials, no LLM and no plugins.
+        assert_eq!(config.storage.driver, "sqlite");
+        assert_eq!(config.storage.path, "everasync.db");
+        assert!(config.storage.url_env.is_none());
+        assert!(!config.auth.mode.requires_authentication());
+        assert!(config.auth.provider.is_none());
+        assert!(config.llm.chain().is_empty());
+        assert!(config.channels.is_empty() && config.connectors.is_empty());
+        assert!(!config.digest.enabled);
+    }
+
+    /// Every alternative the template offers has to be one the binary
+    /// actually recognizes — the file is where operators learn the vocabulary.
+    #[test]
+    fn the_template_documents_every_driver_and_auth_provider() {
+        for driver in ["\"sqlite\"", "\"postgres\"", "\"memory\""] {
+            assert!(TEMPLATE.contains(driver), "no `{driver}` driver documented");
+        }
+        for section in [
+            "[auth.providers.oauth.slack]",
+            "[auth.providers.oauth.discord]",
+            "[auth.providers.oauth.github]",
+            "[auth.providers.oauth.google]",
+        ] {
+            assert!(TEMPLATE.contains(section), "no `{section}` example");
+        }
+        // Secrets are named, never written.
+        assert!(TEMPLATE.contains("client_secret_env"));
+        assert!(TEMPLATE.contains("url_env"));
+    }
 }

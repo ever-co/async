@@ -11,6 +11,12 @@ rust-version.workspace = true
 
 [dependencies]
 ever-async-core = { workspace = true }
+# The OAuth SSO provider is a plugin like any other, but its browser flow is
+# HTTP by nature: `/auth/oauth/{id}/start` and `/callback` live here, and the
+# `AuthProvider` trait object in the registry cannot express `authorize_url` or
+# `mint_session`. The dependency is what lets those two routes exist; a
+# deployment that configures no OAuth section still mounts none of them.
+ever-async-auth-oauth = { workspace = true }
 axum = { workspace = true }
 bytes = { workspace = true }
 serde = { workspace = true }
@@ -18,6 +24,9 @@ serde_json = { workspace = true }
 tokio = { workspace = true }
 tower-http = { workspace = true }
 tracing = { workspace = true }
+# Percent-encoding for the one value this crate puts in a URL itself: the
+# session token handed to the dashboard in a fragment.
+urlencoding = { workspace = true }
 
 [dev-dependencies]
 # `ServiceExt::oneshot` for in-process router tests; the `util` feature is

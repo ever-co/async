@@ -38,11 +38,23 @@ impl Default for ServerConfig {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct StorageConfig {
-    /// "sqlite" (default) or "memory".
+    /// "sqlite" (default), "memory", or "postgres". An id the binary does not
+    /// recognize is a startup error, not a silent fallback.
     #[serde(default = "default_driver")]
     pub driver: String,
+    /// Database file, for `driver = "sqlite"`.
     #[serde(default = "default_db_path")]
     pub path: String,
+    /// Name of the environment variable holding the Postgres connection
+    /// string, for `driver = "postgres"`. A libpq URL carries a password, so —
+    /// like every other credential here — the value lives only in the
+    /// environment and the file names the variable.
+    #[serde(default)]
+    pub url_env: Option<String>,
+    /// Connections in the Postgres pool. Absent leaves the backend's own
+    /// default in place.
+    #[serde(default)]
+    pub pool_size: Option<i64>,
 }
 
 fn default_driver() -> String {
@@ -58,6 +70,8 @@ impl Default for StorageConfig {
         Self {
             driver: default_driver(),
             path: default_db_path(),
+            url_env: None,
+            pool_size: None,
         }
     }
 }
@@ -303,6 +317,31 @@ mod tests {
         assert!(cfg.llm.chain().is_empty());
         assert!(!cfg.digest.enabled);
         assert!(cfg.policy.unfurl_links);
+    }
+
+    #[test]
+    fn storage_defaults_to_sqlite_and_reads_the_postgres_keys() {
+        let cfg = AppConfig::from_toml("").unwrap();
+        assert_eq!(cfg.storage.driver, "sqlite");
+        assert_eq!(cfg.storage.path, "everasync.db");
+        assert!(cfg.storage.url_env.is_none());
+
+        let cfg = AppConfig::from_toml(
+            r#"
+            [storage]
+            driver = "postgres"
+            url_env = "EVERASYNC_DATABASE_URL"
+            pool_size = 32
+            "#,
+        )
+        .unwrap();
+        assert_eq!(cfg.storage.driver, "postgres");
+        // The connection string itself is never a config value.
+        assert_eq!(
+            cfg.storage.url_env.as_deref(),
+            Some("EVERASYNC_DATABASE_URL")
+        );
+        assert_eq!(cfg.storage.pool_size, Some(32));
     }
 
     #[test]

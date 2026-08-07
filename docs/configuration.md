@@ -74,10 +74,22 @@ bearer token. Prefer `api_key_env` wherever the endpoint accepts it. See
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `driver` | `"sqlite"` | `"sqlite"` (one file, survives restarts) or `"memory"` (ephemeral — tests only) |
-| `path` | `"everasync.db"` | SQLite file path. In Docker point it at the mounted volume |
+| `driver` | `"sqlite"` | `"sqlite"` (one file, survives restarts, a single writer — so one replica), `"postgres"` (several replicas share one database) or `"memory"` (ephemeral — tests and trying it out) |
+| `path` | `"everasync.db"` | SQLite file path. In Docker point it at the mounted volume. `sqlite` only |
+| `url_env` | — | Env var holding the Postgres connection string. **Required when `driver = "postgres"`** — the URL carries a password, so it never lives in the file |
+| `pool_size` | `16` | Postgres connections. `postgres` only |
 
-Any `driver` value other than `"memory"` selects SQLite.
+Any other `driver` value refuses to start and lists the ones this binary was
+built with, rather than quietly writing to a local file. Naming `"postgres"` in
+a binary compiled without the `postgres` feature says so explicitly.
+
+```toml
+[storage]
+driver = "postgres"
+url_env = "EVERASYNC_DATABASE_URL"   # postgresql://everasync:…@postgres:5432/everasync
+```
+
+The schema is created on first start.
 
 ### `[policy]`
 
@@ -161,7 +173,7 @@ reachable from the internet — `/api/v1` is a **writable** surface.
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `mode` | `"local_trusted"` | `"local_trusted"` (no credential required) or `"authenticated"` (every route outside the public allowlist needs one). `"strict"` is accepted as a synonym for `"authenticated"` |
-| `provider` | — | Registry id of the auth provider. **Required when `mode = "authenticated"`** |
+| `provider` | — | Registry id of the auth provider — `"token"`, `"local"` or `"oauth"`. **Required when `mode = "authenticated"`** |
 
 Only one provider is active at a time.
 
@@ -211,6 +223,54 @@ provider = "local"
 [auth.providers.local]
 users_env = "EVERASYNC_USERS"
 session_ttl_secs = 604800
+```
+
+#### `[auth.providers.oauth]`
+
+Browser single sign-on against Slack, Discord, GitHub and Google. There is no
+password form: the dashboard shows one button per enabled provider, the browser
+comes back with a verified email, and a session is issued. A Slack login also
+reports the workspace it came from, which is how it resolves to a tenant
+without asking anyone to pick one.
+
+| Key | Required | Default | Meaning |
+| --- | --- | --- | --- |
+| `base_url` | ✅ | — | Public origin of this deployment. Callback URLs are built from it as `<base_url>/api/v1/auth/oauth/<provider>/callback` — register exactly that in each developer console |
+| `allowed_domains` | — | *(empty — see below)* | Email domains permitted to sign in. Whole-domain match after the `@`, case-insensitive; `ever.co` admits neither `mail.ever.co` nor `notever.co` |
+| `session_ttl_secs` | — | `604800` (7 days) | Session lifetime. Clamped to `300..=2592000` |
+| `enabled` | — | every configured section | Restricts which of the sections below are offered |
+
+Each identity provider gets its own sub-section — `[auth.providers.oauth.slack]`,
+`.discord`, `.github`, `.google` — with `client_id` and `client_secret_env`.
+Having a section switches a provider on; `enabled = false` inside one switches
+it off again without losing the credentials. A sub-section whose name is not one
+of the four is a startup error, not one missing button.
+
+:::warning `allowed_domains` is a decision, not a default
+With no allowlist, **any** account at these providers can complete a login —
+everyone on earth with a Google account, not only your colleagues. That is
+correct for public SaaS, where a new signup lands in its own empty tenant and
+can reach nothing else. It is wrong for a private deployment, where every
+successful login joins the one tenant that already holds your charter and your
+channel policies. Startup logs a warning when the list is empty.
+:::
+
+```toml
+[auth]
+mode = "authenticated"
+provider = "oauth"
+
+[auth.providers.oauth]
+base_url = "https://async.your-team.com"
+allowed_domains = ["your-team.com"]
+
+[auth.providers.oauth.slack]
+client_id = "1234567890.1234567890"
+client_secret_env = "EVERASYNC_SLACK_CLIENT_SECRET"
+
+[auth.providers.oauth.google]
+client_id = "1234567890-abcdef.apps.googleusercontent.com"
+client_secret_env = "EVERASYNC_GOOGLE_CLIENT_SECRET"
 ```
 
 → **[Security & authentication](./security.md)** for the threat model, the
