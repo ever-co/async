@@ -55,6 +55,16 @@ pub(crate) fn random_urlsafe(bytes: usize) -> String {
 
 /// The PKCE `S256` challenge for a verifier: `base64url(SHA-256(verifier))`,
 /// unpadded, per RFC 7636 §4.2.
+///
+/// Deriving the challenge that actually goes out is `oauth2`'s job now
+/// ([`crate::OAuthProvider::authorize_url`]). This stays as the **independent
+/// second implementation** the tests check that one against: the RFC 7636
+/// Appendix B vector below pins this function, and
+/// `pkce_is_sent_exactly_to_the_providers_that_support_it` pins `oauth2`'s
+/// output to this function — so a silent change in either is a failing test
+/// rather than a provider that starts refusing every exchange. That makes it
+/// test-only code, hence the `dead_code` allowance rather than a deletion.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn pkce_challenge(verifier: &str) -> String {
     URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
 }

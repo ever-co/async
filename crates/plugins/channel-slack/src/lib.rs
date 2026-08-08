@@ -228,8 +228,15 @@ mod tests {
         mac.update(format!("v0:{timestamp}:{body}").as_bytes());
         let mut signature = format!("v0={}", hex::encode(mac.finalize().into_bytes()));
         if tamper {
-            signature.pop();
-            signature.push('0');
+            // Flip the last nibble to something it is NOT. Popping and pushing
+            // a fixed digit silently does nothing when the signature already
+            // ends in that digit — which made this test pass a valid signature
+            // to `ingest` and fail, at random, one run in sixteen.
+            let mut raw = signature.into_bytes();
+            if let Some(last) = raw.last_mut() {
+                *last = if *last == b'0' { b'1' } else { b'0' };
+            }
+            signature = String::from_utf8(raw).expect("hex stays ASCII");
         }
         let mut headers = HashMap::new();
         headers.insert("x-slack-request-timestamp".to_string(), timestamp);

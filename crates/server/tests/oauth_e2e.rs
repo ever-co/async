@@ -1131,6 +1131,45 @@ async fn an_unknown_state_is_refused_generically() {
     );
 }
 
+/// A code the identity provider **refuses**, presented with a state this server
+/// really issued — so unlike every other refusal here, the exchange runs.
+///
+/// Slack answers that with HTTP **200** and `{"ok": false}`, and the stub
+/// deliberately copies it. No RFC 6749 parser can read a 200 as a failure, so
+/// this is the case the crate's own `extract_access_token` exists for — and
+/// until now nothing executed it over a socket: every other rejection in this
+/// file is decided before any network call, and every sign-in that reaches the
+/// token endpoint hands it a code the stub will redeem.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_code_the_provider_refuses_is_the_same_generic_refusal() {
+    let (idp, server) = deployment(&[]).await;
+
+    // Nothing is registered for this code, so the stub refuses it the way Slack
+    // does. The state, however, is genuine — that is what lets the flow get far
+    // enough to ask.
+    let state = start_login(&server.app, "slack").await;
+    let response = finish_login(&server.app, "slack", "code-never-issued", &state).await;
+
+    assert_eq!(location(&response), "/#error=unauthorized");
+    assert_eq!(
+        handoff(&response),
+        Handoff::Error("unauthorized".to_string()),
+        "a refused code must not hand back a token"
+    );
+    // The refusal names neither the provider's error code nor the input.
+    let url = location(&response);
+    for leak in ["invalid_code", "code-never-issued", "ok"] {
+        assert!(!url.contains(leak), "the refusal leaked `{leak}`: {url}");
+    }
+
+    assert_eq!(
+        idp.exchanges_of("code-never-issued"),
+        1,
+        "the exchange must actually have been attempted"
+    );
+    assert_eq!(server.oauth.session_count(), 0, "a session was minted");
+}
+
 /// An address the provider has not confirmed is not an identity: it would walk
 /// straight through a domain allowlist and match an invitation by email. No
 /// session, and no tenant provisioned for the person who presented it.

@@ -44,7 +44,7 @@ The core is a minimal Rust kernel that knows **only traits** — every platform,
 
 | Kind | Trait | Ships today |
 |---|---|---|
-| Channel | `ChannelPlugin` | Slack (full, incl. interactivity), Discord (stub) |
+| Channel | `ChannelPlugin` | Slack (full, incl. interactivity), Discord (interactions + egress; no Gateway, so no message classification) |
 | Connector | `ConnectorPlugin` | GitHub, Jira, **Ever Gauzy** |
 | LLM | `LlmProvider` | OpenAI · OpenRouter · Anthropic · Gemini · Grok · Ollama · any OpenAI-compatible endpoint |
 | Notify | `NotifyProvider` | Novu |

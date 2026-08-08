@@ -99,6 +99,11 @@ http = "1"
 bytes = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 futures = "0.3"
+# OAuth 2.0 authorization-code transport for the SSO auth provider: authorize-URL
+# construction, CSRF `state`, PKCE `S256`, and the code→token exchange. `rustls`
+# only — never native-tls/OpenSSL — so the container image stays static-friendly,
+# exactly like reqwest and argon2 above.
+oauth2 = { version = "5", default-features = false, features = ["reqwest", "rustls-tls"] }
 
 # ── Serialization + config ────────────────────────────────────────────
 serde = { version = "1", features = ["derive"] }
@@ -124,6 +129,10 @@ base64 = "0.22"
 hex = "0.4"
 hmac = "0.12"
 sha2 = "0.10"
+# Ed25519, for Discord's Interactions webhook signature. Discord signs with a
+# public-key scheme, which `hmac`/`sha2` above cannot express at all — this is
+# the one thing a shared-secret MAC is not a substitute for.
+ed25519-dalek = { version = "2.1", features = ["pkcs8"] }
 urlencoding = "2"
 clap = { version = "4", features = ["derive"] }
 # Auth: pure-Rust password hashing + CSPRNG + constant-time comparison. No C

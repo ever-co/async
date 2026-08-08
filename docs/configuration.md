@@ -352,11 +352,20 @@ role-to-endpoint table, what stays public (`/ingress/*` and `/healthz` — but
 
 ### `[channels.discord]`
 
-| Key | Required | Meaning |
-| --- | --- | --- |
-| `bot_token_env` | — | Env var with the bot token. Optional today, but **named-and-unset is an error** |
+| Key | Required | Default | Meaning |
+| --- | --- | --- | --- |
+| `public_key` | ✅¹ | — | The application's Ed25519 public key, 64 hex characters. Not a secret — Discord prints it in the developer portal — so it may live in the file |
+| `public_key_env` | ✅¹ | — | Alternative to `public_key`, for keeping all platform config in the environment |
+| `bot_token_env` | ✅ | — | Env var with the bot token |
+| `api_base` | — | `https://discord.com/api/v10` | REST API root |
 
-Stub — ingests nothing. → [Discord](./channels/discord.md)
+¹ One of `public_key` / `public_key_env` is required. Without it no signature
+can be verified, and the plugin refuses to start rather than run an unverified
+ingress endpoint.
+
+⚠️ **Message classification does not run on Discord** — Discord delivers
+ordinary channel messages only over the Gateway websocket. `/async`, buttons
+and outbound posts do work. → [Discord](./channels/discord.md)
 
 ### `[connectors.github]`
 

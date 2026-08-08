@@ -13,6 +13,10 @@ rust-version.workspace = true
 ever-async-core = { workspace = true }
 async-trait = { workspace = true }
 reqwest = { workspace = true }
+# The authorization-code transport: authorize-URL construction, CSRF `state`,
+# PKCE `S256` and the code→token exchange. It speaks only OAuth 2.0 — no token
+# is decoded or verified anywhere, which is the rule this crate exists to keep.
+oauth2 = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }

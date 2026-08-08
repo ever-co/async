@@ -279,9 +279,16 @@ notify = false
 # bot_token_env = "SLACK_BOT_TOKEN"
 
 # [channels.discord]
-# # Discord bot: point the gateway/webhook relay at
-# #   https://<your-host>/ingress/discord
+# # Discord app config (developer portal -> your application):
+# #   Interactions Endpoint URL -> https://<your-host>/ingress/discord
+# #   plus a registered command named "async"
+# # The public key is public (General Information) and may live in this file;
+# # use public_key_env instead if you keep all platform config in the env.
+# public_key = "0123456789abcdef...."   # 64 hex characters
 # bot_token_env = "DISCORD_BOT_TOKEN"
+# # NOTE: Discord delivers ordinary channel messages ONLY over the Gateway
+# # websocket, which this plugin does not open. /async, buttons and outbound
+# # posts work; message classification does not. See docs/channels/discord.md.
 
 # ── Connectors ───────────────────────────────────────────────────────────
 # [connectors.github]

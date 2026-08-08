@@ -1,6 +1,6 @@
 [package]
 name = "ever-async-channel-discord"
-description = "Ever Async channel plugin: Discord (interactions webhook ingress; MVP stub proving channel swappability)."
+description = "Ever Async channel plugin: Discord (Ed25519-verified Interactions ingress, ephemeral nudges, thread replies, /async command)."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -12,10 +12,18 @@ rust-version.workspace = true
 [dependencies]
 ever-async-core = { workspace = true }
 async-trait = { workspace = true }
+# Discord signs its Interactions webhook with Ed25519 — a public-key scheme the
+# workspace's `hmac`/`sha2` cannot express. `hex` decodes the header and the
+# application's public key, both of which Discord publishes as hex.
+ed25519-dalek = { workspace = true }
+hex = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+# `#[tokio::test]` for the async ingest path. The signature tests build their
+# own key pair from a fixed seed (`ed25519_dalek::SigningKey`), so they need no
+# RNG and no network.
 tokio = { workspace = true }

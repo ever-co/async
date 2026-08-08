@@ -95,6 +95,30 @@
 //! is on the full domain after the `@`, case-insensitively; subdomains are not
 //! implied (`ever.co` does not admit `mail.ever.co`).
 //!
+//! ## What speaks the protocol, and what stays here
+//!
+//! The authorization-code transport is the [`oauth2`] crate's: composing the
+//! authorize URL, minting and echoing the CSRF `state`, the PKCE `S256`
+//! challenge, and the code→token exchange with its form encoding and client
+//! authentication. Nothing about *that* is worth hand-rolling, and a crate that
+//! many deployments read is a better place for it than this file.
+//!
+//! What stays here is everything the RFC does not describe: the endpoint and
+//! scope table, whether a given provider tolerates PKCE at all, reading a token
+//! response from a provider that reports failure with HTTP 200
+//! ([`recover_token`]), the profile fetch, and mapping a profile to an
+//! [`OAuthIdentity`]. Those are per-provider facts, not protocol.
+//!
+//! 🛑 **`openidconnect` is deliberately not used**, even for the two providers
+//! that are OpenID Connect. Its client is built around *verifying an ID token*
+//! — it wants an issuer, a JWKS and a signing algorithm — and this crate's one
+//! non-negotiable rule is that it never verifies or decodes a provider's token
+//! (see the Ever Gauzy section above). Identity here comes from calling the
+//! provider's userinfo endpoint with an opaque bearer, which is a plain HTTP
+//! GET. Adopting it would mean either introducing the token-verification path
+//! this crate exists to refuse, or carrying a dependency for two of five
+//! providers and using none of what makes it that crate.
+//!
 //! ## Where the tenant comes from — and where it must not
 //!
 //! [`OAuthProvider::exchange`] returns an [`OAuthIdentity`] and stops. It does
@@ -135,11 +159,26 @@ use ever_async_core::{
     async_trait, section_bool, section_int, section_secret, section_str, AsyncError, AuthProvider,
     Credential, IssuedSession, PluginInfo, PluginKind, PluginSection, Principal, Result,
 };
+use oauth2::basic::{BasicClient, BasicErrorResponse};
+use oauth2::{
+    AuthType, AuthUrl, AuthorizationCode, ClientId, ClientSecret, CsrfToken, EndpointNotSet,
+    EndpointSet, PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, RequestTokenError, Scope,
+    TokenResponse, TokenUrl,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 mod crypto;
 mod providers;
+
+/// An [`oauth2`] client with both endpoints of the authorization-code flow set.
+///
+/// The five type parameters are that crate's compile-time record of which
+/// endpoints a client has: only the authorization and token endpoints are ever
+/// configured here, because this is an identity flow — nothing introspects,
+/// revokes, or runs a device grant.
+type ConfiguredClient =
+    BasicClient<EndpointSet, EndpointNotSet, EndpointNotSet, EndpointNotSet, EndpointSet>;
 
 pub use providers::{
     ProviderKind, GAUZY_DEFAULT_BASE_URL, GAUZY_TENANT_ID_FIELD, SLACK_TEAM_ID_CLAIM,
@@ -769,26 +808,38 @@ impl OAuthProvider {
         }
 
         let state = crypto::random_hex(STATE_BYTES);
+        // The verifier is drawn from this crate's own CSPRNG rather than
+        // [`PkceCodeChallenge::new_random_sha256`], deliberately: that helper
+        // reaches for `rand`'s thread RNG, which **panics** when the OS entropy
+        // source is unavailable, and an auth provider that aborts the process on
+        // an entropy hiccup is a denial of service (see [`crypto`]). Deriving
+        // the `S256` challenge — the part that is actual cryptography — is the
+        // crate's, and 32 bytes of base64url is exactly the 43 characters
+        // RFC 7636 §4.1 wants, so its length assertion cannot fire.
         let verifier = credentials
             .pkce
             .then(|| crypto::random_urlsafe(PKCE_VERIFIER_BYTES));
-        let challenge = verifier.as_deref().map(crypto::pkce_challenge);
+        let uses_pkce = verifier.is_some();
 
-        let url = {
-            let mut params = vec![
-                ("client_id", credentials.client_id.as_str()),
-                ("redirect_uri", redirect_uri),
-                ("response_type", "code"),
-                ("scope", kind.scope()),
-                ("state", state.as_str()),
-            ];
-            if let Some(challenge) = challenge.as_deref() {
-                params.push(("code_challenge", challenge));
-                params.push(("code_challenge_method", "S256"));
-            }
-            let endpoint = credentials.endpoint(kind, kind.authorize_endpoint());
-            format!("{endpoint}?{}", encode_form(&params))
-        };
+        let endpoint = credentials.endpoint(kind, kind.authorize_endpoint());
+        let client = self.oauth_client(kind, credentials, redirect_uri)?;
+        let mut request = client
+            .authorize_url(|| CsrfToken::new(state))
+            // One `Scope` carrying the provider's whole scope string: Slack
+            // wants its OIDC scopes comma-separated, which is not something a
+            // space-joined scope list can express.
+            .add_scope(Scope::new(kind.scope().to_string()));
+        if let Some(verifier) = verifier.as_deref() {
+            request = request.set_pkce_challenge(PkceCodeChallenge::from_code_verifier_sha256(
+                &PkceCodeVerifier::new(verifier.to_string()),
+            ));
+        }
+
+        let (composed, csrf) = request.url();
+        let url = render_authorize_url(&endpoint, &composed);
+        // The state the crate echoes back is the one the closure minted; taking
+        // it from here rather than from the local keeps the round trip honest.
+        let state = csrf.secret().clone();
 
         self.states.insert(
             state.clone(),
@@ -801,7 +852,7 @@ impl OAuthProvider {
         );
         tracing::debug!(
             provider = kind.id(),
-            pkce = challenge.is_some(),
+            pkce = uses_pkce,
             "oauth: login started"
         );
 
@@ -831,19 +882,9 @@ impl OAuthProvider {
         let pending = self.consume_state(kind, state, redirect_uri)?;
         let credentials = self.credentials(kind)?;
 
-        let mut params = vec![
-            ("grant_type", "authorization_code"),
-            ("code", code),
-            ("redirect_uri", redirect_uri),
-            ("client_id", credentials.client_id.as_str()),
-            ("client_secret", credentials.client_secret.as_str()),
-        ];
-        if let Some(verifier) = pending.verifier.as_deref() {
-            params.push(("code_verifier", verifier));
-        }
-
-        let token_url = credentials.endpoint(kind, kind.token_endpoint());
-        let access_token = self.request_token(kind, &token_url, &params).await?;
+        let access_token = self
+            .request_token(kind, credentials, redirect_uri, code, &pending)
+            .await?;
 
         // The access token is now used the only way this crate ever uses one:
         // presented back to the provider that issued it. Nothing decodes it,
@@ -1045,45 +1086,82 @@ impl OAuthProvider {
         }
     }
 
+    /// An [`oauth2`] client for one provider, aimed at this deployment's
+    /// endpoints.
+    ///
+    /// Built per call rather than held: it borrows nothing, costs a few string
+    /// clones, and keeping the client secret out of a long-lived struct is one
+    /// less place it can be reached from.
+    ///
+    /// Both endpoints come from [`ProviderCredentials::endpoint`], so a
+    /// [`OAuthConfig::with_base_url`] rebase or a
+    /// [`OAuthConfig::with_endpoint_origin`] move carries into the crate
+    /// unchanged — and the client is complete either way round, rather than
+    /// correct only for the one call about to be made.
+    fn oauth_client(
+        &self,
+        kind: ProviderKind,
+        credentials: &ProviderCredentials,
+        redirect_uri: &str,
+    ) -> Result<ConfiguredClient> {
+        let auth_endpoint = credentials.endpoint(kind, kind.authorize_endpoint());
+        let token_endpoint = credentials.endpoint(kind, kind.token_endpoint());
+        // Every deployment here is a *confidential* client with a secret, and
+        // the secret goes in the form body rather than an `Authorization: Basic`
+        // header. That is what these five providers have always been sent, and
+        // RFC 6749 §2.3.1 lets a server support either — so switching would be
+        // a wire change with nothing to gain and a Slack/Gauzy outage to lose.
+        let client = BasicClient::new(ClientId::new(credentials.client_id.clone()))
+            .set_client_secret(ClientSecret::new(credentials.client_secret.clone()))
+            .set_auth_type(AuthType::RequestBody)
+            .set_auth_uri(AuthUrl::new(auth_endpoint).map_err(|e| {
+                // The URL itself is not echoed: for a self-hosted provider it is
+                // an operator's internal hostname. Never the secret, either.
+                AsyncError::Config(format!(
+                    "the authorization endpoint configured for `{kind}` is not a usable URL: {e}"
+                ))
+            })?)
+            .set_token_uri(TokenUrl::new(token_endpoint).map_err(|e| {
+                AsyncError::Config(format!(
+                    "the token endpoint configured for `{kind}` is not a usable URL: {e}"
+                ))
+            })?)
+            .set_redirect_uri(RedirectUrl::new(redirect_uri.to_string()).map_err(|e| {
+                AsyncError::Config(format!(
+                    "the callback URL built for `{kind}` is not a usable URL: {e}"
+                ))
+            })?);
+        Ok(client)
+    }
+
     /// Redeem the authorization code. The request body carries the client
     /// secret and the response carries the access token, so neither is ever
-    /// logged — only the status code and the provider's own error code are.
+    /// logged — only the provider's own error code is.
+    ///
+    /// The request is composed and sent by [`oauth2`]: `grant_type`, `code`,
+    /// `redirect_uri`, the client credentials and — where the provider takes one
+    /// — `code_verifier`, form-encoded, with `Accept: application/json`.
+    /// Reading the *answer* stays here, because three of these five providers
+    /// report failure in ways RFC 6749 does not describe; see
+    /// [`recover_token`].
     async fn request_token(
         &self,
         kind: ProviderKind,
-        url: &str,
-        params: &[(&str, &str)],
+        credentials: &ProviderCredentials,
+        redirect_uri: &str,
+        code: &str,
+        pending: &PendingState,
     ) -> Result<String> {
-        let response = self
-            .http
-            .post(url)
-            .header(reqwest::header::ACCEPT, "application/json")
-            .header(
-                reqwest::header::CONTENT_TYPE,
-                "application/x-www-form-urlencoded",
-            )
-            .body(encode_form(params))
-            .send()
-            .await
-            .map_err(|e| {
-                tracing::warn!(provider = kind.id(), error = %e, "oauth: token endpoint failed");
-                unauthorized()
-            })?;
+        let client = self.oauth_client(kind, credentials, redirect_uri)?;
+        let mut request = client.exchange_code(AuthorizationCode::new(code.to_string()));
+        if let Some(verifier) = pending.verifier.as_deref() {
+            request = request.set_pkce_verifier(PkceCodeVerifier::new(verifier.to_string()));
+        }
 
-        let status = response.status();
-        let body = response.text().await.map_err(|e| {
-            tracing::warn!(provider = kind.id(), error = %e, "oauth: token response unreadable");
-            unauthorized()
-        })?;
-        let body: Value = serde_json::from_str(&body).map_err(|_| {
-            // The body is not logged: on a good response it *is* the token.
-            reject(
-                kind.id(),
-                &format!("token response was not json ({status})"),
-            )
-        })?;
-
-        providers::extract_access_token(kind, &body)
+        match request.request_async(&self.http).await {
+            Ok(response) => Ok(response.access_token().secret().clone()),
+            Err(error) => recover_token(kind, error),
+        }
     }
 
     /// Read a profile document with the access token.
@@ -1204,6 +1282,96 @@ impl AuthProvider for OAuthProvider {
 /// reason worth recording beyond what has already been logged.
 fn unauthorized() -> AsyncError {
     AsyncError::Unauthorized(GENERIC_FAILURE.to_string())
+}
+
+/// Read a token endpoint's answer once [`oauth2`] has declined to.
+///
+/// RFC 6749 says a refused exchange arrives as a 4xx carrying `{"error": …}`.
+/// Three of these five providers disagree: **Slack** answers HTTP 200 with
+/// `{"ok": false, "error": …}`, **GitHub** answers HTTP 200 with
+/// `{"error": …}`, and **Ever Gauzy** answers a NestJS envelope
+/// (`{"statusCode": 401, "message": …}`) that carries no `error` field at all.
+/// A strict RFC parser cannot classify any of them, so it reports a parse
+/// failure — and hands back the raw bytes, which is exactly what
+/// [`providers::extract_access_token`] has always read.
+///
+/// So the transport is the crate's and the per-provider dialect stays here.
+/// Two things fall out of routing the parse failure back through the provider
+/// table rather than treating it as fatal: the provider's own error *code*
+/// still reaches the operator's log, and a token response that is otherwise
+/// good but omits a field RFC 6749 requires (`token_type`) is still accepted,
+/// exactly as it was before — the presence of a usable `access_token` remains
+/// the only signal trusted here.
+///
+/// Whatever the reason, the caller gets the same [`GENERIC_FAILURE`].
+fn recover_token<RE>(
+    kind: ProviderKind,
+    error: RequestTokenError<RE, BasicErrorResponse>,
+) -> Result<String>
+where
+    RE: std::error::Error + 'static,
+{
+    match error {
+        RequestTokenError::Parse(_, body) => {
+            let body: Value = serde_json::from_slice(&body).map_err(|_| {
+                // The body is not logged: on a good response it *is* the token.
+                reject(kind.id(), "token response was not json")
+            })?;
+            providers::extract_access_token(kind, &body)
+        }
+        // A well-formed RFC 6749 refusal. The code (`invalid_grant`,
+        // `unauthorized_client`, …) is a diagnostic, not a secret.
+        RequestTokenError::ServerResponse(response) => Err(reject(
+            kind.id(),
+            &format!(
+                "token endpoint returned an error (code: {})",
+                response.error()
+            ),
+        )),
+        // The identity provider was unreachable, or answered something that is
+        // not an OAuth response at all. Indistinguishable to the caller from a
+        // bad code, on purpose: that difference is a probe.
+        RequestTokenError::Request(e) => {
+            tracing::warn!(provider = kind.id(), error = %e, "oauth: token endpoint failed");
+            Err(unauthorized())
+        }
+        RequestTokenError::Other(reason) => Err(reject(
+            kind.id(),
+            &format!("token exchange failed: {reason}"),
+        )),
+    }
+}
+
+/// Render the authorize URL [`oauth2`] composed, with this crate's encoder.
+///
+/// `oauth2` builds the query with `application/x-www-form-urlencoded`
+/// *serialization*, which writes a space as `+`. Every one of these five
+/// authorization servers reads `+` as a space — it is the encoding RFC 6749
+/// §3.1 names — but the bytes this crate has always put on the wire
+/// percent-encode it as `%20`, and a login URL is the most visible thing here.
+/// So the crate decides *which* parameters carry *which* values, and
+/// [`encode_form`] renders them, byte for byte as before.
+///
+/// `endpoint` rather than the composed URL's own origin, because that one has
+/// been through a `Url` parse-and-reserialize and this one is the exact string
+/// [`ProviderKind`]'s table (or [`OAuthConfig::with_endpoint_origin`]) produced.
+fn render_authorize_url(endpoint: &str, composed: &oauth2::url::Url) -> String {
+    let pairs: Vec<(String, String)> = composed
+        .query_pairs()
+        .map(|(key, value)| (key.into_owned(), value.into_owned()))
+        .collect();
+    let borrowed: Vec<(&str, &str)> = pairs
+        .iter()
+        .map(|(key, value)| (key.as_str(), value.as_str()))
+        .collect();
+    // An endpoint that already carried a query had those pairs parsed into
+    // `composed` too, so dropping them here loses nothing and doubling them
+    // would produce a URL with two `?`.
+    let base = match endpoint.split_once('?') {
+        Some((base, _)) => base,
+        None => endpoint,
+    };
+    format!("{base}?{}", encode_form(&borrowed))
 }
 
 /// `application/x-www-form-urlencoded` rendering, also used to build the query

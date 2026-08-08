@@ -64,8 +64,11 @@ be declined regardless of how convenient it is.
 
 ## Adding a channel or connector plugin
 
-Use the Discord stub (`crates/plugins/channel-discord`) as the template — it is
-the minimal, complete shape of a channel plugin.
+Use `crates/plugins/channel-slack` or `channel-discord` as the template. They
+are deliberately the same shape — `lib.rs` (config + trait impl), `verify.rs`
+(signature gate), `events.rs` (ingress parsing), `api.rs` (egress) — so reading
+one teaches you the other, and the differences between them are exactly the
+places a platform forces your hand.
 
 1. **Create the crate** at `crates/plugins/channel-<name>/` (or
    `connector-<name>/`), package name `ever-async-channel-<name>`. Depend on

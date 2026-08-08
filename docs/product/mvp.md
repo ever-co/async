@@ -13,7 +13,10 @@ ten-message discovery process.
 ## Scope calls
 
 1. **One platform first: Slack.** Slack + Discord + WhatsApp is three MVPs,
-   not one. Discord ships as a stub crate proving channel swappability.
+   not one. Discord ships real — signed interactions, `/async`, buttons and
+   full egress — but *without* a Gateway client, so message classification runs
+   on Slack only. Discord delivers ordinary messages over a websocket, never by
+   webhook, and that connection is its own project.
 2. **Three connectors: GitHub + Jira + Ever Gauzy.** They cover "the PR" and
    "my last task" — the canonical examples.
 3. **Cut entirely for now**: WhatsApp/Teams/Telegram channels, the
