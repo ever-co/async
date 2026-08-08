@@ -171,10 +171,20 @@ impl Pipeline {
         channel_id: &str,
         req: IngressRequest,
     ) -> Result<IngressReply> {
-        let channel = self
-            .registry
-            .channel(channel_id)
-            .ok_or_else(|| AsyncError::NotFound(format!("channel `{channel_id}`")))?;
+        // Count this BEFORE returning, or a scan probing `/ingress/<anything>`
+        // is invisible to `ever_async_ingress_rejected_total` — the one signal
+        // that would show it. The channel lookup used to return early and the
+        // counter only covered failures on channels that happened to exist.
+        let channel = match self.registry.channel(channel_id) {
+            Some(c) => c,
+            None => {
+                self.metrics.incr_labeled(
+                    names::INGRESS_REJECTED_TOTAL,
+                    &[("reason", "unknown_channel")],
+                );
+                return Err(AsyncError::NotFound(format!("channel `{channel_id}`")));
+            }
+        };
 
         let outcome = match channel.ingest(req).await {
             Ok(o) => o,
@@ -842,6 +852,37 @@ mod tests {
             is_edit: false,
             received_at: Utc::now(),
         }
+    }
+
+    /// A scan hitting `/ingress/<not-a-channel>` must be visible in the
+    /// metrics. It used to return early on the registry miss, so probing a
+    /// channel that does not exist produced no signal at all — the alert on
+    /// this counter would have stayed silent through exactly the traffic it
+    /// exists to surface.
+    #[tokio::test]
+    async fn probing_an_unknown_channel_is_counted() {
+        let storage = Arc::new(MemoryStorage::new());
+        let p = pipeline(Arc::clone(&storage) as Arc<dyn Storage>);
+
+        let req = IngressRequest {
+            path: "/events".into(),
+            headers: Default::default(),
+            body: Default::default(),
+        };
+        let err = Arc::clone(&p)
+            .handle_ingress("not-a-real-channel", req)
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, AsyncError::NotFound(_)), "got {err:?}");
+        assert_eq!(
+            p.metrics().get(
+                names::INGRESS_REJECTED_TOTAL,
+                &[("reason", "unknown_channel")]
+            ),
+            1,
+            "an unknown-channel probe must increment the rejection counter"
+        );
     }
 
     /// The self-hosted path: nothing is bound, so everything lands in the one
