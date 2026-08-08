@@ -743,7 +743,18 @@ the same kind of gate `seen_events` already was. Both original failures are clos
 - **Restore-on-boot fans out — and that is now the design.** Every replica restores
   every pending nudge and arms its own timer; all N fire; exactly one wins the claim
   and delivers. It also makes the restore robust, since no nudge is tied to a replica
-  that may not come back.
+  that may not come back. The restore is **wired up**: `Pipeline::start_background`
+  is called from `ever_async_server::run_with_sso`, which `run` delegates to, so
+  every `everasync serve` restores the queue exactly once. (It previously had zero
+  call sites, so every deploy silently dropped every pending nudge — that is fixed,
+  and `crates/server/src/lib.rs` has a test that starts the real `run` and watches
+  it act on a row already in storage.)
+- **Overdue nudges are bounded.** A nudge whose grace period ended while the pod was
+  down is re-armed only if it is overdue by ≤ `[nudges] max_overdue_secs`
+  (default 900s). Staler ones are claimed and dropped, counted in
+  `ever_async_nudges_stale_dropped_total`. This matters most exactly here: the first
+  boot after a long Postgres cutover or a failed rollout is the moment a naive
+  restore would dump hours of backlog into a channel at once.
 - **Cancellation now travels.** `cancel_nudge` still only aborts this process's task,
   but it deletes the row — so a timer surviving on another replica finds nothing to
   claim and stays silent. This was the nastier of the two, because a **button press**
@@ -771,12 +782,21 @@ the naive read-then-write on a real Postgres, **all 16 racers won**.
 restart with a pod on each cannot double-nudge.
 
 **Still watch on stage:** `ever_async_nudges_claim_lost_total` should be ~0 at one
-replica and grow with `replicas - 1` per nudge above that.
+replica and grow with `replicas - 1` per nudge above that. Watch
+`ever_async_nudges_stale_dropped_total` too — 0 through a rolling restart; anything
+else means the pods were down longer than `[nudges] max_overdue_secs` and says how
+many nudges that cost.
 
 **c. The digest loop is per-process.**
 `spawn_digest_loop` (`crates/core/src/pipeline.rs`) starts a `tokio::time::interval` in
 every process, so N replicas deliver N digests per interval. It also delivers only
 `DEFAULT_TENANT`'s counters, which the code documents.
+
+⚠️ **This loop now actually runs** — `start_background` is called from the serve path,
+and it starts the digest whenever `[digest] enabled = true`. Before that wiring it was
+dead code, so "we have not enabled it" and "it cannot fire" were the same sentence;
+they are two different sentences now. `enabled` defaults to `false`, and a core test
+asserts the restore does not switch it on.
 
 This is **not** a blocker today — `[digest]` is commented out in the prod ConfigMap, so
 nothing is being delivered. But it becomes one the moment the digest is enabled with
@@ -789,10 +809,15 @@ interval wins. Write down which of the two was chosen.
 
 1. Postgres cutover (this document). Replicas stay at **1**.
 2. ~~Ship `claim_pending_nudge` + its race test~~ ✅ **shipped** — see §4b above.
-   Still verify it **on stage with 2 replicas**: restart both, confirm the timers fan
-   out and the author gets exactly one nudge, and confirm
-   `ever_async_nudges_claim_lost_total` moved on the losing pod. The unit and live
-   tests prove the gate; only stage proves the deployment.
+   ~~Wire `start_background` into the serve path~~ ✅ **shipped** with a staleness
+   cutoff (`[nudges] max_overdue_secs`, default 900s).
+   Still verify both **on stage with 2 replicas**: restart both, confirm the timers
+   fan out and the author gets exactly one nudge, and confirm
+   `ever_async_nudges_claim_lost_total` moved on the losing pod. Then stop both pods
+   for longer than the cutoff, start them, and confirm no ancient nudge is delivered
+   while `ever_async_nudges_stale_dropped_total` moves **once** for the fleet, not
+   once per pod. The unit and live tests prove the gates; only stage proves the
+   deployment.
 3. Decide the digest question (leader-elect it, or keep it disabled while scaled out).
    🛑 It is commented out in the prod ConfigMap today, so the default answer is
    "leave it disabled" — but write the decision down.

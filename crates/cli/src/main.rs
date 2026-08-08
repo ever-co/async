@@ -88,6 +88,11 @@ async fn serve(config_path: &str) -> anyhow::Result<()> {
     // `run_with_sso` is what mounts the browser-login routes; the concrete
     // provider has to travel with the config, because the plugin registry only
     // holds the type-erased trait object and the router cannot recover it.
+    //
+    // Both arms restore the pending nudges and start the digest loop, because
+    // both reach the same `run_with_sso`: `run` is a delegation, not a second
+    // implementation. Wiring it at either call site here instead would mean a
+    // build with `auth-oauth` off (or on) quietly dropping the queue.
     #[cfg(feature = "auth-oauth")]
     let result = ever_async_server::run_with_sso(
         &config.server.bind,
@@ -95,6 +100,7 @@ async fn serve(config_path: &str) -> anyhow::Result<()> {
         config.digest.clone(),
         config.auth.clone(),
         assembled.sso,
+        config.nudges.clone(),
     )
     .await;
 
@@ -104,6 +110,7 @@ async fn serve(config_path: &str) -> anyhow::Result<()> {
         assembled.pipeline,
         config.digest.clone(),
         config.auth.clone(),
+        config.nudges.clone(),
     )
     .await;
 

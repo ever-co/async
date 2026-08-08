@@ -171,6 +171,52 @@ impl Default for DigestConfig {
     }
 }
 
+/// Default staleness cutoff for a nudge restored at boot: 15 minutes.
+///
+/// The number is a judgement about *usefulness*, not about storage. A nudge is
+/// worth sending while the conversation it is about is still live — the author
+/// can still edit the message, and the people waiting on it are still waiting.
+/// Once that moment has passed the same nudge is a correction about ancient
+/// history, which is exactly the "annoying bot" this product exists not to be.
+///
+/// 15 minutes is six times the default `nudge_delay_secs` (150s) and comfortably
+/// longer than any ordinary restart — a rolling deploy is seconds, a node drain
+/// or an image pull a couple of minutes — so a normal restart delivers
+/// everything it was holding. It is far shorter than an outage, a weekend, or a
+/// pod that sat unschedulable overnight, so the first boot after one of those
+/// cannot dump hours of backlog into a channel at once.
+fn default_max_overdue_secs() -> u64 {
+    900
+}
+
+/// `[nudges]` — how a nudge that came due while the process was down is treated
+/// when the schedule is restored at boot.
+///
+/// Everything else about a nudge is per-conversation policy ([`ChannelPolicy`]).
+/// This is deliberately not: it is a property of *this process's restart*, and
+/// it is applied once at startup, before any conversation is known.
+#[derive(Debug, Clone, Deserialize)]
+pub struct NudgeConfig {
+    /// How far past its due time a restored nudge may be and still be
+    /// delivered. Anything more overdue than this is dropped at boot — the row
+    /// is consumed through the same claim a delivery takes, so it goes exactly
+    /// once fleet-wide and `ever_async_nudges_stale_dropped_total` moves once.
+    ///
+    /// `0` delivers nothing that came due while the process was down; a very
+    /// large value restores the old behaviour of firing every overdue nudge
+    /// immediately on boot.
+    #[serde(default = "default_max_overdue_secs")]
+    pub max_overdue_secs: u64,
+}
+
+impl Default for NudgeConfig {
+    fn default() -> Self {
+        Self {
+            max_overdue_secs: default_max_overdue_secs(),
+        }
+    }
+}
+
 /// `[auth]` — optional authentication for the dashboard and REST API.
 ///
 /// Off by default: a self-hosted deployment on a private network should not
@@ -217,6 +263,10 @@ pub struct AppConfig {
     /// `[digest]` — scheduled delivery.
     #[serde(default)]
     pub digest: DigestConfig,
+    /// `[nudges]` — restore-on-boot behaviour for nudges that fell due while
+    /// this process was not running.
+    #[serde(default)]
+    pub nudges: NudgeConfig,
     /// `[auth]` — optional; defaults to `local_trusted` (no login required).
     #[serde(default)]
     pub auth: AuthConfig,
@@ -349,6 +399,28 @@ mod tests {
             Some("EVERASYNC_DATABASE_URL")
         );
         assert_eq!(cfg.storage.pool_size, Some(32));
+    }
+
+    /// A config with no `[nudges]` block — every config written before this key
+    /// existed — gets the staleness guard anyway. Defaulting it to "off" would
+    /// mean the guard only protects operators who read the changelog.
+    #[test]
+    fn the_staleness_cutoff_defaults_without_a_nudges_section() {
+        let cfg = AppConfig::from_toml("").unwrap();
+        assert_eq!(cfg.nudges.max_overdue_secs, 900);
+
+        let cfg = AppConfig::from_toml(
+            r#"
+            [nudges]
+            max_overdue_secs = 60
+            "#,
+        )
+        .unwrap();
+        assert_eq!(cfg.nudges.max_overdue_secs, 60);
+
+        // A present-but-empty section is still a complete configuration.
+        let cfg = AppConfig::from_toml("[nudges]\n").unwrap();
+        assert_eq!(cfg.nudges.max_overdue_secs, 900);
     }
 
     #[test]

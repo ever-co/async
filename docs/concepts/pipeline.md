@@ -155,6 +155,31 @@ decision about the message rather than about who won a race. A lost claim is the
 ordinary multi-replica outcome, logged at `debug` and counted in
 `ever_async_nudges_claim_lost_total`.
 
+### A restart does not drop the queue
+
+The timer lives in the process; the `PendingNudge` lives in storage. When
+`everasync serve` starts it re-arms everything still pending — one call to
+`Pipeline::start_background`, from `run_with_sso`, which `run` delegates to.
+`load_pending_nudges` is global, so **every replica restores every nudge**; all
+those timers fire and the claim above elects the one that delivers. That is also
+what keeps the restore robust: no nudge is tied to a replica that may not come
+back.
+
+The one judgement boot has to make is about nudges that came due *while the
+process was down*, because their grace period is already over:
+
+| Restored nudge | Boot does |
+| --- | --- |
+| Due in the future | Re-arms it for the time it has left |
+| Overdue by ≤ `[nudges] max_overdue_secs` (default 15 min) | Arms it now — self-correction check and claim still run |
+| Overdue by more | Claims and **drops** it; `ever_async_nudges_stale_dropped_total` +1 |
+
+Firing every overdue nudge on boot is fine after a rolling deploy and terrible
+after an outage: a nudge about a message from three days ago is noise, not help,
+and a dozen of them arriving together is how a team decides the bot is a
+nuisance. The drop takes the same claim a delivery takes, so the row goes exactly
+once fleet-wide — and a nudge is never both dropped here and sent elsewhere.
+
 See [the private-nudge rule](./private-nudge.md) for why this is the single
 most important design decision in the product.
 
@@ -191,4 +216,5 @@ Each one increments `ever_async_actions_total{channel,kind}`.
 | Reference extraction | `crates/core/src/refs.rs` |
 | Nudge timer (per process) | `crates/core/src/scheduler.rs` |
 | Nudge delivery claim (fleet-wide) | `claim_pending_nudge` in `crates/core/src/storage.rs` + each backend |
+| Restore on boot + staleness cutoff | `Pipeline::start_background` in `crates/core/src/pipeline.rs`, called from `run_with_sso` in `crates/server/src/lib.rs` |
 | Rendering | `crates/core/src/action.rs` |

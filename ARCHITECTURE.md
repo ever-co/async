@@ -144,13 +144,26 @@ suggested text, so no server-side session exists to expire and a restart never
 orphans a live button. Pressing it posts the rewrite into the thread, always
 attributed to the author — the bot does not impersonate people.
 
-Pending nudges are **persisted**, and `Pipeline::start_background` restores them
-(and starts the scheduled digest loop). ⚠️ **The CLI does not call it today**, so
-in a shipped binary a restart drops the pending queue and scheduled digests do
-not fire — use `POST /api/v1/digest/send` from a cron job. That is an accepted
-trade-off: missing one nudge is strictly better than double-nudging. Whenever it
-is restored, firing is still guarded by the self-correction check, so a restored
-nudge that is no longer warranted is dropped rather than sent late.
+**Pending nudges survive a restart.** They are persisted, and
+`Pipeline::start_background` re-arms them at boot — called once from
+`ever_async_server::run_with_sso`, which `run` delegates to, so the serve path
+restores exactly once whether or not SSO is compiled in. A restored nudge still
+goes through the ordinary fire path, so the self-correction check and the claim
+both apply: one that is no longer warranted is dropped rather than sent late.
+
+**Not every overdue nudge is worth sending, and boot is where that is decided.**
+A nudge that came due while the process was down has no waiting left to do, so
+the naive restore fires it the moment storage answers. That is right after a
+30-second rolling deploy and wrong after a two-hour outage, where it means a pile
+of nudges arriving together about messages nobody is reading any more —
+the single most annoying thing a product premised on not being annoying can do.
+So `start_background` re-arms a nudge only if it is due in the future or overdue
+by no more than `[nudges] max_overdue_secs` (default 15 min ≈ 6× the default
+grace period, longer than any ordinary restart, far shorter than an outage).
+Anything staler is **claimed and dropped**: claimed rather than skipped, so the
+row is consumed once fleet-wide instead of being reconsidered on every boot
+forever, and `ever_async_nudges_stale_dropped_total` moves once — after an
+incident, that counter is the number of messages the downtime cost.
 
 **The nudge scheduler is per process, and that is fine.** `NudgeScheduler`
 (`crates/core/src/scheduler.rs`) is a `DashMap` of `tokio` timers with nothing in
@@ -179,8 +192,11 @@ would turn a delivery that timed out but actually landed into a second nudge
 hours later.
 
 🛑 The **digest loop** has had no such treatment: it is a plain per-process
-`tokio::time::interval`, so N replicas deliver N digests. Keep `[digest]`
-disabled while `replicas > 1`.
+`tokio::time::interval`, so N replicas deliver N digests. `start_background`
+starts it only when `[digest] enabled = true`, and the default is `false` — so
+wiring the restore into `serve` did not turn digests on for anyone. Keep
+`[digest]` disabled while `replicas > 1`, or drive
+`POST /api/v1/digest/send` from a single external cron.
 
 ## Sensitivity model
 

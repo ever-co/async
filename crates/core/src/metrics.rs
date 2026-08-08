@@ -17,6 +17,11 @@ pub mod names {
     /// grow with `replicas - 1` per nudge: it is the shape of the fan-out, not
     /// an error. Zero while `replicas = 1`.
     pub const NUDGES_CLAIM_LOST_TOTAL: &str = "ever_async_nudges_claim_lost_total";
+    /// Pending nudges dropped at startup for being overdue by more than
+    /// `[nudges] max_overdue_secs`. A restart inside the window moves this by
+    /// zero; a long outage moves it once per nudge it swallowed, which is the
+    /// only record that those messages were never answered.
+    pub const NUDGES_STALE_DROPPED_TOTAL: &str = "ever_async_nudges_stale_dropped_total";
     pub const REWRITES_ACCEPTED_TOTAL: &str = "ever_async_rewrites_accepted_total";
     pub const CONTEXT_CARDS_TOTAL: &str = "ever_async_context_cards_total";
     pub const CONNECTOR_CALLS_TOTAL: &str = "ever_async_connector_calls_total";
@@ -34,6 +39,9 @@ fn help_for(metric: &str) -> Option<&'static str> {
         names::NUDGES_CANCELLED_TOTAL => Some("Nudges dropped because the author self-corrected."),
         names::NUDGES_CLAIM_LOST_TOTAL => {
             Some("Nudge timers that fired after another replica had claimed the nudge.")
+        }
+        names::NUDGES_STALE_DROPPED_TOTAL => {
+            Some("Pending nudges dropped at startup for being overdue beyond the cutoff.")
         }
         names::REWRITES_ACCEPTED_TOTAL => Some("Suggested rewrites the author chose to post."),
         names::CONTEXT_CARDS_TOTAL => Some("Context cards attached to threads."),

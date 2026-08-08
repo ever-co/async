@@ -22,7 +22,7 @@ use tower_http::cors::{Any, CorsLayer};
 use tower_http::services::ServeDir;
 use tracing::{debug, warn};
 
-use ever_async_core::{AsyncError, AuthConfig, DigestConfig, Pipeline, Result, Role};
+use ever_async_core::{AsyncError, AuthConfig, DigestConfig, NudgeConfig, Pipeline, Result, Role};
 
 use crate::auth::Caller;
 
@@ -184,25 +184,55 @@ pub fn router_with_sso(
 
 /// Bind `bind` (e.g. `0.0.0.0:8100`) and serve until ctrl-c. `digest` is the
 /// configuration `POST /api/v1/digest/send` delivers with; `auth` decides
-/// whether callers need a credential at all.
+/// whether callers need a credential at all; `nudges` decides how much of the
+/// pending queue survives this restart.
+///
+/// Delegates to [`run_with_sso`], which is where the background work is
+/// started — so the two entry points cannot start it twice, and neither can
+/// forget to.
 pub async fn run(
     bind: &str,
     pipeline: Arc<Pipeline>,
     digest: DigestConfig,
     auth: AuthConfig,
+    nudges: NudgeConfig,
 ) -> Result<()> {
-    run_with_sso(bind, pipeline, digest, auth, None).await
+    run_with_sso(bind, pipeline, digest, auth, None, nudges).await
 }
 
 /// [`run`], with the browser SSO flow mounted when `sso` is `Some` — the entry
 /// point a binary that configured `[auth.providers.oauth]` calls.
+///
+/// **This is the one place the serve path starts background work.**
+/// [`Pipeline::start_background`] re-arms the nudges that were pending when
+/// this process (or its predecessor) stopped, and starts the digest loop if
+/// `[digest] enabled` is set. It is called here rather than in [`run`] because
+/// `run` delegates here: one call site, so a restart restores once, and a
+/// deployment using SSO does not silently lose its pending queue.
+///
+/// [`router_with_sso`] deliberately does **not** do it. A router is built by
+/// tests and by anything embedding the API; starting timers as a side effect of
+/// constructing one would arm the fleet's nudges in processes that never meant
+/// to serve.
 pub async fn run_with_sso(
     bind: &str,
     pipeline: Arc<Pipeline>,
     digest: DigestConfig,
     auth: AuthConfig,
     sso: Option<Arc<OAuthProvider>>,
+    nudges: NudgeConfig,
 ) -> Result<()> {
+    // Before the listener: the restore is a storage read plus, for anything too
+    // stale to send, one claim each. Doing it first means the first webhook of
+    // the new process cannot race a half-restored schedule.
+    let background = pipeline.start_background(digest.clone(), nudges).await;
+    tracing::info!(
+        restored = background.restored,
+        dropped_stale = background.dropped_stale,
+        digest_loop = background.digest.is_some(),
+        "background work started"
+    );
+
     let app = router_with_sso(pipeline, digest, auth, sso);
     let listener = tokio::net::TcpListener::bind(bind)
         .await
@@ -351,8 +381,10 @@ mod tests {
     use super::*;
     use axum::body::Body;
     use axum::http::Request;
+    use ever_async_core::metrics::names;
     use ever_async_core::{
-        chrono, ChannelPolicy, Charter, InboundEvent, MemoryStorage, PluginRegistry, UserRef,
+        chrono, ChannelPolicy, Charter, InboundEvent, MemoryStorage, PendingNudge, PluginRegistry,
+        Storage, UserRef, DEFAULT_TENANT,
     };
     use tower::ServiceExt;
 
@@ -705,6 +737,80 @@ mod tests {
             assert!(text.contains("pnpm"), "{path}: {text}");
             assert!(!text.contains("npm run build"), "{path}: {text}");
         }
+    }
+
+    /// **The serve path must restore the pending queue.** `start_background`
+    /// used to have zero call sites — it was written, tested, documented, and
+    /// never called — so every deploy silently dropped every pending nudge.
+    /// This asserts the wiring from the outside: start the real `run`, and
+    /// watch it act on a row that was already in storage.
+    ///
+    /// It uses the *stale* branch deliberately. That branch needs no channel
+    /// plugin and no timer to elapse, so a pass means exactly one thing: the
+    /// serve path read the table, judged the row, and consumed it.
+    ///
+    /// Port `0` lets the OS pick, which keeps the test off Windows' reserved
+    /// 8080-8579 range (where a bind fails with a *permissions* error).
+    #[tokio::test]
+    async fn the_serve_path_restores_the_pending_queue() {
+        let storage = Arc::new(MemoryStorage::new());
+        let pipeline = Pipeline::new(
+            Arc::new(PluginRegistry::new()),
+            Arc::clone(&storage) as Arc<dyn Storage>,
+            ChannelPolicy::default(),
+            Charter::default(),
+        );
+
+        // Three days overdue: past any sane cutoff, so the restore has to
+        // decide about it rather than just re-arming a timer.
+        let due_at = chrono::Utc::now() - chrono::Duration::days(3);
+        storage
+            .save_pending_nudge(
+                DEFAULT_TENANT,
+                &PendingNudge {
+                    tenant: DEFAULT_TENANT.into(),
+                    message_key: "slack:C1:1.1".into(),
+                    channel: "slack".into(),
+                    workspace: "T1".into(),
+                    conversation: "C1".into(),
+                    message_id: "1.1".into(),
+                    author_id: "U1".into(),
+                    text: "I finished the PR".into(),
+                    reasons: vec!["no link".into()],
+                    scheduled_at: due_at - chrono::Duration::seconds(150),
+                    due_at,
+                },
+            )
+            .await
+            .unwrap();
+
+        let server = tokio::spawn(run(
+            "127.0.0.1:0",
+            Arc::clone(&pipeline),
+            DigestConfig::default(),
+            test_auth(),
+            NudgeConfig::default(),
+        ));
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while pipeline
+            .metrics()
+            .get(names::NUDGES_STALE_DROPPED_TOTAL, &[])
+            == 0
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "serving never restored the pending queue (server finished early: {})",
+                server.is_finished()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        assert!(
+            storage.load_pending_nudges().await.unwrap().is_empty(),
+            "the restored row must be consumed, not left for the next boot"
+        );
+        server.abort();
     }
 
     /// A bind failure has to say what to do next. The Windows excluded-port

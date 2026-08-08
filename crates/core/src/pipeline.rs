@@ -31,7 +31,7 @@ use crate::action::{
 };
 use crate::charter::Charter;
 use crate::classify::{heuristic_classify, Verdict};
-use crate::config::DigestConfig;
+use crate::config::{DigestConfig, NudgeConfig};
 use crate::context::{ContextItem, ResolveQuery};
 use crate::digest::{render_digest, DigestCounters};
 use crate::error::{AsyncError, Result};
@@ -52,6 +52,27 @@ pub enum IngressReply {
     Ok,
     /// 200 with this body (Slack URL-verification echo, slash-command reply).
     Body(String),
+}
+
+/// What [`Pipeline::start_background`] actually did.
+///
+/// Returned rather than logged-and-forgotten so a caller — and the tests — can
+/// see which halves started. "The digest loop is off by default" is a claim
+/// worth being able to assert: it is per-process, so N replicas send N digests,
+/// and wiring the restore up must not switch it on as a side effect.
+#[derive(Debug)]
+pub struct Background {
+    /// Nudges re-armed on this process's scheduler.
+    pub restored: usize,
+    /// Nudges this process claimed and dropped for being too far overdue to be
+    /// worth sending. Counted fleet-wide by
+    /// [`names::NUDGES_STALE_DROPPED_TOTAL`]: the claim means the row — and the
+    /// count — goes exactly once however many replicas booted.
+    pub dropped_stale: usize,
+    /// The digest loop's task, `None` when `[digest] enabled = false` (the
+    /// default). Dropping it detaches the task, which keeps running; the handle
+    /// exists so a caller can abort it.
+    pub digest: Option<tokio::task::JoinHandle<()>>,
 }
 
 pub struct Pipeline {
@@ -142,7 +163,9 @@ impl Pipeline {
     }
 
     /// Restore nudges that were pending when the process last stopped, and
-    /// start the digest loop. Call once at startup.
+    /// start the digest loop. **Call once at startup** — `run_with_sso` in
+    /// `crates/server` is the single call site, and `run` reaches it by
+    /// delegation, so the serve path restores exactly once.
     ///
     /// [`Storage::load_pending_nudges`] is global, so **every replica restores
     /// every pending nudge** and arms its own timer for each. That fan-out is
@@ -152,28 +175,99 @@ impl Pipeline {
     /// N timers, one nudge. It also makes the restore robust — no nudge is tied
     /// to a replica that may not come back.
     ///
+    /// ## Overdue nudges are not all worth sending
+    ///
+    /// A nudge that fell due while the process was down has no timer left to
+    /// wait out, so the naive restore arms it with `Duration::ZERO` and it
+    /// fires the moment storage answers. For a restart that is right — the
+    /// nudge is seconds late and the conversation has not moved. For the first
+    /// boot after an outage it is the worst thing this product can do: a batch
+    /// of hours-old nudges arriving together, every one of them about a message
+    /// nobody is looking at any more. Being ignorable is survivable; being
+    /// noisy is what gets a bot turned off.
+    ///
+    /// So a restored nudge is only armed when it is due in the future, or
+    /// overdue by no more than `[nudges] max_overdue_secs` (default 15 min —
+    /// see [`NudgeConfig`] for why that number). Anything staler is **claimed
+    /// and dropped**: claimed, not merely skipped, because leaving the row
+    /// behind would hand it to the next boot to reconsider forever, and because
+    /// the claim is what makes the drop happen once fleet-wide instead of once
+    /// per replica. The claim is the same one a delivery takes, so a nudge is
+    /// never both dropped here and sent somewhere else.
+    ///
     /// ⚠️ **The digest loop has had no such treatment.** It is a plain
-    /// per-process interval, so N replicas deliver N digests. Keep
-    /// `[digest] enabled = false` while `replicas > 1` until it gets its own
-    /// claim — see `spawn_digest_loop` below.
-    pub async fn start_background(self: &Arc<Self>, digest: DigestConfig) {
+    /// per-process interval, so N replicas deliver N digests. It starts only
+    /// when `[digest] enabled` is set, which defaults to `false`; keep it that
+    /// way while `replicas > 1` until the loop gets its own claim — see
+    /// `spawn_digest_loop` below.
+    pub async fn start_background(
+        self: &Arc<Self>,
+        digest: DigestConfig,
+        nudges: NudgeConfig,
+    ) -> Background {
+        let max_overdue = Duration::from_secs(nudges.max_overdue_secs);
+        let mut restored = 0usize;
+        let mut dropped_stale = 0usize;
+
         match self.storage.load_pending_nudges().await {
             Ok(pending) => {
                 if !pending.is_empty() {
                     info!(count = pending.len(), "restoring pending nudges");
                 }
                 for nudge in pending {
-                    let remaining = (nudge.due_at - Utc::now())
-                        .to_std()
-                        .unwrap_or(Duration::ZERO);
-                    Arc::clone(self).arm_nudge(nudge, remaining);
+                    let now = Utc::now();
+                    // `to_std` fails on a negative span and only on that, so
+                    // `Err` here *is* "still in its grace period" and `Ok(d)`
+                    // is "came due `d` ago".
+                    match (now - nudge.due_at).to_std() {
+                        Ok(overdue) if overdue > max_overdue => {
+                            if self.claim_nudge(&nudge.tenant, &nudge.message_key).await {
+                                dropped_stale += 1;
+                                self.metrics.incr(names::NUDGES_STALE_DROPPED_TOTAL);
+                                info!(
+                                    message = %nudge.message_key,
+                                    overdue_secs = overdue.as_secs(),
+                                    "pending nudge is too far overdue to be useful; dropped"
+                                );
+                            }
+                        }
+                        // Overdue, but recently enough that the conversation is
+                        // plausibly still live: fire as soon as the timer runs.
+                        Ok(_) => {
+                            restored += 1;
+                            Arc::clone(self).arm_nudge(nudge, Duration::ZERO);
+                        }
+                        // Not due yet — wait out whatever is left of the grace
+                        // period, exactly as the original timer would have.
+                        Err(_) => {
+                            let remaining = (nudge.due_at - now).to_std().unwrap_or(Duration::ZERO);
+                            restored += 1;
+                            Arc::clone(self).arm_nudge(nudge, remaining);
+                        }
+                    }
                 }
             }
             Err(e) => warn!(error = %e, "could not restore pending nudges"),
         }
 
-        if digest.enabled {
-            Arc::clone(self).spawn_digest_loop(digest);
+        if dropped_stale > 0 {
+            warn!(
+                count = dropped_stale,
+                max_overdue_secs = nudges.max_overdue_secs,
+                "dropped pending nudges that were overdue beyond the cutoff"
+            );
+        }
+
+        let digest = if digest.enabled {
+            Some(Arc::clone(self).spawn_digest_loop(digest))
+        } else {
+            None
+        };
+
+        Background {
+            restored,
+            dropped_stale,
+            digest,
         }
     }
 
@@ -871,7 +965,12 @@ impl Pipeline {
     /// scheduled loop delivers [`DEFAULT_TENANT`]'s counters. A SaaS digest is
     /// per-tenant and belongs to the tenant's own settings, not to this file;
     /// until those exist the loop stays honest about which tenant it counted.
-    fn spawn_digest_loop(self: Arc<Self>, config: DigestConfig) {
+    ///
+    /// The [`tokio::task::JoinHandle`] travels back out through
+    /// [`Background::digest`]: dropping it detaches the loop, which is what the
+    /// serve path wants, and holding it is what lets a test assert the loop was
+    /// never started at all.
+    fn spawn_digest_loop(self: Arc<Self>, config: DigestConfig) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
             let period = Duration::from_secs(config.interval_hours.max(1) * 3600);
             let mut ticker = tokio::time::interval(period);
@@ -884,7 +983,7 @@ impl Pipeline {
                     warn!(error = %e, "digest delivery failed");
                 }
             }
-        });
+        })
     }
 
     /// Compute and deliver one digest now, counting only `tenant`'s activity.
@@ -1219,6 +1318,26 @@ mod tests {
         }
     }
 
+    /// The same nudge, due `due_in` from now — negative for one that fell due
+    /// while the process was down. `scheduled_at` keeps its real distance from
+    /// `due_at`, so the self-correction window a restored nudge is judged
+    /// against is the one it actually had.
+    fn pending_nudge_due_in(due_in: chrono::Duration) -> PendingNudge {
+        let due_at = Utc::now() + due_in;
+        PendingNudge {
+            due_at,
+            scheduled_at: due_at - chrono::Duration::seconds(150),
+            ..pending_nudge()
+        }
+    }
+
+    /// The `[nudges]` config with one cutoff spelled out.
+    fn cutoff(secs: u64) -> NudgeConfig {
+        NudgeConfig {
+            max_overdue_secs: secs,
+        }
+    }
+
     /// Every fire path ends in exactly one of three counters, so their sum is a
     /// complete progress signal.
     fn decisions(p: &Pipeline) -> u64 {
@@ -1397,5 +1516,277 @@ mod tests {
             1
         );
         assert_eq!(p.metrics().get(names::NUDGES_CLAIM_LOST_TOTAL, &[]), 0);
+    }
+
+    // ── Surviving a restart ──────────────────────────────────────────────
+    //
+    // `start_background` is what makes a persisted nudge mean anything: until
+    // it is called, the rows are written and never read back. These tests cover
+    // the three shapes a restored nudge can have — not due yet, late but still
+    // relevant, and too old to be anything but noise — plus the two properties
+    // wiring it up must not break: the digest stays off unless asked for, and
+    // the claim still elects one deliverer when every replica restores the
+    // same nudge.
+
+    /// A nudge whose grace period is still running is re-armed for the time it
+    /// has left, not fired on the spot. The row stays, because this process may
+    /// not be the one that ends up delivering it.
+    #[tokio::test]
+    async fn a_nudge_due_in_the_future_is_rearmed_on_boot() {
+        let storage: Arc<dyn Storage> = Arc::new(MemoryStorage::new());
+        let ephemerals = Arc::new(AtomicUsize::new(0));
+        let p = replica(&storage, &ephemerals);
+
+        let pending = pending_nudge_due_in(chrono::Duration::seconds(3600));
+        storage
+            .save_pending_nudge(DEFAULT_TENANT, &pending)
+            .await
+            .unwrap();
+
+        let bg = p
+            .start_background(DigestConfig::default(), cutoff(900))
+            .await;
+
+        assert_eq!(bg.restored, 1, "a nudge still in its grace period is armed");
+        assert_eq!(bg.dropped_stale, 0);
+
+        // A negative assertion needs the timer to have had its chance. Without
+        // this wait the test passes for the wrong reason: nothing has run yet,
+        // so a nudge armed with `Duration::ZERO` — the bug — looks identical to
+        // one armed for an hour.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        assert_eq!(
+            p.scheduler.pending_count(),
+            1,
+            "the restored nudge must hold a live timer, not have been consumed"
+        );
+        assert_eq!(
+            ephemerals.load(Ordering::SeqCst),
+            0,
+            "it is not due for an hour; nothing may be sent yet"
+        );
+        assert_eq!(decisions(&p), 0);
+        assert_eq!(
+            storage.load_pending_nudges().await.unwrap().len(),
+            1,
+            "the row survives until someone claims it"
+        );
+    }
+
+    /// A nudge that came due during a short restart is still worth sending: the
+    /// message is minutes old and the thread is still live. It fires as soon as
+    /// the schedule is back, through the ordinary self-correction + claim path.
+    #[tokio::test]
+    async fn a_nudge_overdue_within_the_cutoff_still_fires() {
+        let storage: Arc<dyn Storage> = Arc::new(MemoryStorage::new());
+        let ephemerals = Arc::new(AtomicUsize::new(0));
+        let p = replica(&storage, &ephemerals);
+
+        // A minute late — the shape of any rolling deploy.
+        let pending = pending_nudge_due_in(-chrono::Duration::seconds(60));
+        storage
+            .save_pending_nudge(DEFAULT_TENANT, &pending)
+            .await
+            .unwrap();
+
+        let bg = p
+            .start_background(DigestConfig::default(), cutoff(900))
+            .await;
+        assert_eq!(bg.restored, 1);
+        assert_eq!(bg.dropped_stale, 0);
+        settle(&[&p], 1).await;
+
+        assert_eq!(
+            ephemerals.load(Ordering::SeqCst),
+            1,
+            "a nudge one minute late is still a useful nudge"
+        );
+        assert_eq!(
+            p.metrics()
+                .get(names::NUDGES_TOTAL, &[("channel", "slack")]),
+            1
+        );
+        assert_eq!(
+            p.metrics().get(names::NUDGES_STALE_DROPPED_TOTAL, &[]),
+            0,
+            "nothing here is stale"
+        );
+        assert!(storage.load_pending_nudges().await.unwrap().is_empty());
+    }
+
+    /// **The failure this guard exists for.** Three days after the fact, a
+    /// nudge is not help — it is a bot bringing up something everyone has
+    /// forgotten. It must be dropped, and the row must be *consumed* so it is
+    /// not reconsidered on every subsequent boot forever.
+    #[tokio::test]
+    async fn a_nudge_overdue_beyond_the_cutoff_is_dropped_and_its_row_consumed() {
+        let storage: Arc<dyn Storage> = Arc::new(MemoryStorage::new());
+        let ephemerals = Arc::new(AtomicUsize::new(0));
+        let p = replica(&storage, &ephemerals);
+
+        let pending = pending_nudge_due_in(-chrono::Duration::days(3));
+        storage
+            .save_pending_nudge(DEFAULT_TENANT, &pending)
+            .await
+            .unwrap();
+
+        let bg = p
+            .start_background(DigestConfig::default(), cutoff(900))
+            .await;
+
+        assert_eq!(bg.dropped_stale, 1);
+        assert_eq!(bg.restored, 0);
+        assert_eq!(
+            p.scheduler.pending_count(),
+            0,
+            "a dropped nudge must not leave a timer behind"
+        );
+        assert_eq!(
+            p.metrics().get(names::NUDGES_STALE_DROPPED_TOTAL, &[]),
+            1,
+            "the drop has to be visible — a silent one is indistinguishable from a bug"
+        );
+        assert_eq!(ephemerals.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            p.metrics()
+                .get(names::NUDGES_TOTAL, &[("channel", "slack")]),
+            0
+        );
+        assert!(
+            storage.load_pending_nudges().await.unwrap().is_empty(),
+            "the row is consumed through the claim, not left to rot in the table"
+        );
+
+        // And it stays gone: the next boot has nothing to reconsider, so the
+        // counter cannot climb once per restart for one dead nudge.
+        let again = p
+            .start_background(DigestConfig::default(), cutoff(900))
+            .await;
+        assert_eq!(again.dropped_stale, 0);
+        assert_eq!(p.metrics().get(names::NUDGES_STALE_DROPPED_TOTAL, &[]), 1);
+    }
+
+    /// Restoring nudges must not switch the digest on as a side effect. The
+    /// loop is still a plain per-process interval, so N replicas would deliver
+    /// N digests — it starts only when the operator asked for it.
+    #[tokio::test]
+    async fn the_digest_loop_starts_only_when_it_is_enabled() {
+        let storage: Arc<dyn Storage> = Arc::new(MemoryStorage::new());
+        let ephemerals = Arc::new(AtomicUsize::new(0));
+        let p = replica(&storage, &ephemerals);
+
+        assert!(
+            !DigestConfig::default().enabled,
+            "the shipped default has to stay off — the rest of this test assumes it"
+        );
+        let off = p
+            .start_background(DigestConfig::default(), cutoff(900))
+            .await;
+        assert!(
+            off.digest.is_none(),
+            "no digest loop may run with `[digest] enabled = false`"
+        );
+
+        let on = p
+            .start_background(
+                DigestConfig {
+                    enabled: true,
+                    ..DigestConfig::default()
+                },
+                cutoff(900),
+            )
+            .await;
+        let handle = on
+            .digest
+            .expect("`[digest] enabled = true` must actually start the loop");
+        handle.abort();
+    }
+
+    /// The claim has to keep working through the restore path, which is where
+    /// the fan-out is largest: every replica loads the same global set at boot
+    /// and arms its own timer. Two pipelines, one shared storage, one nudge —
+    /// the author sees one ephemeral.
+    #[tokio::test]
+    async fn two_replicas_restoring_the_same_nudge_deliver_exactly_one() {
+        let storage: Arc<dyn Storage> = Arc::new(MemoryStorage::new());
+        let ephemerals = Arc::new(AtomicUsize::new(0));
+        let a = replica(&storage, &ephemerals);
+        let b = replica(&storage, &ephemerals);
+
+        // Due shortly *after* boot, so both replicas certainly restore it
+        // before either timer fires — the race under test is the claim, not
+        // which process finished reading storage first.
+        let pending = pending_nudge_due_in(chrono::Duration::milliseconds(250));
+        storage
+            .save_pending_nudge(DEFAULT_TENANT, &pending)
+            .await
+            .unwrap();
+
+        let ba = a
+            .start_background(DigestConfig::default(), cutoff(900))
+            .await;
+        let bb = b
+            .start_background(DigestConfig::default(), cutoff(900))
+            .await;
+        assert_eq!(
+            (ba.restored, bb.restored),
+            (1, 1),
+            "both replicas must arm it — the fan-out is the design, the claim is the fix"
+        );
+
+        settle(&[&a, &b], 2).await;
+
+        assert_eq!(
+            ephemerals.load(Ordering::SeqCst),
+            1,
+            "a restart must not nudge the author once per replica"
+        );
+        assert_eq!(
+            total(&[&a, &b], names::NUDGES_TOTAL, &[("channel", "slack")]),
+            1
+        );
+        assert_eq!(total(&[&a, &b], names::NUDGES_CLAIM_LOST_TOTAL, &[]), 1);
+        assert!(storage.load_pending_nudges().await.unwrap().is_empty());
+    }
+
+    /// The drop is a fleet-wide event too. Whichever replica reaches the row
+    /// first consumes it through the same claim a delivery takes, so the
+    /// counter moves once however many pods booted — otherwise the metric would
+    /// read `replicas ×` the number of nudges actually lost.
+    #[tokio::test]
+    async fn a_stale_nudge_is_dropped_once_across_replicas() {
+        let storage: Arc<dyn Storage> = Arc::new(MemoryStorage::new());
+        let ephemerals = Arc::new(AtomicUsize::new(0));
+        let a = replica(&storage, &ephemerals);
+        let b = replica(&storage, &ephemerals);
+
+        storage
+            .save_pending_nudge(
+                DEFAULT_TENANT,
+                &pending_nudge_due_in(-chrono::Duration::days(3)),
+            )
+            .await
+            .unwrap();
+
+        let ba = a
+            .start_background(DigestConfig::default(), cutoff(900))
+            .await;
+        let bb = b
+            .start_background(DigestConfig::default(), cutoff(900))
+            .await;
+
+        assert_eq!(
+            ba.dropped_stale + bb.dropped_stale,
+            1,
+            "exactly one replica may consume the row"
+        );
+        assert_eq!(
+            total(&[&a, &b], names::NUDGES_STALE_DROPPED_TOTAL, &[]),
+            1,
+            "the counter moves once for the fleet, not once per replica"
+        );
+        assert_eq!(ephemerals.load(Ordering::SeqCst), 0);
+        assert!(storage.load_pending_nudges().await.unwrap().is_empty());
     }
 }

@@ -215,9 +215,9 @@ spec:
 
 With `driver = "postgres"` there is no volume to mount and no `Recreate` strategy
 needed. Nudges are safe above one replica — delivery is claimed in the database,
-not held in a process — but **sessions** (`local`/`oauth` auth) and the
-**digest loop** are still per-process, so read [Scaling later](#scaling-later)
-before raising `replicas`.
+not held in a process, and every pod restores the whole pending queue on start —
+but **sessions** (`local`/`oauth` auth) and the **digest loop** are still
+per-process, so read [Scaling later](#scaling-later) before raising `replicas`.
 
 **2. Config and secrets, separately.** The TOML in a `ConfigMap`, the values in
 a `Secret` — the `*_env` rule maps onto Kubernetes exactly:
@@ -400,10 +400,42 @@ two are not:
    stateless and unaffected.
 4. **The digest loop.** ⚠️ **Still open.** `spawn_digest_loop` is a plain
    per-process `tokio::time::interval`, so N replicas deliver N digests per
-   interval. Keep `[digest] enabled = false` while `replicas > 1`, or trigger
-   digests from a single external cron against `POST /api/v1/digest/send`.
+   interval. `everasync serve` starts it — but only when
+   `[digest] enabled = true`, and the default is `false`, so a scaled-out
+   deployment that never enabled it is unaffected. Keep it disabled while
+   `replicas > 1`, or trigger digests from a single external cron against
+   `POST /api/v1/digest/send`.
 
 So today, with `driver = "postgres"` (or `"orm"` on a Postgres URL): **more than
 one replica is safe for messages and nudges**, and blocked on sessions if you
 use the `local` or `oauth` auth providers, and on the digest if you have enabled
 it. With `driver = "sqlite"` it is still one replica, because the file is.
+
+## Restarts and the pending queue
+
+A nudge sits out its grace period on an in-process timer, so a restart in the
+middle of that window used to lose it: the row was persisted, and nothing read it
+back. `everasync serve` now re-arms the whole pending set at boot, and the
+delivery claim keeps that safe at any replica count — every replica restores
+every nudge, exactly one delivers.
+
+What boot has to judge is the nudges whose grace period expired while nothing was
+running. `[nudges] max_overdue_secs` (default **900**, 15 minutes) is the cutoff:
+anything more overdue than that is dropped rather than delivered, because a nudge
+about a message from hours ago is noise, and a batch of them arriving together
+the moment a pod comes back is worse than the restart was.
+
+```toml
+[nudges]
+max_overdue_secs = 900   # 0 = deliver nothing that fell due while stopped
+```
+
+Dropped nudges are consumed through the same claim a delivery uses — the row goes
+once fleet-wide, not once per replica — and counted:
+
+```promql
+increase(ever_async_nudges_stale_dropped_total[1d])
+```
+
+Zero after a rolling deploy. Non-zero after an incident, and then it is the
+count of messages that never got their nudge because of it.
