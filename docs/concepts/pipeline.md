@@ -134,11 +134,26 @@ author for. Counted in `ever_async_context_cards_total`.
 
 **Nothing resolved, and the message is low-context → a private nudge, later.**
 A `PendingNudge` is persisted and armed on an in-process timer for
-`[policy] nudge_delay_secs` (default 150). When it fires, storage is re-checked
-for an author follow-up; if the author said anything in the thread meanwhile,
-the nudge is dropped and `ever_async_nudges_cancelled_total` goes up. Otherwise
-the author — and nobody else — gets an ephemeral message with the reasons, an
-optional AI-suggested rewrite, and a **Post this** button.
+`[policy] nudge_delay_secs` (default 150). When it fires, two checks run, in this
+order:
+
+1. **Self-correction.** Storage is re-checked for an author follow-up; if the
+   author said anything in the thread meanwhile, the nudge is dropped and
+   `ever_async_nudges_cancelled_total` goes up.
+2. **The claim.** `claim_pending_nudge` deletes the row and reports whether *this*
+   process was the one that took it. Exactly one caller in the fleet is told yes.
+
+Only then does the author — and nobody else — get an ephemeral message with the
+reasons, an optional AI-suggested rewrite, and a **Post this** button.
+
+The order is deliberate. The timer map is per process, so with several replicas
+every one of them arms a timer for the same nudge and all of them fire; the claim
+is what makes that harmless. Taking it *last*, immediately before the send, keeps
+the irreversible step (the row is deleted and nothing re-creates it) as close as
+possible to the step it authorises — and keeps "the author already fixed it" a
+decision about the message rather than about who won a race. A lost claim is the
+ordinary multi-replica outcome, logged at `debug` and counted in
+`ever_async_nudges_claim_lost_total`.
 
 See [the private-nudge rule](./private-nudge.md) for why this is the single
 most important design decision in the product.
@@ -160,8 +175,9 @@ Each one increments `ever_async_actions_total{channel,kind}`.
 
 - **It never posts on the author's behalf.** The rewrite is a *suggestion*; the
   author presses the button. Auto-posting was cut from the MVP on purpose.
-- **It never nudges twice.** Dedup at ingress, a single scheduler slot per
-  message key, and cancel-on-follow-up all guard the same failure.
+- **It never nudges twice.** Four guards on the same failure: dedup at ingress, a
+  single scheduler slot per message key *within* a process, an atomic
+  `claim_pending_nudge` *across* processes, and cancel-on-follow-up.
 - **It never classifies bot traffic.** Including its own.
 - **It never blocks a webhook.** Slow work is always on a spawned task.
 
@@ -173,5 +189,6 @@ Each one increments `ever_async_actions_total{channel,kind}`.
 | Everything else | `crates/core/src/pipeline.rs` |
 | Heuristics | `crates/core/src/classify.rs` |
 | Reference extraction | `crates/core/src/refs.rs` |
-| Nudge timer | `crates/core/src/scheduler.rs` |
+| Nudge timer (per process) | `crates/core/src/scheduler.rs` |
+| Nudge delivery claim (fleet-wide) | `claim_pending_nudge` in `crates/core/src/storage.rs` + each backend |
 | Rendering | `crates/core/src/action.rs` |

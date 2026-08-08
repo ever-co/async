@@ -413,6 +413,82 @@ async fn pending_nudges_roundtrip_with_their_tenant() {
     assert_eq!(mine(s.load_pending_nudges().await.unwrap()), vec![g]);
 }
 
+/// **The gate that makes the nudge scheduler safe above one replica**, raced
+/// against the real engine.
+///
+/// The scheduler is a per-process `tokio` timer map, so N replicas arm N timers
+/// for the same nudge and all N fire — at boot every replica restores the same
+/// global pending set. Exactly one of them may be told it owns the delivery, or
+/// the author is nudged once per pod, which is the worst failure this product
+/// has.
+///
+/// On SQLite this proves nothing: one writer serializes the callers, so even a
+/// `SELECT` followed by a `DELETE` would usually pass. Here it is a genuine
+/// race, arranged the same way [`concurrent_claims_elect_exactly_one_winner`]
+/// arranges the ingress one — multi-threaded runtime, one warmed connection per
+/// racer, and a barrier so the first cannot commit before the last is
+/// scheduled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "needs EVERASYNC_TEST_PG_URL"]
+async fn concurrent_nudge_claims_elect_exactly_one_winner() {
+    let racers = u32::try_from(RACERS).expect("RACERS fits in a pool size");
+    let Some(s) = storage_with_pool(racers).await else {
+        return;
+    };
+    let s = Arc::new(s);
+    let tenant = scratch_tenant("nudge-claim");
+    let key = "slack:C1:1.1";
+    s.save_pending_nudge(&tenant, &nudge(&tenant, key))
+        .await
+        .unwrap();
+
+    // sqlx opens connections lazily; without warming the pool the first racers
+    // would win the race to a connection rather than the race to the row.
+    let warm: Vec<_> = (0..RACERS)
+        .map(|n| {
+            let s = Arc::clone(&s);
+            let tenant = tenant.clone();
+            tokio::spawn(async move { s.claim_event(&tenant, &format!("warm:{n}")).await })
+        })
+        .collect();
+    for w in warm {
+        w.await.unwrap().unwrap();
+    }
+
+    let gate = Arc::new(tokio::sync::Barrier::new(RACERS));
+    let mut tasks = Vec::with_capacity(RACERS);
+    for _ in 0..RACERS {
+        let s = Arc::clone(&s);
+        let gate = Arc::clone(&gate);
+        let tenant = tenant.clone();
+        tasks.push(tokio::spawn(async move {
+            gate.wait().await;
+            s.claim_pending_nudge(&tenant, key).await.unwrap()
+        }));
+    }
+    let mut winners = 0;
+    for t in tasks {
+        if t.await.unwrap() {
+            winners += 1;
+        }
+    }
+    assert_eq!(winners, 1, "exactly one replica may deliver a nudge");
+
+    // The claim consumed the row, so a later restore cannot re-arm it.
+    let still_there = s
+        .load_pending_nudges()
+        .await
+        .unwrap()
+        .into_iter()
+        .any(|n| n.tenant == tenant);
+    assert!(!still_there, "a claimed nudge must leave no row behind");
+
+    // The same platform id in another tenant is a different nudge, and it was
+    // never armed here — so nobody wins it.
+    let other = scratch_tenant("nudge-claim-other");
+    assert!(!s.claim_pending_nudge(&other, key).await.unwrap());
+}
+
 // ─── Tenancy tables ───────────────────────────────────────────────────────
 
 #[tokio::test]

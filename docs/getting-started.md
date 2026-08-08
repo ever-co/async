@@ -68,8 +68,8 @@ export SLACK_BOT_TOKEN=xoxb-...       # OAuth & Permissions → Bot User OAuth T
 
 :::tip Missing variables fail loudly
 If `everasync.toml` names a variable that is not set, startup fails with
-`environment variable 'SLACK_SIGNING_SECRET' is not set` — not with a server
-that quietly rejects every webhook.
+``config error: environment variable `SLACK_SIGNING_SECRET` is not set`` — not
+with a server that quietly rejects every webhook.
 :::
 
 ## 3. `everasync serve`

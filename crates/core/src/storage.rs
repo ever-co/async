@@ -127,9 +127,39 @@ pub trait Storage: Send + Sync {
 
     async fn save_pending_nudge(&self, tenant: &str, nudge: &PendingNudge) -> Result<()>;
     async fn delete_pending_nudge(&self, tenant: &str, message_key: &str) -> Result<()>;
+
+    /// **Claim the right to fire one pending nudge.** `true` for exactly one
+    /// caller anywhere in the fleet; `false` for every other caller, including a
+    /// second call from the same process.
+    ///
+    /// The claim *consumes* the row, so a winner has nothing left to delete and
+    /// a nudge that was already cancelled — a button press, `/async off`, a
+    /// follow-up — has no row for anyone to win. Losing is the ordinary
+    /// multi-replica outcome, not an error.
+    ///
+    /// This is [`Storage::claim_event`]'s gate moved from ingress to delivery,
+    /// and it is what makes the nudge scheduler safe above one replica. The
+    /// scheduler is an in-process `tokio` timer map with nothing in it that
+    /// crosses processes: N replicas arm N timers for the same nudge (every one
+    /// of them restores the same global set at boot) and all N fire. They are
+    /// *allowed* to, because this call elects the one that delivers.
+    ///
+    /// 🛑 **It must be a single atomic statement.** Read the row, decide, then
+    /// delete it, and two replicas both read "pending", both decide yes, and the
+    /// author is nudged twice by a product whose whole premise is not being
+    /// annoying — the same race the schema's `ON CONFLICT` gate exists to close
+    /// at ingress. Implementations therefore run one
+    /// `DELETE ... WHERE tenant = ? AND message_key = ?` (or an equivalent
+    /// conditional update) and let its affected-row count *be* the answer, so
+    /// the winner is picked by the database and not by this process.
+    async fn claim_pending_nudge(&self, tenant: &str, message_key: &str) -> Result<bool>;
+
     /// Every nudge still pending **across all tenants**, for restoring the
     /// schedule after a restart. Deliberately global: boot has no principal to
     /// scope by, and each [`PendingNudge`] carries the tenant it belongs to.
+    ///
+    /// Every replica restoring every nudge is safe *because of*
+    /// [`Storage::claim_pending_nudge`] — see that method.
     async fn load_pending_nudges(&self) -> Result<Vec<PendingNudge>>;
 
     async fn record_nudge(&self, tenant: &str, message_key: &str, author_id: &str) -> Result<()>;
@@ -311,6 +341,19 @@ impl Storage for MemoryStorage {
             .pending
             .remove(&(tenant.to_string(), message_key.to_string()));
         Ok(())
+    }
+
+    async fn claim_pending_nudge(&self, tenant: &str, message_key: &str) -> Result<bool> {
+        // `HashMap::remove` reports whether *this* call was the one that took
+        // the entry, under a lock held across the whole operation — the
+        // in-memory spelling of `DELETE ... ` returning its row count. Written
+        // this way rather than as `contains_key` + `remove` so no backend
+        // anywhere in the tree carries the read-then-write shape that races.
+        Ok(self
+            .lock()?
+            .pending
+            .remove(&(tenant.to_string(), message_key.to_string()))
+            .is_some())
     }
 
     async fn load_pending_nudges(&self) -> Result<Vec<PendingNudge>> {
@@ -851,6 +894,27 @@ mod sqlite {
             Ok(())
         }
 
+        async fn claim_pending_nudge(&self, tenant: &str, message_key: &str) -> Result<bool> {
+            // One statement; its affected-row count is the answer. At most one
+            // row can match — `(tenant, message_key)` is the primary key — so
+            // the count is 1 for the caller that took the row and 0 for
+            // everyone after it.
+            //
+            // SQLite has a single writer, so a `SELECT` followed by a `DELETE`
+            // would pass every test in this file and still race the moment the
+            // same code path runs on Postgres with two replicas. Keeping the
+            // one-statement shape here is what makes the SQLite tests evidence
+            // about the *contract* rather than about SQLite's lock.
+            let deleted = self
+                .lock()?
+                .execute(
+                    "DELETE FROM pending_nudges WHERE tenant = ?1 AND message_key = ?2",
+                    rusqlite::params![tenant, message_key],
+                )
+                .map_err(|e| AsyncError::Storage(e.to_string()))?;
+            Ok(deleted == 1)
+        }
+
         async fn load_pending_nudges(&self) -> Result<Vec<PendingNudge>> {
             let conn = self.lock()?;
             let mut stmt = conn
@@ -1167,6 +1231,96 @@ mod tests {
         assert_eq!(s.load_pending_nudges().await.unwrap(), vec![globex]);
     }
 
+    /// **The delivery gate.** Every replica arms a timer for the same nudge, so
+    /// exactly one of them may be told it owns the delivery.
+    async fn assert_only_one_caller_claims_a_nudge(s: &dyn Storage) {
+        let n = nudge(DEFAULT_TENANT, "slack:C1:1.1");
+        s.save_pending_nudge(DEFAULT_TENANT, &n).await.unwrap();
+
+        assert!(s
+            .claim_pending_nudge(DEFAULT_TENANT, "slack:C1:1.1")
+            .await
+            .unwrap());
+        assert!(
+            !s.claim_pending_nudge(DEFAULT_TENANT, "slack:C1:1.1")
+                .await
+                .unwrap(),
+            "a second claimant must lose, even in the same process"
+        );
+
+        // The claim consumed the row, so the winner has nothing left to delete
+        // and a restart will not re-arm a nudge that has already been sent.
+        assert!(s.load_pending_nudges().await.unwrap().is_empty());
+
+        // A nudge that was cancelled — button, `/async off`, follow-up — has no
+        // row, so every claimant loses and nobody nudges.
+        assert!(!s
+            .claim_pending_nudge(DEFAULT_TENANT, "slack:C1:never")
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test]
+    async fn memory_lets_only_one_caller_claim_a_nudge() {
+        assert_only_one_caller_claims_a_nudge(&MemoryStorage::new()).await;
+    }
+
+    /// The same platform message id in two tenants is two different nudges, so
+    /// one tenant's claim must not consume another tenant's row.
+    #[tokio::test]
+    async fn a_nudge_claim_is_scoped_to_its_tenant() {
+        let s = MemoryStorage::new();
+        s.save_pending_nudge("acme", &nudge("acme", "slack:C1:1.1"))
+            .await
+            .unwrap();
+        s.save_pending_nudge("globex", &nudge("globex", "slack:C1:1.1"))
+            .await
+            .unwrap();
+
+        assert!(s.claim_pending_nudge("acme", "slack:C1:1.1").await.unwrap());
+        assert!(s
+            .claim_pending_nudge("globex", "slack:C1:1.1")
+            .await
+            .unwrap());
+    }
+
+    /// **The gate under genuine concurrency.** A multi-threaded runtime and a
+    /// barrier, so the claimants are actually parallel rather than merely
+    /// interleaved: a `contains_key` followed by a `remove` would hand several
+    /// of them `true` here, which is a double nudge in production.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn concurrent_nudge_claims_elect_exactly_one_winner() {
+        const RACERS: usize = 32;
+
+        let s = std::sync::Arc::new(MemoryStorage::new());
+        s.save_pending_nudge("acme", &nudge("acme", "slack:C1:1.1"))
+            .await
+            .unwrap();
+
+        let gate = std::sync::Arc::new(tokio::sync::Barrier::new(RACERS));
+        let mut racers = Vec::with_capacity(RACERS);
+        for _ in 0..RACERS {
+            let s = std::sync::Arc::clone(&s);
+            let gate = std::sync::Arc::clone(&gate);
+            racers.push(tokio::spawn(async move {
+                gate.wait().await;
+                s.claim_pending_nudge("acme", "slack:C1:1.1").await
+            }));
+        }
+
+        let mut winners = 0;
+        for racer in racers {
+            if racer
+                .await
+                .expect("no racer should panic")
+                .expect("no claim should error")
+            {
+                winners += 1;
+            }
+        }
+        assert_eq!(winners, 1, "exactly one replica may deliver a nudge");
+    }
+
     #[tokio::test]
     async fn charter_override_roundtrips() {
         let s = MemoryStorage::new();
@@ -1388,6 +1542,15 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(s.load_pending_nudges().await.unwrap(), vec![globex]);
+        }
+
+        /// The same delivery gate, asserted against real SQL rather than a
+        /// `HashMap`, so the file backend cannot drift from the contract.
+        #[tokio::test]
+        async fn sqlite_lets_only_one_caller_claim_a_nudge() {
+            let db = TempDb::new("nudge-claim");
+            let s = SqliteStorage::open(&db.path()).unwrap();
+            assert_only_one_caller_claims_a_nudge(&s).await;
         }
 
         #[tokio::test]

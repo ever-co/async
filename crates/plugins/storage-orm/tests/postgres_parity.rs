@@ -289,6 +289,67 @@ async fn a_nudge_armed_by_one_backend_is_restored_by_the_other() {
     assert_eq!(mine(orm.load_pending_nudges().await.unwrap()), vec![b]);
 }
 
+/// **The delivery gate has to be one gate.** During a rolling restart a pod on
+/// the old backend and a pod on the new one both restore the same pending nudge
+/// and both arm a timer for it. If each backend had its own notion of "claimed"
+/// the author would be nudged twice — the exact failure the gate exists to
+/// prevent, reappearing precisely at the moment of the switch.
+///
+/// The two spell the claim differently on purpose — the hand-written backend
+/// uses `DELETE ... RETURNING`, the ORM uses the same `DELETE`'s affected-row
+/// count, because MySQL has no `RETURNING` — so that they agree is worth
+/// asserting rather than assuming.
+#[tokio::test]
+#[ignore = "needs EVERASYNC_TEST_PG_URL"]
+async fn the_two_backends_share_one_nudge_claim() {
+    let Some((orm, hand)) = both().await else {
+        return;
+    };
+
+    // Armed by the ORM pod, claimed by the hand-written one.
+    let first = scratch_tenant("claim-nudge-orm");
+    orm.save_pending_nudge(&first, &nudge(&first, "slack:C1:1.1"))
+        .await
+        .unwrap();
+    assert!(hand
+        .claim_pending_nudge(&first, "slack:C1:1.1")
+        .await
+        .unwrap());
+    assert!(
+        !orm.claim_pending_nudge(&first, "slack:C1:1.1")
+            .await
+            .unwrap(),
+        "the ORM pod must see the nudge the hand-written pod already took"
+    );
+
+    // And the other direction.
+    let second = scratch_tenant("claim-nudge-hand");
+    hand.save_pending_nudge(&second, &nudge(&second, "slack:C1:2.2"))
+        .await
+        .unwrap();
+    assert!(orm
+        .claim_pending_nudge(&second, "slack:C1:2.2")
+        .await
+        .unwrap());
+    assert!(
+        !hand
+            .claim_pending_nudge(&second, "slack:C1:2.2")
+            .await
+            .unwrap(),
+        "the hand-written pod must see the nudge the ORM pod already took"
+    );
+
+    // Both claims consumed their row, in both backends' view of the table.
+    for restored in [
+        orm.load_pending_nudges().await.unwrap(),
+        hand.load_pending_nudges().await.unwrap(),
+    ] {
+        assert!(!restored
+            .into_iter()
+            .any(|n| n.tenant == first || n.tenant == second));
+    }
+}
+
 // ─── Events, follow-ups and digest counters ───────────────────────────────
 
 /// The follow-up query decides whether a nudge fires at all, and the digest

@@ -1,6 +1,20 @@
 //! Delayed-nudge scheduler. A nudge waits `nudge_delay_secs` before firing so
 //! authors get the chance to add context on their own; a follow-up from the
 //! author cancels the pending nudge.
+//!
+//! ## This map is per process, and that is fine
+//!
+//! Nothing in here crosses a process boundary, so with N replicas the same
+//! nudge is armed N times and all N timers fire. **Timers are not the
+//! coordination mechanism — storage is.** Before sending, the fire path claims
+//! the nudge with [`crate::storage::Storage::claim_pending_nudge`], a single
+//! atomic statement that exactly one caller in the fleet wins; the losers do
+//! nothing. So the fan-out is harmless by construction, including the big one
+//! at boot where every replica restores every pending nudge.
+//!
+//! [`NudgeScheduler::cancel`] is local for the same reason: it disarms this
+//! process's timer only. The cancellation that travels is deleting the row —
+//! another replica's surviving timer then loses its claim and stays quiet.
 
 use dashmap::DashMap;
 use std::future::Future;

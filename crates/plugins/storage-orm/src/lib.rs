@@ -50,11 +50,17 @@
 //!
 //! `tests/storage.rs` runs the whole [`Storage`] contract against SQLite on
 //! every `cargo test`. That is not enough for SaaS: SQLite has a single writer,
-//! so the two properties a multi-replica deployment actually rests on — that
-//! [`OrmStorage::claim_event`] elects exactly one winner under parallelism, and
-//! that several replicas can migrate one database at the same instant — are
+//! so the three properties a multi-replica deployment actually rests on — that
+//! [`OrmStorage::claim_event`] elects exactly one winner at ingress, that
+//! [`OrmStorage::claim_pending_nudge`] elects exactly one winner at delivery,
+//! and that several replicas can migrate one database at the same instant — are
 //! trivially true there and genuinely raced on Postgres. The dialect branch in
 //! [`OrmStorage::counters_since`] is likewise unreachable without one.
+//!
+//! The two claims are the whole reason this backend can run more than once:
+//! neither may be a read-then-write. Against a real Postgres, the naive
+//! "look it up, then delete it" spelling of the nudge claim hands **every** one
+//! of 16 racing callers the win — sixteen copies of one private nudge.
 //!
 //! Those tests live in `tests/live_postgres.rs`, and `tests/postgres_parity.rs`
 //! runs this backend **beside** the hand-written `ever-async-storage-postgres`
@@ -624,6 +630,31 @@ impl Storage for OrmStorage {
             .await
             .map_err(db_error("delete pending nudge"))?;
         Ok(())
+    }
+
+    /// **The delivery gate**, and the second place in this crate that must
+    /// never become a read-then-write.
+    ///
+    /// One `DELETE ... WHERE tenant = ? AND message_key = ?`, whose
+    /// `rows_affected` *is* the answer: at most one row can match, because
+    /// `(tenant, message_key)` is the primary key, and the database decides who
+    /// removed it. Fetch the row, decide, then delete it — the obvious spelling
+    /// — is two statements, so two replicas whose in-process nudge timers fire
+    /// at the same instant would both read "pending" and both send, and the
+    /// author would get two copies of a private nudge. That is the same race
+    /// [`OrmStorage::claim_event`] closes at ingress, moved to delivery.
+    ///
+    /// `rows_affected` rather than `RETURNING` because this backend also serves
+    /// MySQL, which has no `DELETE ... RETURNING`. It is the same single
+    /// statement either way; only the spelling of "did I get it" differs.
+    async fn claim_pending_nudge(&self, tenant: &str, message_key: &str) -> Result<bool> {
+        let claimed = pending_nudges::Entity::delete_many()
+            .filter(pending_nudges::Column::Tenant.eq(tenant))
+            .filter(pending_nudges::Column::MessageKey.eq(message_key))
+            .exec(&self.db)
+            .await
+            .map_err(db_error("claim pending nudge"))?;
+        Ok(claimed.rows_affected == 1)
     }
 
     async fn load_pending_nudges(&self) -> Result<Vec<PendingNudge>> {

@@ -17,7 +17,7 @@ product behaves for everyone in the workspace:
 
 | A caller who can reach `/api/v1` can… | …by calling |
 | --- | --- |
-| **Silence the bot in a channel** — or make it loud enough that the team mutes it | `PUT /api/v1/policies/{channel}/{conversation}` with `enabled = false`, or `sensitivity = "high"` |
+| **Silence the bot in a channel** — or make it loud enough that the team mutes it | `PUT /api/v1/policies/{channel}/{conversation}` with a policy carrying `enabled: false`, or `sensitivity: "high"`. The body is a [whole policy object](./concepts/policy.md#the-rest-equivalent), never a partial one |
 | **Rewrite the team charter** — the rules every nudge quotes back to an author | `PUT /api/v1/charter` |
 | **Make the product message your team** — a real digest, delivered to real Slack DMs and every configured notify provider | `POST /api/v1/digest/send` |
 
@@ -328,11 +328,12 @@ The session store is a map in the server's own memory — for **both** the `loca
 and the `oauth` provider. **A restart logs everyone out, and a second replica
 does not see the first replica's sessions.**
 
-That is acceptable only because Ever Async runs one replica today: the nudge
-scheduler is an in-process timer map, so `replicas: 1` is already the documented
-deployment whatever storage backend you pick (see
-[Self-hosting → Scaling later](./self-hosting.md#scaling-later)). If you ever run
-two, use the `token` provider, which is stateless.
+🛑 **This is now the binding constraint on `replicas`.** It used to be shadowed by
+a bigger one — the nudge scheduler — but nudge delivery is claimed in the database
+now, so storage and nudges are both safe above one replica and sessions are not
+(see [Self-hosting → Scaling later](./self-hosting.md#scaling-later)). If you run
+more than one replica, use the `token` provider, which is stateless; `local` and
+`oauth` will hand a browser a session that only one pod recognises.
 :::
 
 Expired sessions are evicted the moment anyone presents one, and the whole store

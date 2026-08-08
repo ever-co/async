@@ -13,6 +13,10 @@ pub mod names {
     pub const EVENTS_DUPLICATE_TOTAL: &str = "ever_async_events_duplicate_total";
     pub const NUDGES_TOTAL: &str = "ever_async_nudges_total";
     pub const NUDGES_CANCELLED_TOTAL: &str = "ever_async_nudges_cancelled_total";
+    /// Nudge timers that fired and found the nudge already claimed. Expected to
+    /// grow with `replicas - 1` per nudge: it is the shape of the fan-out, not
+    /// an error. Zero while `replicas = 1`.
+    pub const NUDGES_CLAIM_LOST_TOTAL: &str = "ever_async_nudges_claim_lost_total";
     pub const REWRITES_ACCEPTED_TOTAL: &str = "ever_async_rewrites_accepted_total";
     pub const CONTEXT_CARDS_TOTAL: &str = "ever_async_context_cards_total";
     pub const CONNECTOR_CALLS_TOTAL: &str = "ever_async_connector_calls_total";
@@ -28,6 +32,9 @@ fn help_for(metric: &str) -> Option<&'static str> {
         names::EVENTS_DUPLICATE_TOTAL => Some("Webhook redeliveries suppressed by idempotency."),
         names::NUDGES_TOTAL => Some("Private nudges delivered."),
         names::NUDGES_CANCELLED_TOTAL => Some("Nudges dropped because the author self-corrected."),
+        names::NUDGES_CLAIM_LOST_TOTAL => {
+            Some("Nudge timers that fired after another replica had claimed the nudge.")
+        }
         names::REWRITES_ACCEPTED_TOTAL => Some("Suggested rewrites the author chose to post."),
         names::CONTEXT_CARDS_TOTAL => Some("Context cards attached to threads."),
         names::CONNECTOR_CALLS_TOTAL => Some("Connector resolutions, by connector and outcome."),

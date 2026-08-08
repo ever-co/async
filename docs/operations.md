@@ -53,6 +53,14 @@ outside the CORS layer — a scraper is not a browser.
 Every metric is a **counter**. Series are sorted, so scrapes and diffs are
 stable.
 
+:::note A fresh install scrapes empty
+Counters are created the first time something increments them, so a server that
+has not seen a webhook yet answers `200` with an **empty body**. That is a valid
+Prometheus scrape, not a broken endpoint — check the status code and the
+`content-type`, not the length. Post one message in a watched channel and
+`ever_async_events_total` appears.
+:::
+
 ### The full counter list
 
 | Counter | Labels | Meaning |
@@ -61,6 +69,7 @@ stable.
 | `ever_async_events_duplicate_total` | `channel` | Webhook redeliveries suppressed by idempotency |
 | `ever_async_nudges_total` | `channel` | Private nudges delivered |
 | `ever_async_nudges_cancelled_total` | — | Nudges dropped because the author self-corrected |
+| `ever_async_nudges_claim_lost_total` | — | Nudge timers that fired after another replica had claimed the nudge. ~0 at one replica; grows with `replicas - 1` per nudge above that |
 | `ever_async_rewrites_accepted_total` | `channel` | Suggested rewrites the author chose to post |
 | `ever_async_context_cards_total` | `channel` | Context cards attached to threads |
 | `ever_async_connector_calls_total` | `connector`, `outcome` | Connector resolutions. `outcome` ∈ `ok` · `error` · `timeout` |
@@ -222,6 +231,13 @@ not called by the CLI today. In practice that means:
 - **Pending nudges do not survive a restart.** They are persisted, but nothing
   re-arms their timers on boot. A restart drops them — an accepted trade-off,
   since missing one nudge is strictly better than double-nudging.
+
+The restore half of `start_background` is now **safe** to call with any number of
+replicas: every replica restores every pending nudge, and
+`claim_pending_nudge` elects the single one that delivers. The digest half is
+not — it is a plain per-process interval, so N replicas would deliver N digests.
+Wiring the call up is therefore a decision about the digest, not about the
+nudges.
 :::
 
 ## `everasync doctor`

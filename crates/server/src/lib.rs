@@ -206,12 +206,66 @@ pub async fn run_with_sso(
     let app = router_with_sso(pipeline, digest, auth, sso);
     let listener = tokio::net::TcpListener::bind(bind)
         .await
-        .map_err(|e| AsyncError::Http(format!("bind {bind}: {e}")))?;
+        .map_err(|e| AsyncError::Http(format!("bind {bind}: {e}{}", bind_hint(bind, &e))))?;
     tracing::info!(%bind, "ever-async server listening");
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await
         .map_err(|e| AsyncError::Http(format!("serve: {e}")))
+}
+
+/// The sentence that turns a bind failure into something an operator can act
+/// on, appended to the OS message.
+///
+/// Every one of these has been mistaken for something else in the field. The
+/// Windows case is the worst: an excluded port range answers with a
+/// *permissions* error rather than "address in use", so it reads as a firewall
+/// or an antivirus problem, and the default `:8100` sits inside the range
+/// Hyper-V/WinNAT reserves by default. Returns `""` when there is nothing
+/// useful to add — a hint that is wrong is worse than none.
+fn bind_hint(bind: &str, err: &std::io::Error) -> String {
+    use std::io::ErrorKind;
+
+    let port = bind
+        .rsplit_once(':')
+        .and_then(|(_, p)| p.parse::<u16>().ok());
+
+    match err.kind() {
+        ErrorKind::PermissionDenied => {
+            if cfg!(windows) {
+                format!(
+                    " — Windows refuses this port to non-elevated processes, which usually means \
+                     it sits inside a reserved (excluded) port range; {} List them with \
+                     `netsh interface ipv4 show excludedportrange protocol=tcp` and set \
+                     `[server] bind` to a port outside every range shown.",
+                    match port {
+                        // The documented default, and the one that bites.
+                        Some(8100) =>
+                            "8100 is inside the 8080-8579 range Hyper-V/WinNAT commonly \
+                                       reserves.",
+                        _ => "the ranges are assigned dynamically, so they differ per machine.",
+                    }
+                )
+            } else if port.is_some_and(|p| p < 1024) {
+                " — ports below 1024 need root or CAP_NET_BIND_SERVICE. Bind a high port and let \
+                 your reverse proxy publish 80/443, which is the documented deployment anyway."
+                    .to_string()
+            } else {
+                String::new()
+            }
+        }
+        ErrorKind::AddrInUse => {
+            " — something is already listening there. Stop it, or set `[server] bind` to a free \
+             port."
+                .to_string()
+        }
+        ErrorKind::AddrNotAvailable => {
+            " — that address does not belong to this host. Use `0.0.0.0` to listen on every \
+             interface, or `127.0.0.1` for loopback only."
+                .to_string()
+        }
+        _ => String::new(),
+    }
 }
 
 /// Resolves on ctrl-c. If the signal handler cannot be installed the
@@ -245,9 +299,27 @@ async fn metrics(State(state): State<AppState>, caller: Caller) -> Response {
         .into_response()
 }
 
-async fn dashboard_missing() -> &'static str {
-    "Ever Async dashboard is not built — run `npm run build` in packages/apps/dashboard, \
-     or see https://github.com/ever-co/ever-async#dashboard."
+/// The fallback when `packages/apps/dashboard/dist` is not there.
+///
+/// **404, not 200.** This handler catches every unrouted path, so a 200 would
+/// make a mistyped API path (`/api/v1/statuss`) answer "success" with a body
+/// about the dashboard — and would tell a probe pointed at `/` that a server
+/// with no dashboard is fine. The explanatory body is the point; the status
+/// code has to stay honest.
+///
+/// The build command is **pnpm**: this is a pnpm workspace (`pnpm-workspace.yaml`,
+/// `packageManager: pnpm`), so `npm` in the package directory installs a second,
+/// unlinked dependency tree instead of building.
+async fn dashboard_missing() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        "Ever Async dashboard is not built — run `pnpm install && pnpm --filter \
+         @ever-async/dashboard build` from the repository root, which writes \
+         packages/apps/dashboard/dist next to this server's working directory. \
+         The API is unaffected: /healthz, /api/v1 and /ingress all work without it. \
+         See https://docs-async.ever.co/self-hosting#the-dashboard.",
+    )
+        .into_response()
 }
 
 /// Map a core error onto a status code without echoing internals: callers
@@ -393,6 +465,60 @@ mod tests {
             .unwrap();
         let got: ChannelPolicy = serde_json::from_slice(&body).unwrap();
         assert_eq!(got, policy);
+    }
+
+    /// The test above always sends a complete body because it serializes a
+    /// Rust struct. A human sends what the docs showed them — `{"enabled":
+    /// false}` to silence a channel — and used to get `missing field
+    /// 'nudge_delay_secs'`, then `missing field 'min_confidence'`, one round
+    /// trip at a time, with `GET` answering `null` so there was nothing to
+    /// copy. One refusal must carry the whole shape.
+    #[tokio::test]
+    async fn a_partial_policy_is_refused_with_the_whole_shape() {
+        let res = test_router()
+            .oneshot(
+                Request::put("/api/v1/policies/slack/C123")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"enabled":false}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(res.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+
+        // The example has to be a policy the server would actually accept —
+        // otherwise the "edit this and send it back" advice is a dead end.
+        let example: ChannelPolicy = serde_json::from_value(json["example"].clone())
+            .expect("example must be a valid policy");
+        assert_eq!(example, ChannelPolicy::default());
+
+        // …and it has to read like something a human would type. Routing the
+        // f32 through `serde_json::Value` widens it to f64 and prints 0.7 as
+        // 0.699999988079071, which looks like a bug in the example itself.
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        assert!(
+            text.contains("\"min_confidence\":0.7"),
+            "min_confidence must not be printed widened: {text}"
+        );
+
+        // And every required field has to be named, not just the first one
+        // serde tripped over.
+        for field in [
+            "enabled",
+            "sensitivity",
+            "nudge_delay_secs",
+            "min_confidence",
+        ] {
+            assert!(
+                json["example"].get(field).is_some(),
+                "`{field}` must appear in the example shape"
+            );
+        }
     }
 
     #[tokio::test]
@@ -546,5 +672,78 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::ACCEPTED);
+    }
+
+    /// With no built dashboard the fallback catches **every** unrouted path,
+    /// so it must not answer 200: a mistyped API path would report success
+    /// with a body about the dashboard, and a probe on `/` would call a
+    /// server with no dashboard healthy. The explanatory body stays.
+    ///
+    /// Skipped when a `dist` happens to exist in the working directory, where
+    /// `ServeDir` is mounted instead and this handler is not in the router.
+    #[tokio::test]
+    async fn unrouted_paths_are_404_with_the_build_instructions() {
+        if FsPath::new(DASHBOARD_DIST).is_dir() {
+            return;
+        }
+        for path in ["/", "/api/v1/statuss", "/nope"] {
+            let res = test_router()
+                .oneshot(Request::get(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                res.status(),
+                StatusCode::NOT_FOUND,
+                "{path} must not report success"
+            );
+            let body = axum::body::to_bytes(res.into_body(), 64 * 1024)
+                .await
+                .unwrap();
+            let text = String::from_utf8(body.to_vec()).unwrap();
+            // This is a pnpm workspace; `npm` in the package directory builds
+            // nothing and installs a second dependency tree.
+            assert!(text.contains("pnpm"), "{path}: {text}");
+            assert!(!text.contains("npm run build"), "{path}: {text}");
+        }
+    }
+
+    /// A bind failure has to say what to do next. The Windows excluded-port
+    /// range is the case that costs people an afternoon: it answers with a
+    /// *permissions* error, not "address in use", so it reads as a firewall
+    /// problem — and the default port 8100 sits inside the range WinNAT
+    /// reserves out of the box.
+    #[test]
+    fn a_refused_bind_says_what_to_do_next() {
+        use std::io::{Error, ErrorKind};
+
+        let denied = bind_hint("0.0.0.0:8100", &Error::from(ErrorKind::PermissionDenied));
+        if cfg!(windows) {
+            assert!(denied.contains("excludedportrange"), "{denied}");
+            assert!(denied.contains("8080-8579"), "{denied}");
+        }
+
+        let taken = bind_hint("0.0.0.0:8100", &Error::from(ErrorKind::AddrInUse));
+        assert!(taken.contains("already listening"), "{taken}");
+
+        let wrong_host = bind_hint("10.9.9.9:8100", &Error::from(ErrorKind::AddrNotAvailable));
+        assert!(
+            wrong_host.contains("does not belong to this host"),
+            "{wrong_host}"
+        );
+
+        // No guess is better than a wrong one.
+        assert!(bind_hint("0.0.0.0:8100", &Error::from(ErrorKind::Other)).is_empty());
+    }
+
+    /// On Unix the same `PermissionDenied` means a privileged port, and the
+    /// advice is the opposite of the Windows one — so it keys off the port.
+    #[cfg(unix)]
+    #[test]
+    fn a_privileged_port_is_named_as_such() {
+        use std::io::{Error, ErrorKind};
+
+        let low = bind_hint("0.0.0.0:80", &Error::from(ErrorKind::PermissionDenied));
+        assert!(low.contains("CAP_NET_BIND_SERVICE"), "{low}");
+        assert!(bind_hint("0.0.0.0:8100", &Error::from(ErrorKind::PermissionDenied)).is_empty());
     }
 }

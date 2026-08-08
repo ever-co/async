@@ -143,6 +143,19 @@ impl Pipeline {
 
     /// Restore nudges that were pending when the process last stopped, and
     /// start the digest loop. Call once at startup.
+    ///
+    /// [`Storage::load_pending_nudges`] is global, so **every replica restores
+    /// every pending nudge** and arms its own timer for each. That fan-out is
+    /// deliberate: timers are per process and cannot elect anything, so instead
+    /// of trying to shard them, all of them are allowed to fire and
+    /// [`Storage::claim_pending_nudge`] elects the single one that delivers.
+    /// N timers, one nudge. It also makes the restore robust — no nudge is tied
+    /// to a replica that may not come back.
+    ///
+    /// ⚠️ **The digest loop has had no such treatment.** It is a plain
+    /// per-process interval, so N replicas deliver N digests. Keep
+    /// `[digest] enabled = false` while `replicas > 1` until it gets its own
+    /// claim — see `spawn_digest_loop` below.
     pub async fn start_background(self: &Arc<Self>, digest: DigestConfig) {
         match self.storage.load_pending_nudges().await {
             Ok(pending) => {
@@ -388,19 +401,67 @@ impl Pipeline {
                 due_at: now + chrono::Duration::seconds(policy.nudge_delay_secs as i64),
             };
             if let Err(e) = self.storage.save_pending_nudge(&tenant, &pending).await {
-                warn!(error = %e, "could not persist pending nudge; scheduling in memory only");
+                // Not "scheduling in memory only" any more: delivery goes
+                // through a claim on this row, so a nudge that truly never
+                // landed cannot be claimed and will not be sent. Failing closed
+                // is the point — sending unclaimed is the double-nudge this
+                // gate exists to prevent.
+                warn!(
+                    error = %e,
+                    "could not persist pending nudge; it will only be delivered if the write \
+                     actually landed"
+                );
             }
+            // Armed either way. A write that returns an error may still have
+            // committed — a timeout on the ack is the ordinary case — and then
+            // the row is there and this timer's claim succeeds. If it really did
+            // not land, the claim finds nothing and the nudge is dropped.
             self.arm_nudge(pending, Duration::from_secs(policy.nudge_delay_secs));
         }
         Ok(())
     }
 
-    /// Arm the delayed nudge: wait, re-check for self-correction, then send
-    /// the private ephemeral with its one-click buttons.
+    /// Arm the delayed nudge: wait, re-check for self-correction, claim the
+    /// right to deliver, then send the private ephemeral with its one-click
+    /// buttons.
     ///
     /// The tenant comes off the [`PendingNudge`] rather than an argument, so a
     /// nudge restored from disk at boot — where there is no request and no
     /// principal — still reads and writes in the tenant it was scheduled in.
+    ///
+    /// ## Why the self-correction check runs *before* the claim
+    ///
+    /// Both orders deliver exactly one nudge, so the choice is about what
+    /// happens when something goes wrong in between.
+    ///
+    /// 1. **The claim is irreversible** — it deletes the row, and nothing
+    ///    re-creates it. Taking it last means the gap between "this nudge is
+    ///    still warranted" and "it has been sent" is a single `act` call. Claim
+    ///    first and that gap grows to include a storage round-trip: a replica
+    ///    that dies in it has consumed the nudge and no other replica can
+    ///    deliver it, even though every other replica is holding a live timer
+    ///    for it.
+    /// 2. **Self-correction is a property of the message, not of the race.**
+    ///    The follow-up check is a pure read that returns the same answer on
+    ///    every replica, so running it everywhere costs one query and keeps
+    ///    "the author already fixed it" a decision about the author rather than
+    ///    about who won. Claiming first would mean the losers never evaluate it
+    ///    at all — fine today, and quietly wrong the first time that branch
+    ///    grows a side effect.
+    ///
+    /// The cost is one extra follow-up query per replica per nudge, which at
+    /// this scale is noise; the drop path still claims, so the row is deleted
+    /// once and `NUDGES_CANCELLED_TOTAL` counts once fleet-wide rather than
+    /// once per replica.
+    ///
+    /// ## Delivery is at-most-once, deliberately
+    ///
+    /// The claim is taken before `act`, so a nudge whose delivery *fails* is
+    /// gone: the row is consumed and no restart will retry it. That is the
+    /// intended trade. The alternative — put the row back on failure — turns a
+    /// delivery that timed out but actually landed into a second nudge hours
+    /// later, and double-nudging is the worst failure this product has. Missing
+    /// one nudge is a bad minute; nudging twice is why someone turns it off.
     fn arm_nudge(self: Arc<Self>, pending: PendingNudge, delay: Duration) {
         let key = pending.message_key.clone();
         // Scheduler keys are process-global, so they carry the tenant too: two
@@ -423,9 +484,13 @@ impl Pipeline {
                 .await
             {
                 Ok(true) => {
-                    debug!(message = %key, "author self-corrected; nudge dropped");
-                    this.metrics.incr(names::NUDGES_CANCELLED_TOTAL);
-                    let _ = this.storage.delete_pending_nudge(&tenant, &key).await;
+                    // The claim doubles as the delete here, so the row goes
+                    // once and the counter moves once however many replicas
+                    // reached the same verdict.
+                    if this.claim_nudge(&tenant, &key).await {
+                        debug!(message = %key, "author self-corrected; nudge dropped");
+                        this.metrics.incr(names::NUDGES_CANCELLED_TOTAL);
+                    }
                     return;
                 }
                 Ok(false) => {}
@@ -433,6 +498,13 @@ impl Pipeline {
                     warn!(error = %e, "follow-up check failed; dropping nudge");
                     return;
                 }
+            }
+
+            // Still warranted. Claim it: from here exactly one process in the
+            // fleet is sending this nudge, and everyone else has already
+            // returned above.
+            if !this.claim_nudge(&tenant, &key).await {
+                return;
             }
 
             let charter = this.charter(&tenant).await;
@@ -472,10 +544,52 @@ impl Pipeline {
             {
                 warn!(error = %e, "nudge bookkeeping failed");
             }
-            let _ = this.storage.delete_pending_nudge(&tenant, &key).await;
+            // No delete here: the claim above already consumed the row.
         });
     }
 
+    /// Win the right to act on one pending nudge — or discover that another
+    /// replica already has it.
+    ///
+    /// A lost claim is the ordinary shape of a multi-replica deployment, not a
+    /// fault: N timers fire, N-1 of them find the row gone. It is logged at
+    /// `debug` and counted, and nothing else happens — an operator reading
+    /// `WARN` should never see the normal case.
+    ///
+    /// A claim that could not be *decided* — storage unreachable — is treated
+    /// as lost. Sending anyway would mean sending without knowing whether
+    /// someone else already did, and the whole point of the claim is to never
+    /// be in that position.
+    async fn claim_nudge(&self, tenant: &str, message_key: &str) -> bool {
+        match self.storage.claim_pending_nudge(tenant, message_key).await {
+            Ok(true) => true,
+            Ok(false) => {
+                debug!(
+                    message = %message_key,
+                    "pending nudge already claimed elsewhere; nothing to do"
+                );
+                self.metrics.incr(names::NUDGES_CLAIM_LOST_TOTAL);
+                false
+            }
+            Err(e) => {
+                warn!(error = %e, "could not claim pending nudge; not sending");
+                false
+            }
+        }
+    }
+
+    /// Cancel a pending nudge: disarm *this* process's timer, and delete the
+    /// row that lets any process deliver it.
+    ///
+    /// Deleting the row is the part that travels. Another replica's timer for
+    /// the same nudge is unreachable from here and will still fire — it fires
+    /// into [`Storage::claim_pending_nudge`], finds nothing, and does nothing.
+    ///
+    /// Before the claim existed this was the second double-nudge path, and the
+    /// nastier one: a **button press** or **`/async off`** leaves no author
+    /// follow-up behind, so the surviving replica's self-correction re-check
+    /// answered "still warranted" and it nudged someone who had just asked it
+    /// to stop.
     async fn cancel_nudge(&self, tenant: &str, message_key: &str) {
         self.scheduler.cancel(&format!("{tenant}/{message_key}"));
         if let Err(e) = self.storage.delete_pending_nudge(tenant, message_key).await {
@@ -818,9 +932,11 @@ impl Pipeline {
 mod tests {
     use super::*;
     use crate::event::UserRef;
+    use crate::plugin::{ChannelPlugin, PluginInfo, PluginKind};
     use crate::registry::PluginRegistry;
     use crate::storage::MemoryStorage;
     use crate::tenant::WorkspaceBinding;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn pipeline(storage: Arc<dyn Storage>) -> Arc<Pipeline> {
         Pipeline::new(
@@ -1033,5 +1149,253 @@ mod tests {
 
         assert_eq!(p.digest("acme", 1).await.unwrap().events_seen, 1);
         assert_eq!(p.digest("globex", 1).await.unwrap().events_seen, 1);
+    }
+
+    // ── Two replicas, one nudge ──────────────────────────────────────────
+    //
+    // These are the tests behind `replicas > 1`. A "replica" is a `Pipeline`
+    // of its own — its own scheduler, its own metrics, its own timers — over
+    // **one shared `Storage`**, which is exactly the shape of two pods against
+    // one Postgres. Nothing is mocked at the seam that matters: the claim runs
+    // through the real `Storage` implementation.
+
+    /// A channel that performs no I/O and counts the private nudges it was
+    /// asked to deliver. The count is the thing under test: the author must see
+    /// one ephemeral, however many replicas armed a timer.
+    struct RecordingChannel {
+        ephemerals: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl ChannelPlugin for RecordingChannel {
+        fn info(&self) -> PluginInfo {
+            PluginInfo::new("slack", "Recording", "test", PluginKind::Channel)
+        }
+
+        async fn ingest(&self, _req: IngressRequest) -> Result<IngressOutcome> {
+            Ok(IngressOutcome::Ignored)
+        }
+
+        async fn act(&self, action: &ChannelAction) -> Result<()> {
+            if matches!(
+                action,
+                ChannelAction::Ephemeral { .. } | ChannelAction::EphemeralWithButtons { .. }
+            ) {
+                self.ephemerals.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(())
+        }
+    }
+
+    /// One replica: its own pipeline over the shared storage, delivering into
+    /// the shared ephemeral counter.
+    fn replica(storage: &Arc<dyn Storage>, ephemerals: &Arc<AtomicUsize>) -> Arc<Pipeline> {
+        let registry = PluginRegistry::new();
+        registry.register_channel(Arc::new(RecordingChannel {
+            ephemerals: Arc::clone(ephemerals),
+        }));
+        Pipeline::new(
+            Arc::new(registry),
+            Arc::clone(storage),
+            ChannelPolicy::default(),
+            Charter::default(),
+        )
+    }
+
+    fn pending_nudge() -> PendingNudge {
+        let now = Utc::now();
+        PendingNudge {
+            tenant: DEFAULT_TENANT.into(),
+            message_key: "slack:C1:1.1".into(),
+            channel: "slack".into(),
+            workspace: "T1".into(),
+            conversation: "C1".into(),
+            message_id: "1.1".into(),
+            author_id: "U1".into(),
+            text: "I finished the PR".into(),
+            reasons: vec!["no link".into()],
+            scheduled_at: now - chrono::Duration::seconds(60),
+            due_at: now,
+        }
+    }
+
+    /// Every fire path ends in exactly one of three counters, so their sum is a
+    /// complete progress signal.
+    fn decisions(p: &Pipeline) -> u64 {
+        p.metrics()
+            .get(names::NUDGES_TOTAL, &[("channel", "slack")])
+            + p.metrics().get(names::NUDGES_CANCELLED_TOTAL, &[])
+            + p.metrics().get(names::NUDGES_CLAIM_LOST_TOTAL, &[])
+    }
+
+    /// One counter summed across the fleet, the way Prometheus would.
+    fn total(replicas: &[&Arc<Pipeline>], metric: &str, labels: &[(&str, &str)]) -> u64 {
+        let mut sum = 0;
+        for p in replicas {
+            sum += p.metrics().get(metric, labels);
+        }
+        sum
+    }
+
+    /// Wait until every armed timer has reached a decision, then fail loudly if
+    /// one never did.
+    ///
+    /// Polling a counter rather than sleeping a guessed duration: a fixed sleep
+    /// either makes the suite slow or makes it flaky, and a timer that silently
+    /// never fired would look exactly like a pass.
+    async fn settle(replicas: &[&Arc<Pipeline>], expected: u64) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let mut seen = 0;
+            for p in replicas {
+                seen += decisions(p);
+            }
+            if seen >= expected {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "only {seen} of {expected} armed nudge timers reached a decision"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// **The test this whole change exists for.** Two replicas restore the same
+    /// pending nudge and both arm a timer for it — which is what every rollout
+    /// does, since `load_pending_nudges` is global. The author must be nudged
+    /// **once**.
+    #[tokio::test]
+    async fn two_replicas_arm_one_nudge_and_exactly_one_fires() {
+        let storage: Arc<dyn Storage> = Arc::new(MemoryStorage::new());
+        let ephemerals = Arc::new(AtomicUsize::new(0));
+        let a = replica(&storage, &ephemerals);
+        let b = replica(&storage, &ephemerals);
+
+        let pending = pending_nudge();
+        storage
+            .save_pending_nudge(DEFAULT_TENANT, &pending)
+            .await
+            .unwrap();
+
+        Arc::clone(&a).arm_nudge(pending.clone(), Duration::ZERO);
+        Arc::clone(&b).arm_nudge(pending, Duration::ZERO);
+        settle(&[&a, &b], 2).await;
+
+        assert_eq!(
+            ephemerals.load(Ordering::SeqCst),
+            1,
+            "the author must receive exactly one nudge, not one per replica"
+        );
+        assert_eq!(
+            total(&[&a, &b], names::NUDGES_TOTAL, &[("channel", "slack")]),
+            1
+        );
+        assert_eq!(
+            total(&[&a, &b], names::NUDGES_CLAIM_LOST_TOTAL, &[]),
+            1,
+            "the replica that lost must say so, and say it quietly"
+        );
+        assert!(
+            storage.load_pending_nudges().await.unwrap().is_empty(),
+            "the claim consumes the row, so a restart cannot re-arm a sent nudge"
+        );
+    }
+
+    /// **Self-correction still outranks the claim.** The author replied in the
+    /// thread during the grace period, so both replicas must drop the nudge —
+    /// winning a claim is permission to deliver, never a reason to.
+    #[tokio::test]
+    async fn self_correction_wins_over_the_claim() {
+        let storage: Arc<dyn Storage> = Arc::new(MemoryStorage::new());
+        let ephemerals = Arc::new(AtomicUsize::new(0));
+        let a = replica(&storage, &ephemerals);
+        let b = replica(&storage, &ephemerals);
+
+        let pending = pending_nudge();
+        storage
+            .save_pending_nudge(DEFAULT_TENANT, &pending)
+            .await
+            .unwrap();
+
+        // The author added the missing context themselves.
+        let mut followup = event("T1", "2.2");
+        followup.thread_root = Some("1.1".into());
+        storage
+            .record_event(DEFAULT_TENANT, &followup)
+            .await
+            .unwrap();
+
+        Arc::clone(&a).arm_nudge(pending.clone(), Duration::ZERO);
+        Arc::clone(&b).arm_nudge(pending, Duration::ZERO);
+        settle(&[&a, &b], 2).await;
+
+        assert_eq!(
+            ephemerals.load(Ordering::SeqCst),
+            0,
+            "nobody may nudge an author who already fixed it"
+        );
+        assert_eq!(
+            total(&[&a, &b], names::NUDGES_CANCELLED_TOTAL, &[]),
+            1,
+            "the drop is counted once for the fleet, not once per replica"
+        );
+        assert_eq!(total(&[&a, &b], names::NUDGES_CLAIM_LOST_TOTAL, &[]), 1);
+        assert!(storage.load_pending_nudges().await.unwrap().is_empty());
+    }
+
+    /// A lost claim is an ordinary outcome, not an error: nothing is delivered,
+    /// nothing is counted as a delivery or as a self-correction, no `Err`
+    /// escapes, and the only trace is one counter (the log line is `debug`).
+    ///
+    /// The row is missing here for the reason it is missing in production after
+    /// a **button press** or **`/async off`** — the case where there is no
+    /// author follow-up to save the author from a second nudge, which is what
+    /// made the surviving-timer bug dangerous.
+    #[tokio::test]
+    async fn a_lost_claim_is_quiet_and_harmless() {
+        let storage: Arc<dyn Storage> = Arc::new(MemoryStorage::new());
+        let ephemerals = Arc::new(AtomicUsize::new(0));
+        let p = replica(&storage, &ephemerals);
+
+        // Deliberately never saved: the nudge was cancelled while the timer was
+        // still running.
+        Arc::clone(&p).arm_nudge(pending_nudge(), Duration::ZERO);
+        settle(&[&p], 1).await;
+
+        assert_eq!(ephemerals.load(Ordering::SeqCst), 0);
+        assert_eq!(p.metrics().get(names::NUDGES_CLAIM_LOST_TOTAL, &[]), 1);
+        assert_eq!(
+            p.metrics()
+                .get(names::NUDGES_TOTAL, &[("channel", "slack")]),
+            0
+        );
+        assert_eq!(p.metrics().get(names::NUDGES_CANCELLED_TOTAL, &[]), 0);
+    }
+
+    /// A single replica — the shape every self-hosted install runs — is
+    /// unaffected: one timer, one claim, one nudge, and the loss counter stays
+    /// at zero so it can be alerted on.
+    #[tokio::test]
+    async fn one_replica_still_nudges_exactly_once() {
+        let storage: Arc<dyn Storage> = Arc::new(MemoryStorage::new());
+        let ephemerals = Arc::new(AtomicUsize::new(0));
+        let p = replica(&storage, &ephemerals);
+
+        let pending = pending_nudge();
+        storage
+            .save_pending_nudge(DEFAULT_TENANT, &pending)
+            .await
+            .unwrap();
+        Arc::clone(&p).arm_nudge(pending, Duration::ZERO);
+        settle(&[&p], 1).await;
+
+        assert_eq!(ephemerals.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            p.metrics()
+                .get(names::NUDGES_TOTAL, &[("channel", "slack")]),
+            1
+        );
+        assert_eq!(p.metrics().get(names::NUDGES_CLAIM_LOST_TOTAL, &[]), 0);
     }
 }

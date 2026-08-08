@@ -54,10 +54,10 @@ https://api-async.ever.co/ingress/slack/interactions
 
 ```bash
 cargo build --release              # rustup installs the pinned toolchain
-./target/release/everasync init    # writes everasync.toml next to the binary
+./target/release/everasync init    # writes everasync.toml into the CURRENT directory
 $EDITOR everasync.toml             # enable channels/connectors, set the *_env keys
 cp .env.example .env               # fill in secrets, export them into the env
-./target/release/everasync serve   # listens on 0.0.0.0:8100
+./target/release/everasync serve   # reads ./everasync.toml, listens on 0.0.0.0:8100
 ```
 
 ### Trimming the binary
@@ -138,8 +138,11 @@ that is exactly where the static fallback looks:
 pnpm install && pnpm --filter @ever-async/dashboard build
 ```
 
-Without it, non-API routes answer with a pointer to the build instructions
-rather than a bare 404.
+Without it, unrouted paths answer **404 with the build command in the body**
+rather than a bare 404 — the API, `/healthz` and `/ingress/*` are unaffected.
+The status stays 404 on purpose: that same fallback catches a mistyped
+`/api/v1/...`, and a 200 there would report success for a path that does not
+exist.
 
 :::warning Windows: `os error 10013` on bind
 If `serve` fails to bind, the port sits inside a Hyper-V/WinNAT **excluded port
@@ -211,9 +214,10 @@ spec:
 ```
 
 With `driver = "postgres"` there is no volume to mount and no `Recreate` strategy
-needed — but keep `replicas: 1` anyway until the nudge scheduler and the session
-store are shared. Both are still per-process; see
-[Scaling later](#scaling-later).
+needed. Nudges are safe above one replica — delivery is claimed in the database,
+not held in a process — but **sessions** (`local`/`oauth` auth) and the
+**digest loop** are still per-process, so read [Scaling later](#scaling-later)
+before raising `replicas`.
 
 **2. Config and secrets, separately.** The TOML in a `ConfigMap`, the values in
 a `Secret` — the `*_env` rule maps onto Kubernetes exactly:
@@ -355,22 +359,51 @@ the exit, and it has been used — `memory`, `sqlite`, `postgres` and `orm` all
 implement the same interface, tenant column included, so moving off SQLite is one
 config line and no code.
 
-Before running more than one replica, three things must be true:
+Before running more than one replica, four things must be true. Two are solved,
+two are not:
 
 1. **Storage is not a file.** SQLite on a shared volume is not a multi-writer
    database. ✅ **Solved** — set `driver = "postgres"` (or `"orm"` with a
    Postgres/MySQL URL). Idempotent event claiming is a database-level operation,
    so de-duplication stays correct across replicas.
-2. **The nudge scheduler.** ⚠️ **Still open.** It is an in-process `tokio` delay
-   map. Two replicas would each arm their own timer for the same message and
-   **double-nudge** the author — the worst failure this product has. Pending
-   nudges are persisted, but the timers are per-process and nothing elects a
-   single holder.
+2. **The nudge scheduler.** ✅ **Solved.** It is still an in-process `tokio`
+   delay map, and it always will be — timers cannot elect anything across
+   processes. What changed is that they no longer have to. Before sending, the
+   fire path **claims** the nudge in storage, and a claim is a single atomic
+   statement (`DELETE … WHERE tenant = ? AND message_key = ?`, its affected-row
+   count *is* the answer) that exactly one caller in the fleet wins. So N
+   replicas arm N timers for the same nudge, all N fire, one delivers and the
+   rest quietly do nothing — including the big fan-out at boot, where every
+   replica restores every pending nudge.
+
+   Two consequences worth knowing:
+
+   - **The claim consumes the row.** A cancelled nudge — a **Dismiss** button, an
+     `/async off`, an author follow-up — leaves no row, so a timer surviving on
+     another replica finds nothing to win and stays silent. That was the second
+     double-nudge path, and the nastier one: neither a button press nor
+     `/async off` leaves an author follow-up behind, so the old self-correction
+     re-check said "still warranted" and nudged someone who had just asked it to
+     stop.
+   - **Delivery is at-most-once.** The claim is taken immediately before the
+     send, so a nudge whose delivery *fails* is gone rather than retried. That is
+     deliberate: putting the row back would turn a delivery that timed out but
+     actually landed into a second nudge hours later. Missing one nudge is a bad
+     minute; nudging twice is why someone turns the product off.
+
+   Watch `ever_async_nudges_claim_lost_total`. It should be ~0 at one replica and
+   grow with `replicas - 1` per nudge above that — it is the shape of the
+   fan-out, not an error.
 3. **Sessions.** ⚠️ **Still open for `local` and `oauth`.** Both keep their
    session store in process memory, so a second replica does not see the first
    one's sessions and a restart logs everyone out. The `token` provider is
    stateless and unaffected.
+4. **The digest loop.** ⚠️ **Still open.** `spawn_digest_loop` is a plain
+   per-process `tokio::time::interval`, so N replicas deliver N digests per
+   interval. Keep `[digest] enabled = false` while `replicas > 1`, or trigger
+   digests from a single external cron against `POST /api/v1/digest/send`.
 
-So today: **one replica.** Point it at Postgres if you want your existing
-backup and HA story to cover it, or if you are preparing for the scheduler work
-— but do not raise `replicas` yet.
+So today, with `driver = "postgres"` (or `"orm"` on a Postgres URL): **more than
+one replica is safe for messages and nudges**, and blocked on sessions if you
+use the `local` or `oauth` auth providers, and on the digest if you have enabled
+it. With `driver = "sqlite"` it is still one replica, because the file is.

@@ -279,6 +279,51 @@ async fn pending_nudges_round_trip_with_their_tenant() {
     assert_eq!(s.load_pending_nudges().await.unwrap(), vec![globex]);
 }
 
+/// **The delivery gate.** With more than one replica every process arms its own
+/// timer for the same nudge, so exactly one of them may be told it owns the
+/// delivery — otherwise the author is nudged once per pod.
+#[tokio::test]
+async fn only_one_caller_claims_a_pending_nudge() {
+    let (_db, s) = storage("nudge-claim").await;
+    s.save_pending_nudge("acme", &nudge("acme", "slack:C1:1.1"))
+        .await
+        .unwrap();
+
+    assert!(s.claim_pending_nudge("acme", "slack:C1:1.1").await.unwrap());
+    assert!(
+        !s.claim_pending_nudge("acme", "slack:C1:1.1").await.unwrap(),
+        "a second claimant must lose"
+    );
+    // The claim consumed the row: the winner has nothing to delete, and a
+    // restart cannot re-arm a nudge that has already been delivered.
+    assert!(s.load_pending_nudges().await.unwrap().is_empty());
+
+    // A nudge cancelled by a button press or `/async off` has no row left, so
+    // every claimant loses and nobody nudges.
+    assert!(!s
+        .claim_pending_nudge("acme", "slack:C1:gone")
+        .await
+        .unwrap());
+}
+
+/// The same platform message id in two tenants is two different nudges.
+#[tokio::test]
+async fn a_nudge_claim_is_scoped_to_its_tenant() {
+    let (_db, s) = storage("nudge-claim-tenant").await;
+    s.save_pending_nudge("acme", &nudge("acme", "slack:C1:1.1"))
+        .await
+        .unwrap();
+    s.save_pending_nudge("globex", &nudge("globex", "slack:C1:1.1"))
+        .await
+        .unwrap();
+
+    assert!(s.claim_pending_nudge("acme", "slack:C1:1.1").await.unwrap());
+    assert!(s
+        .claim_pending_nudge("globex", "slack:C1:1.1")
+        .await
+        .unwrap());
+}
+
 /// Saving the same key twice replaces the nudge rather than failing or
 /// duplicating it — a message edited during its grace period re-arms.
 #[tokio::test]
