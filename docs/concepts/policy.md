@@ -166,9 +166,16 @@ curl -X PUT http://localhost:8100/api/v1/policies/slack/C0123ABC \
 `PUT` replaces the whole record — there is no partial update. Read, modify,
 write back.
 
-:::warning `/api/v1` is unauthenticated
-The API has permissive CORS and **no authentication**, because it is designed
-to sit behind your own reverse proxy on a private network. Do not expose
-`/api/v1` to the internet without putting auth in front of it. Ingress is
-different: it is protected by each platform's request signature.
+:::warning `/api/v1` is unauthenticated **by default**
+`[auth] mode` defaults to `local_trusted` — no credential is required and every
+caller is the local **board** principal — and `/api/v1` carries permissive CORS.
+That is the right default for a private network and the wrong one for a public
+hostname: the two calls above are exactly how a stranger silences the bot in your
+channels.
+
+Turn on the optional [`[auth]` block](../configuration.md#auth--optional) before
+you publish it. Under `mode = "authenticated"` the read above needs `viewer` and
+the write needs **`operator`** (action `policy.write`). Ingress is different: it
+is protected by each platform's request signature, which is why it stays
+anonymous. → [Security & authentication](../security.md)
 :::

@@ -13,7 +13,9 @@ carries enough context for somebody in another timezone to act on it — without
 a round trip.
 
 It is one static Rust binary, one TOML file, and an embedded SQLite database.
-`everasync serve` is a complete deployment.
+`everasync serve` is a complete deployment. Everything beyond that is optional
+and additive: Postgres or MySQL instead of the file, a login wall with SSO
+instead of an open private network, many isolated tenants instead of one.
 
 ## The problem
 
@@ -114,14 +116,22 @@ middle that the deterministic rules refuse to guess at.
 
 | | |
 | --- | --- |
-| Required services | none — SQLite is embedded |
+| Required services | none — SQLite is embedded. Postgres, MySQL and an in-memory backend are one config line away |
 | Required AI | none — the heuristic path costs microseconds and zero tokens |
+| Required login | none by default (`[auth] mode = "local_trusted"`). Static API tokens, local password users, or SSO against Slack · Discord · GitHub · Google · Ever Gauzy when you want one |
 | Deployment | one binary + one TOML file |
 | Default nudge grace window | 150 s, cancelled the moment the author self-corrects |
 
 The LLM and the notification provider are both optional. Turn them off and
 Ever Async still catches naked greetings, artifact-without-link messages, and
 contentless help pleas — deterministically.
+
+:::warning The default asks for no credential
+That is deliberate — the common self-hosted case is a private network, and a
+login wall there is friction with no attacker behind it. But `/api/v1` is
+**writable**, so the moment the port is reachable from the internet the default
+is wrong. See [Security & authentication](./security.md).
+:::
 
 ## Where to go next
 
@@ -134,6 +144,8 @@ contentless help pleas — deterministically.
 | Pick and configure an AI provider | [AI providers](./ai/index.md) |
 | Know every config key | [Configuration](./configuration.md) |
 | Run it in production | [Self-hosting](./self-hosting.md) · [Operations](./operations.md) |
+| Put a login in front of it | [Security & authentication](./security.md) · [Setting up SSO](./sso-setup.md) |
+| Run it for more than one company | [Multi-tenancy](./architecture-multitenancy.md) |
 | Write a plugin | [Architecture](./architecture.md) |
 
 Ever Async is open source under the Apache License 2.0 —

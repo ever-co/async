@@ -35,21 +35,48 @@ Hours die between "Hi" and the actual question. Ever Async fixes the loop:
  │  Channel plugins  │──▶│ classify → enrich → decide → act │◀──│ Connector plugins │
  │  (ingress/egress) │◀──│   policy · charter · scheduler   │   │ (context lookup)  │
  └──────────────────┘   └────────────┬─────────────────────┘   └──────────────────┘
-                          ┌──────────┴──────────┐
-                          │ LLM & Notify plugins │   (7 AI providers · Novu — all optional)
-                          └─────────────────────┘
+              ┌─────────────┬─────────┴────────┬──────────────┐
+              │ LLM &       │ Auth plugins     │ Storage      │
+              │ Notify      │ token · local ·  │ sqlite · pg  │
+              │ (optional)  │ SSO (5 IdPs)     │ · orm · mem  │
+              └─────────────┴──────────────────┴──────────────┘
 ```
 
-The core is a minimal Rust kernel that knows **only traits** — every platform, tool, and provider is a swappable plugin:
+The core is a minimal Rust kernel that knows **only traits** — every platform, tool, and provider is a swappable plugin. **Five object-safe traits are the entire extension surface:**
 
 | Kind | Trait | Ships today |
 |---|---|---|
-| Channel | `ChannelPlugin` | Slack (full, incl. interactivity), Discord (interactions + egress; no Gateway, so no message classification) |
+| Channel | `ChannelPlugin` | Slack (full, incl. interactivity), Discord (Ed25519 interactions, `/async`, buttons + full REST egress; no Gateway, so no message classification) |
 | Connector | `ConnectorPlugin` | GitHub, Jira, **Ever Gauzy** |
 | LLM | `LlmProvider` | OpenAI · OpenRouter · Anthropic · Gemini · Grok · Ollama · any OpenAI-compatible endpoint |
 | Notify | `NotifyProvider` | Novu |
+| Auth | `AuthProvider` | `token` (static API tokens) · `local` (Argon2id users) · `oauth` (browser SSO: Slack · Discord · GitHub · Google · **Ever Gauzy**) |
+
+Storage sits behind its own `Storage` trait with four implementations — `memory`, `sqlite` (default), `postgres`, and `orm` (SeaORM: SQLite/Postgres/MySQL from one query set) — selected by one config line.
 
 Every one is a cargo feature you can compile out. The LLM layer is **entirely optional** — the deterministic heuristics cost no tokens and run in microseconds.
+
+## Authentication and tenancy
+
+**Off by default, on purpose.** `[auth] mode` defaults to `local_trusted`: no credential is required and every caller is the local board principal — the right default for a private network, and the wrong one for a public hostname, because `/api/v1` is writable. 🛑 **Read [docs/security.md](docs/security.md) before you publish a hostname.**
+
+```toml
+[auth]
+mode = "authenticated"
+provider = "oauth"                       # or "token" (machines) / "local" (passwords)
+
+[auth.providers.oauth]
+base_url = "https://app-async.ever.co"   # callbacks are built from this
+allowed_domains = ["your-team.com"]      # [] means anyone with a Google account
+
+[auth.providers.oauth.slack]
+client_id = "1234567890.1234567890"
+client_secret_env = "EVERASYNC_SLACK_CLIENT_SECRET"
+```
+
+Roles are ordinal — `viewer < operator < board`. A provider's access token is treated as **opaque**: it is presented back to the provider and whatever the provider answers is the identity. No signature check, no JWT decode, and no config key that accepts a signing key.
+
+The same binary runs single-tenant and multi-tenant. Self-hosting is a **tenant count of one**, not a special case: one implicit tenant, no login wall, nothing to configure. With SSO, a Slack team id or an Ever Gauzy `tenantId` maps a login to its tenant with no picker, and isolation is enforced in the storage layer — `tenant` leads every primary key. A tenant is never read from a request. Details: [docs/architecture-multitenancy.md](docs/architecture-multitenancy.md) · [docs/sso-setup.md](docs/sso-setup.md).
 
 ### Pick your AI, or several
 
@@ -73,8 +100,12 @@ OpenRouter puts hundreds of models one config line away and the dashboard lists 
 ```bash
 cargo build --release
 ./target/release/everasync init          # writes a commented everasync.toml
+./target/release/everasync doctor        # assemble everything, health-check it,
+                                         #   and say whether the API is exposed
 ./target/release/everasync serve         # http://0.0.0.0:8100
 ```
+
+A fourth subcommand, `everasync auth`, mints the credentials `[auth]` consumes (`auth token`, `auth hash`). It is offline — it never touches a server.
 
 Point your Slack app's Events API at `POST /ingress/slack/events`, the `/async` command at `/ingress/slack/commands`, and interactivity at `/ingress/slack/interactions`. Full setup: [docs/channels/slack.md](docs/channels/slack.md).
 
@@ -94,9 +125,11 @@ Secrets never live in config — `everasync.toml` names environment variables (`
 ## Monorepo layout
 
 ```
-crates/core/                 # the kernel: types, traits, pipeline, policy, metrics, storage
-crates/plugins/<name>/       # channels, connectors, 7 LLM providers, notify
-crates/server/               # axum HTTP surface (webhooks + dashboard API + /metrics)
+crates/core/                 # the kernel: types, traits, pipeline, policy, metrics,
+                             #   storage (memory + sqlite), auth, tenancy
+crates/plugins/<name>/       # 2 channels, 3 connectors, 7 LLM providers + llm-shared,
+                             #   1 notify, 3 auth, 2 storage backends
+crates/server/               # axum HTTP surface (webhooks + dashboard API + /metrics + SSO)
 crates/cli/                  # the `everasync` binary (feature-gated plugin assembly)
 packages/apps/dashboard/     # SolidJS admin dashboard
 packages/apps/docs/          # Docusaurus documentation site
@@ -104,15 +137,18 @@ docs/                        # documentation content
 .deploy/                     # container build files
 ```
 
-Adding a channel means one new crate implementing four methods. See [ARCHITECTURE.md](ARCHITECTURE.md).
+Adding a channel means one new crate implementing four methods. See [ARCHITECTURE.md](ARCHITECTURE.md). Toolchain: pinned to **Rust 1.94** in `rust-toolchain.toml` (a SeaORM/sqlx dependency floor); the workspace MSRV is **1.85**.
 
 ## Observability
 
-`GET /metrics` exposes Prometheus counters: messages observed, duplicate webhooks suppressed, nudges sent/cancelled, rewrites accepted, context cards attached, connector outcomes, and LLM calls by provider and outcome.
+`GET /metrics` exposes Prometheus counters: messages observed, duplicate webhooks suppressed, nudges sent/cancelled, rewrites accepted, context cards attached, connector outcomes, and LLM calls by provider and outcome. It is **not** on the public allowlist — under `mode = "authenticated"` a scrape presents a `viewer` credential like any other caller.
 
 ## Ever Gauzy integration
 
-Ever Async connects to [Ever Gauzy](https://github.com/ever-co/ever-gauzy) the same way it connects to Jira — as a context source. Gauzy users configure it from *inside* Gauzy (Integrations → Ever Async). Contract: [docs/integrations/gauzy.md](docs/integrations/gauzy.md).
+Two independent halves, and it is worth not confusing them:
+
+- **As a context source** — Ever Async connects to [Ever Gauzy](https://github.com/ever-co/ever-gauzy) the same way it connects to Jira: `[connectors.gauzy]` resolves "my last task" into a task with a status. Gauzy users will configure it from *inside* Gauzy (Integrations → Ever Async). Contract: [docs/connectors/ever-gauzy.md](docs/connectors/ever-gauzy.md).
+- **As an identity provider** — `[auth.providers.oauth.gauzy]` lets someone signed in at `app.gauzy.co` sign in to the Ever Async dashboard through Gauzy's OAuth 2.0 authorization-code server, landing in the tenant their Gauzy `tenantId` is bound to. Contract: [docs/integrations/gauzy-sso.md](docs/integrations/gauzy-sso.md).
 
 ## License
 

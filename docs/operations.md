@@ -15,7 +15,14 @@ keeping installed.
 | `GET /metrics` | What has it been doing? |
 | `GET /api/v1/status` | What is registered? |
 | `GET /api/v1/digest` | Was it worth it this week? |
-| `everasync doctor` | Are the credentials still good? |
+| `GET /api/v1/auth/mode` | Is anything actually being enforced? |
+| `everasync doctor` | Are the credentials still good — and is the API exposed? |
+
+Every `curl` on this page is written for the default `[auth] mode =
+"local_trusted"`, where no credential is required. Under
+`mode = "authenticated"` add `-H "Authorization: Bearer …"` to all of them except
+`/healthz` and `/api/v1/auth/mode` — see
+[Security → which role reaches which endpoint](./security.md#which-role-reaches-which-endpoint).
 
 ## Health check
 
@@ -81,9 +88,30 @@ There is no persistence behind the metric registry. Use `increase()` /
 `rate()` in your queries rather than raw values, and read the
 [digest](#the-digest) — which is computed from storage — for anything that must
 survive a restart.
+:::
 
-Counter names and label values carry **no message content**. `/metrics` is
-unauthenticated and read-only, so keep it on a private network anyway.
+:::warning `/metrics` is **not** on the public allowlist
+Counter names and label values carry no message content — but they name every
+configured channel, count every conversation, and show which connectors are
+erroring and which LLM provider is in use. So under
+`[auth] mode = "authenticated"` a scrape needs a **`viewer`** credential like any
+other caller. In the default `local_trusted` mode it needs none, which is why the
+`curl` above works out of the box.
+
+Mint a viewer token and give it to Prometheus:
+
+```yaml
+scrape_configs:
+  - job_name: everasync
+    authorization:
+      type: Bearer
+      credentials_file: /etc/prometheus/everasync-token
+    static_configs:
+      - targets: ['everasync:8100']
+```
+
+`/metrics` sits outside the **CORS** layer (a scraper is not a browser), which is
+a different thing from sitting outside the auth layer.
 :::
 
 ### What to actually watch
@@ -211,17 +239,30 @@ text so one bad plugin never aborts the sweep.
 ✓ channel   slack
 ✓ connector github
 ✗ connector jira        jira /rest/api/3/myself returned 404
-· llm        openrouter  anthropic/claude-sonnet-5
-· llm        ollama      llama3.1:8b
+· storage   sqlite      everasync.db — one writer, so one replica
+· llm       openrouter  anthropic/claude-sonnet-5
+· llm       ollama      llama3.1:8b
+! auth      disabled    WARNING: no credential is required and the server is bound to 0.0.0.0:8100 …
 ```
 
-Three markers:
+Four markers:
 
 | Marker | Meaning |
 | --- | --- |
 | `✓` | health check passed |
 | `✗` | health check failed — counts toward the non-zero exit |
+| `!` | **a warning.** Exactly one thing raises it today: auth is off *and* the bind is not loopback |
 | `·` | **informational, not a verdict** |
+
+Two rows are always present, whatever is configured:
+
+- **`storage`** — the driver actually opened, after defaulting, plus where the
+  data lives. Assembly already opened the file or connected the pool, so a broken
+  backend never reaches this line; and for Postgres the detail is the **name** of
+  the environment variable, never the connection string.
+- **`auth`** — printed **last**, so the answer to "is this thing exposed?" is the
+  line left on your screen. It names the provider enforcing credentials, or says
+  `disabled` and explains what that means for the bind in use.
 
 The LLM chain is listed in routing order with `·` because `LlmProvider` has no
 health check — probing one would spend tokens on every `doctor` run. It is
@@ -267,20 +308,41 @@ individually.
 
 ## The rest of the API
 
-| Route | Method | Purpose |
-| --- | --- | --- |
-| `/api/v1/status` | GET | Registered plugins |
-| `/api/v1/charter` | GET · PUT | Read / replace the rules every nudge cites |
-| `/api/v1/digest` | GET | Counters (`?days=N`, 1–90) |
-| `/api/v1/digest/send` | POST | Deliver one digest now |
-| `/api/v1/llm/models` | GET | Models the **primary** provider can be pointed at |
-| `/api/v1/policies/{channel}/{conversation}` | GET · PUT | Per-conversation policy |
+The **Least role** column is what a caller needs under
+`[auth] mode = "authenticated"`. In the default `local_trusted` mode every caller
+is the local board principal, so every row passes and nothing 401s or 403s.
 
-:::warning `/api/v1` and `/metrics` are unauthenticated
-Permissive CORS on `/api/v1`, no auth on either. They are designed to sit
-behind your own reverse proxy on a private network. **Do not expose them to the
-internet without putting authentication in front.** Ingress is different — it
-is protected by each platform's request signature.
+| Route | Method | Least role | Purpose |
+| --- | --- | --- | --- |
+| `/healthz` | GET | **public** | Liveness — returns `ok` |
+| `/ingress/{channel}[/…]` | POST | **public** — signature-verified instead | Webhook intake |
+| `/metrics` | GET | `viewer` | Prometheus counters |
+| `/api/v1/status` | GET | `viewer` | Registered plugins |
+| `/api/v1/charter` | GET · PUT | `viewer` · `operator` | Read / replace the rules every nudge cites |
+| `/api/v1/digest` | GET | `viewer` | Counters (`?days=N`, 1–90) |
+| `/api/v1/digest/send` | POST | **`board`** | Deliver one digest now |
+| `/api/v1/llm/models` | GET | `viewer` | Models the **primary** provider can be pointed at |
+| `/api/v1/policies/{channel}/{conversation}` | GET · PUT | `viewer` · `operator` | Per-conversation policy |
+| `/api/v1/auth/mode` | GET | **public** | What the server is enforcing, and which sign-in buttons to render |
+| `/api/v1/auth/me` | GET | any authenticated caller | The principal this request resolved to |
+| `/api/v1/auth/login` | POST | **public** | Password → session. **Mounted only** when the provider issues sessions (`local`) |
+| `/api/v1/auth/oauth/{provider}/start` | GET | **public** | Begin browser SSO. **Mounted only** when `[auth.providers.oauth]` is configured |
+| `/api/v1/auth/oauth/{provider}/callback` | GET | **public** | Where the identity provider sends the browser back. Same condition |
+| `/api/v1/auth/switch-tenant` | POST | authenticated, **and a member of the target tenant** | Re-issue the session bound to another tenant. Same condition |
+
+Routes marked *mounted only* do not exist at all on a deployment that did not
+configure them — there is nothing to probe, and an unconfigured provider id 404s
+exactly like a route that was never mounted.
+
+:::warning `/api/v1` is writable, and unauthenticated **by default**
+`[auth] mode` defaults to `local_trusted`, which asks for no credential at all,
+and `/api/v1` carries permissive CORS. `PUT /api/v1/charter` rewrites the rules
+every nudge cites, `PUT /api/v1/policies/…` can silence the bot in a channel, and
+`POST /api/v1/digest/send` messages real people.
+
+**Do not expose this to the internet without turning on
+[`[auth]`](./security.md).** Ingress is different — it is protected by each
+platform's request signature, which is why it stays anonymous.
 :::
 
 ## Logs

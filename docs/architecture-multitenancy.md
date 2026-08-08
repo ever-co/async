@@ -10,14 +10,33 @@ Ever Async runs in two shapes from **one binary**:
 
 | | Self-hosted | SaaS (`app-async.ever.co`) |
 |---|---|---|
-| Tenants | exactly one, implicit | many, isolated |
-| Auth | `local_trusted` (none) or token / local users | SSO — Slack, Discord, Gauzy, GitHub, Google |
-| Storage | SQLite by default — Postgres if you want it | Postgres |
-| Credentials | env vars at boot | per-tenant, captured at OAuth install, encrypted at rest |
+| Tenants | exactly one, implicit (`DEFAULT_TENANT`) | many, isolated |
+| Auth | `local_trusted` (none) or `token` / `local` users | `oauth` — SSO against Slack, Discord, GitHub, Google, Ever Gauzy |
+| Storage | SQLite by default — Postgres, MySQL or in-memory if you want them | Postgres |
+| Credentials | env vars at boot, resolved through `*_env` | ⏳ **planned** — per-tenant, captured at OAuth install, encrypted at rest |
 
 A company self-hosting for itself sees none of the tenancy machinery: one implicit
 tenant, no login wall, nothing to configure. That is not a compatibility shim — it
 is the same code path with a tenant count of one.
+
+:::info What is built, and what is not
+Everything on this page is implemented **except** per-tenant credentials and the
+bot **installation** flow. Concretely:
+
+- ✅ `Tenant`, `Membership`, `WorkspaceBinding` and a `tenant` column leading
+  every primary key and index, across all four storage backends.
+- ✅ Tenant resolution at sign-in (binding → membership → fresh tenant), the
+  dashboard's switcher, and `POST /api/v1/auth/switch-tenant`.
+- ✅ Event routing: a bound workspace decides the tenant an inbound message is
+  recorded against, and a tenant id in a channel payload is **ignored**.
+- ⏳ **Nothing writes a `WorkspaceBinding` yet.** The row is read everywhere it
+  matters, but the "Add to Slack" installation flow that would create one does
+  not exist — `auth-oauth` implements the *identity* flow only, and says so. Until
+  it lands, a binding has to be inserted by whatever provisions the tenant.
+- ⏳ **Plugins are still built once, globally, from environment variables.**
+  There is no per-tenant credential store, and the `Storage` trait has no
+  methods for one.
+:::
 
 ## Why tenancy makes self-signup safe
 
@@ -49,31 +68,43 @@ signed up personally and was later invited to a company).
 "Sign in with Slack" and "Add to Slack" are **different OAuth flows** and Ever
 Async needs both:
 
-1. **Identity** (Slack OpenID Connect, Discord OAuth2 `identify`) — proves who the
-   human is, so they can open the dashboard. Yields a user id and an email.
+1. **Identity** (Slack OpenID Connect, Discord OAuth2 `identify`, Ever Gauzy's
+   authorization-code server) — proves who the human is, so they can open the
+   dashboard. Yields a user id, a verified email, and for Slack and Ever Gauzy a
+   workspace id. ✅ **This is what `auth-oauth` implements.** The scopes it
+   requests are identity scopes only: none of them let Ever Async read or post
+   messages.
 2. **Installation** (Slack OAuth v2 with bot scopes, Discord bot invite) — yields
-   the **bot token** the channel plugin uses to read and post. Yields a workspace
-   or guild id.
+   the **bot token** the channel plugin uses to read and post, plus a workspace or
+   guild id. ⏳ **Deliberately not implemented.** `[channels.slack] bot_token_env`
+   is how a bot token gets in today.
 
-The installation is what binds a chat workspace to a tenant. The identity flow then
-resolves a login to that tenant: someone signing in with Slack from team `T123`
-lands in whichever tenant installed `T123`, with no tenant picker at all in the
-common case.
+The installation is what *would* bind a chat workspace to a tenant. The identity
+flow already resolves a login against such a binding: someone signing in with
+Slack from team `T123` lands in whichever tenant is bound to `T123`, with no
+tenant picker at all in the common case — and someone signing in with Ever Gauzy
+lands via their Gauzy `tenantId` the same way. Until the installation flow exists,
+the binding row has to come from somewhere else.
 
 Keeping them separate also keeps the failure modes separate — an expired bot token
 breaks message handling but not login, and a revoked personal login does not
 uninstall the bot.
 
-## Credentials stop being environment variables
+## Credentials stop being environment variables — eventually
 
 Self-hosted, every secret is an env var named by a `*_env` key, resolved at boot.
 That model cannot survive multi-tenancy: tenant B's Slack token arrives at runtime
 when they click *Add to Slack*, long after the process started, and must never be
 visible to tenant A.
 
-So SaaS mode stores per-tenant credentials encrypted at rest, and plugins are
-instantiated **per tenant** rather than once globally. The plugin traits do not
-change — only who constructs them, and when.
+⏳ **This is the main piece of SaaS that is still design, not code.** The intended
+shape: per-tenant credentials stored encrypted at rest, and plugins instantiated
+**per tenant** rather than once globally. The plugin traits do not change — only
+who constructs them, and when, which is why it can land later without a redesign.
+
+Today the CLI's `assemble.rs` builds one instance of each plugin from one config
+file at startup, for every tenant. A single-tenant self-host is therefore complete;
+a multi-tenant deployment shares one set of channel and connector credentials.
 
 ## Picking a database
 

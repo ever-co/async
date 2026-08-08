@@ -81,12 +81,15 @@ everasync serve --config /etc/everasync.toml
 
 The server listens on `[server] bind` (default `0.0.0.0:8100`) and exposes:
 
-| Route | Purpose |
-| --- | --- |
-| `POST /ingress/{channel}` | webhook intake, per channel plugin |
-| `GET /healthz` | liveness — returns `ok` |
-| `GET /metrics` | Prometheus counters |
-| `GET /api/v1/status` | every registered plugin |
+| Route | Purpose | Needs a credential? |
+| --- | --- | --- |
+| `POST /ingress/{channel}` | webhook intake, per channel plugin | never — the platform's own **signature** is the check |
+| `GET /healthz` | liveness — returns `ok` | never |
+| `GET /api/v1/auth/mode` | what, if anything, is being enforced | never |
+| `GET /metrics` | Prometheus counters | **yes, `viewer`** — once you turn auth on |
+| `GET /api/v1/status` | every registered plugin | `viewer` |
+| `GET · PUT /api/v1/charter` · `/api/v1/policies/…` | read / change behaviour | `viewer` · `operator` |
+| `POST /api/v1/digest/send` | deliver a digest to real people | `board` |
 
 Check it locally before wiring Slack:
 
@@ -94,6 +97,20 @@ Check it locally before wiring Slack:
 curl -s localhost:8100/healthz          # → ok
 curl -s localhost:8100/api/v1/status    # → {"plugins":[{"id":"slack",...}]}
 ```
+
+:::danger Nothing above asks for a credential yet
+`[auth] mode` defaults to `local_trusted`: **every caller is treated as a board
+principal**, which is why those two `curl`s just work. That is correct on a
+laptop and on a private network, and wrong the moment this port is reachable from
+the internet — `/api/v1` is writable, and one anonymous `PUT` can silence the bot
+or rewrite your charter.
+
+Turning it on is one config block, with three providers to choose from: static
+API tokens (`token`), local password users (`local`), or browser SSO against
+Slack, Discord, GitHub, Google and Ever Gauzy (`oauth`). Read
+[Security & authentication](./security.md) before you publish a hostname, and
+[Setting up SSO](./sso-setup.md) if you want sign-in buttons.
+:::
 
 If `status` shows an empty `plugins` array, your `[channels.slack]` section is
 missing or misspelled — a section that is absent silently disables its plugin.
@@ -167,4 +184,8 @@ check fails. Use it in CI and after every credential rotation — see
 - Make the nudges cite *your* rules → [The charter](./concepts/charter.md)
 - Resolve Jira tickets and Gauzy tasks too → [Connectors](./connectors/jira.md)
 - Add an AI provider for the ambiguous middle → [AI providers](./ai/index.md)
+- **Require a login before anyone else can reach it** →
+  [Security & authentication](./security.md) · [Setting up SSO](./sso-setup.md)
+- Swap SQLite for Postgres or MySQL →
+  [Configuration → `[storage]`](./configuration.md#storage)
 - Every key in the file → [Configuration](./configuration.md)

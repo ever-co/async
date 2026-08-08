@@ -1,7 +1,7 @@
 ---
 sidebar_position: 6
 title: Security & authentication
-description: The threat model for a writable API, the optional [auth] block — local_trusted vs authenticated, the token and local providers, the role-to-endpoint table — and what to do if you are exposed right now.
+description: The threat model for a writable API, the optional [auth] block — local_trusted vs authenticated, the token, local and oauth providers, tenant isolation, the role-to-endpoint table — and what to do if you are exposed right now.
 ---
 
 # Security & authentication
@@ -173,15 +173,16 @@ refused and what you hold are in the log, not the response.
 
 ## The providers
 
-Two ship in the box. Pick by who is calling.
+Three ship in the box. Pick by who is calling.
 
 | Provider | For | Login form | Credential |
 | --- | --- | --- | --- |
 | [`token`](#token--machine-callers) | Machine callers, CI, monitoring, `curl` — and the quickest possible lockdown | No | `Authorization: Bearer …` |
-| [`local`](#local--humans) | Humans on the dashboard | Yes | Session token (bearer or cookie), or `Authorization: Basic …` |
+| [`local`](#local--humans) | Humans on the dashboard, with no external identity provider | Yes | Session token (bearer or cookie), or `Authorization: Basic …` |
+| [`oauth`](#oauth--browser-sso) | Humans who already have an account somewhere — and every SaaS deployment | No — one **button** per identity provider | Session token (bearer or cookie) |
 
-Only one provider is active at a time — `[auth] provider` names it. Both are in
-the default feature set, as `auth-token` and `auth-local`.
+Only one provider is active at a time — `[auth] provider` names it. All three are
+in the default feature set, as `auth-token`, `auth-local` and `auth-oauth`.
 
 ### `token` — machine callers
 
@@ -323,18 +324,156 @@ The route is **mounted only when the provider issues sessions**, so a
 `token`-only deployment does not serve it at all.
 
 :::warning Sessions are in-memory and per-process
-The session store is a map in the server's own memory. **A restart logs
-everyone out, and a second replica does not see the first replica's sessions.**
+The session store is a map in the server's own memory — for **both** the `local`
+and the `oauth` provider. **A restart logs everyone out, and a second replica
+does not see the first replica's sessions.**
 
-That is acceptable only because Ever Async runs a single writer today — SQLite
-storage and an in-process nudge scheduler mean `replicas: 1` is already the
-documented deployment (see
+That is acceptable only because Ever Async runs one replica today: the nudge
+scheduler is an in-process timer map, so `replicas: 1` is already the documented
+deployment whatever storage backend you pick (see
 [Self-hosting → Scaling later](./self-hosting.md#scaling-later)). If you ever run
 two, use the `token` provider, which is stateless.
 :::
 
 Expired sessions are evicted the moment anyone presents one, and the whole store
 is swept on each login, so dead entries do not accumulate.
+
+### `oauth` — browser SSO
+
+The provider a **SaaS** deployment runs, and the one to reach for when the people
+using the dashboard already have a Slack, Google, GitHub, Discord or Ever Gauzy
+account. Nothing to mint, no passwords to store, and no user list to keep in an
+environment variable.
+
+```toml
+[auth]
+mode = "authenticated"
+provider = "oauth"
+
+[auth.providers.oauth]
+base_url = "https://app-async.ever.co"   # required — callbacks are built from it
+allowed_domains = ["your-team.com"]      # read the warning below
+session_ttl_secs = 604800                # optional; 7 days, clamped 300..=2592000
+
+[auth.providers.oauth.slack]
+client_id = "1234567890.1234567890"
+client_secret_env = "EVERASYNC_SLACK_CLIENT_SECRET"
+```
+
+Five identity providers, each switched on by having a sub-section and off again
+with `enabled = false` inside it (which keeps the credentials). A sub-section
+whose name is not one of the five is a **startup error**, not one missing button.
+
+| Sub-section | Verified email comes from | Reports a workspace? |
+| --- | --- | --- |
+| `.slack` | `email_verified` on the OIDC userinfo | ✅ the **team id** — the no-picker path to a tenant |
+| `.discord` | `verified` on the profile | ✗ |
+| `.github` | `/user/emails`, which must be **primary *and* verified** | ✗ |
+| `.google` | `email_verified` on the OIDC userinfo | ✗ |
+| `.gauzy` | `emailVerifiedAt` or `isEmailVerified` | ✅ the Gauzy **`tenantId`** |
+
+Only `.gauzy` accepts a `base_url` of its own (default `https://api.gauzy.co`),
+because Ever Gauzy is the only one of the five a customer can deploy themselves;
+a `base_url` on any other section is a startup error rather than a key that
+quietly does nothing.
+
+The **redirect URI** is where first attempts fail, and it must match byte for
+byte:
+
+```
+{[auth.providers.oauth] base_url}/api/v1/auth/oauth/{provider-id}/callback
+```
+
+→ **[Setting up SSO](./sso-setup.md)** walks every console, scope and failure
+message. → **[Ever Gauzy SSO](./integrations/gauzy-sso.md)** for the Gauzy client
+registration.
+
+Four security properties worth stating explicitly:
+
+- **An unverified email is never an identity.** A missing verification flag
+  counts as unverified, never as "probably fine" — the email is what
+  `allowed_domains` and any invitation-by-email key off, so trusting an
+  unverified one would let someone claim an address they do not control.
+- **The `state` is single-use, capped and expires in 10 minutes.** Starting a
+  login is anonymous by definition, so without the cap anyone could grow the
+  pending map until the process died. PKCE `S256` is sent to the providers that
+  document support (Google, Discord); Slack, GitHub and Ever Gauzy do not, and
+  some authorization servers reject parameters they do not know.
+- **The finished session is handed over in the URL *fragment*** (`/#token=…`),
+  never the query string. A fragment is never sent to a server, so the token
+  stays out of access logs, out of `Referer` headers, and out of anything an
+  intermediary records.
+- **Every refusal says the same thing.** Replayed state, expired state, refused
+  code, unreachable provider, unverified email, disallowed domain — all redirect
+  back to the dashboard with one bare `#error=` code. Which one it was is in the
+  log, at `debug`, and nowhere else.
+
+:::danger Ever Async never holds a provider's token-signing secret
+Ever Gauzy signs every access token, in every tenant, with **one global HS256
+secret** — so anything holding it can mint a token for any user anywhere. A
+provider's access token is therefore treated as **opaque**: it is presented back
+to the provider once, and whatever the provider answers *is* the identity. No
+signature check, no JWT decode (not even an unverified one "for a hint"), and
+**no config key that accepts a signing key** — a section naming one
+(`jwt_secret`, `jwt_secret_env`, `signing_key`, `token_secret`) fails at startup
+with an explanation rather than being ignored.
+
+Two things fall out of that for free: a revoked provider token stops working here
+immediately instead of staying valid until it expires, and a Gauzy security
+incident cannot become an Ever Async one.
+:::
+
+:::warning `allowed_domains` is a decision, not a default
+With no allowlist, **any** account at these providers can complete a login —
+everyone on earth with a Google account, not only your colleagues. Startup logs a
+warning when the list is empty, because which answer is right depends entirely on
+whether tenancy is doing its job:
+
+- **Public SaaS — an empty list is correct.** A stranger who signs up lands in
+  their **own new, empty tenant** and can reach nothing but their own rows. Open
+  registration is the product.
+- **Private / single-tenant self-host — an empty list is wrong.** Every
+  successful login joins the one tenant that already holds your charter and your
+  channel policies. Set `allowed_domains = ["your-team.com"]`.
+
+Matching is on the whole domain after the `@`, case-insensitively. Subdomains are
+not implied: `ever.co` admits neither `mail.ever.co` nor `notever.co`.
+:::
+
+## Tenant isolation
+
+Every principal acts inside exactly one tenant, and **that tenant comes from the
+verified session — never from the request.** No `/api/v1` route reads a tenant
+from its path, its query string or its body, and none should ever be added: a
+caller who can name their tenant can name someone else's.
+
+Where a login's tenant actually comes from, most specific first:
+
+1. **A workspace binding.** A Slack login carries the team id it came from, and
+   an Ever Gauzy login carries its `tenantId`; if an installation bound that
+   workspace to a tenant, the login lands there with no picker. First-time
+   arrivals join as **`viewer`** — Slack asserting that someone is in team
+   `T0123` is a statement about that Slack, not a decision that they may retune
+   the tenant's policies. An operator promotes from there.
+2. **An existing membership**, including one an operator created by email address
+   before that person ever signed in. All memberships travel on the session, which
+   is what the dashboard's switcher and `switch-tenant` check against.
+3. **A fresh tenant**, slug derived from the email domain, with the new user as
+   its board. Colliding slugs are suffixed (`acme-2`), never shared.
+
+`POST /api/v1/auth/switch-tenant` is the one place a tenant id travels inbound,
+and `Principal::may_act_in` — consulted against the memberships on the session
+**this server minted** — is the entire security boundary of the endpoint. On
+success the session is **re-issued** bound to the new tenant, carrying the roles
+held *there*. The old token keeps working until it expires and stays bound to the
+old tenant; the token *is* the tenant, and there is no server-side "current
+tenant" pointer for a request to move.
+
+Isolation itself is enforced in the **storage layer**: `tenant` leads every
+primary key and every index. That is what makes open signup safe rather than
+reckless, and it is why the UI is not where the check lives.
+
+→ [Multi-tenancy](./architecture-multitenancy.md)
 
 ## Roles
 
@@ -359,8 +498,11 @@ string is what appears in the refusal log.
 | `POST` | `/ingress/{channel}` and `/ingress/{channel}/{*rest}` | **public** — [signature-verified instead](#ingress--slack-and-friends) | — |
 | `GET` | `/api/v1/auth/mode` | **public** | — |
 | `POST` | `/api/v1/auth/login` | **public** — mounted only when the provider issues sessions | — |
+| `GET` | `/api/v1/auth/oauth/{provider}/start` | **public** — a login cannot require a login. Mounted only with `[auth.providers.oauth]` | — |
+| `GET` | `/api/v1/auth/oauth/{provider}/callback` | **public** — the identity provider redirects a browser here. Same condition | — |
 | `GET` | dashboard static files | **public** — a login form has to load before anyone can log in | — |
 | `GET` | `/api/v1/auth/me` | any authenticated caller | — |
+| `POST` | `/api/v1/auth/switch-tenant` | any authenticated caller — **and only into a tenant they already belong to** | — |
 | `GET` | `/metrics` | `viewer` | `metrics.read` |
 | `GET` | `/api/v1/status` | `viewer` | `status.read` |
 | `GET` | `/api/v1/charter` | `viewer` | `charter.read` |
@@ -374,6 +516,12 @@ string is what appears in the refusal log.
 The split follows the role definitions exactly: reads are `viewer`, the two
 configuration writes are `operator`, and the one route that causes an outbound
 message to a human — `digest/send` — is `board`.
+
+`switch-tenant` is the odd one out because it is not gated by a **role** at all:
+any authenticated caller may call it, and what constrains them is **membership**.
+It re-issues the session bound to another tenant, carrying whatever roles they
+hold *there* — which may be higher or lower than the ones they held before. A
+tenant they do not belong to is a flat 403.
 
 In `local_trusted` mode every row above resolves to the local board principal,
 so nothing 401s and nothing 403s. The table describes what changes when you set
@@ -400,9 +548,25 @@ boundary on the routes in the table above.
 
 ## What stays public and why
 
-The allowlist is four path prefixes, matched on whole segments so `/ingressive`
-never inherits `/ingress`'s exemption. It is deliberately short and
-hand-audited: every entry is a hole in the gate and has to justify itself.
+The allowlist is **six** path prefixes, matched on **whole segments** so
+`/ingressive` never inherits `/ingress`'s exemption. It is deliberately short and
+hand-audited: every entry is a hole in the gate and has to justify itself, and it
+is pinned by a test so adding one means editing that test on purpose.
+
+```
+/ingress
+/healthz
+/api/v1/auth/login
+/api/v1/auth/mode
+/api/v1/auth/oauth/*/start
+/api/v1/auth/oauth/*/callback
+```
+
+The `*` stands for **exactly one** non-empty segment — an OAuth provider id — and
+never spans a `/`. `/api/v1/auth/oauth/*/start` therefore exempts those two
+routes and nothing else: a route added under that prefix later has to earn its
+own line rather than inherit one, and `/api/v1/auth/oauth/slack/link` would be
+gated like anything else.
 
 ### `/ingress/*` — Slack and friends
 
@@ -440,14 +604,35 @@ connections.
 
 A caller cannot present a session before it has one, and an unauthenticated
 dashboard has to be able to ask whether it should render a login form at all.
-`mode` reports the mode, the provider id and whether login exists. `login`
-verifies inside the provider, and fails exactly like every other credential
-failure.
+`mode` reports the mode in force, the provider id, whether login exists, and the
+`sso_providers` list — ids and labels only, i.e. **which buttons this deployment
+offers**, never anything about a user and never whether a given user exists.
+`sso_providers` is always present and is `[]` when no OAuth provider is
+configured. `login` verifies inside the provider, and fails exactly like every
+other credential failure.
 
 The dashboard's **static files** are also reachable without a credential — they
 are served as the router's fallback, outside the auth layer, because a login
 form has to load before anyone can log in. The data it then asks for is what the
 layer guards.
+
+### `/api/v1/auth/oauth/{provider}/start` and `/callback`
+
+Anonymous for the plainest of reasons: **a login flow cannot require a login.**
+The caller at `start` is by definition anonymous — that is what they came here to
+stop being — and the route hands back nothing but a redirect to the identity
+provider, which is public knowledge.
+
+The `callback` is anonymous for that reason and one more: the request is made by
+the *provider's* redirect, which carries no credential of ours and could not be
+given one. Neither route is unverified. `start` mints a **single-use, capped,
+10-minute `state`**; `callback` refuses anything whose `state` does not match a
+login this server actually started, and redeems the code server-to-server. A
+successful exchange is precisely what produces the first credential.
+
+**`/api/v1/auth/switch-tenant` is deliberately NOT on the list** — it re-issues a
+session, so it needs one to start with, and it is pinned out of the allowlist by
+the same test.
 
 ### `/metrics` is **not** public
 

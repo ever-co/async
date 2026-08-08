@@ -217,10 +217,13 @@ notify = false
 # session_ttl_secs = 604800                 # 7 days; clamped to 300..=2592000
 
 # Single sign-on — for people who already have an account somewhere. The
-# browser is redirected to Slack, Discord, GitHub or Google, comes back with a
-# verified email, and gets a session. Nothing to mint, no passwords to store.
-# A Slack login also reports which workspace it came from, which is how it
-# resolves to the right tenant with no picker in the way.
+# browser is redirected to Slack, Discord, GitHub, Google or Ever Gauzy, comes
+# back with a verified email, and gets a session. Nothing to mint, no passwords
+# to store. A Slack login also reports which workspace it came from — and an
+# Ever Gauzy login its tenantId — which is how either resolves to the right
+# tenant with no picker in the way.
+# Full walkthrough (redirect URIs, scopes, every failure message):
+#   https://docs-async.ever.co/sso-setup
 # [auth.providers.oauth]
 # # The public origin of THIS deployment. Every callback URL is built from it:
 # #     <base_url>/api/v1/auth/oauth/<provider>/callback
@@ -268,6 +271,20 @@ notify = false
 # [auth.providers.oauth.discord]
 # client_id = "0123456789012345678"
 # client_secret_env = "EVERASYNC_DISCORD_CLIENT_SECRET"
+#
+# [auth.providers.oauth.gauzy]
+# # Ever Gauzy is the ONLY section that also takes a `base_url`, because it is
+# # the only one of the five that is software you can deploy yourself. The other
+# # four have one deployment each, so a base_url on them is a startup error.
+# # Register the client once with POST /api/oauth/clients on your Gauzy.
+# base_url = "https://api.gauzy.co"       # optional — this is the default
+# client_id = "gauzy_..."
+# client_secret_env = "EVERASYNC_GAUZY_CLIENT_SECRET"
+# # NOTE: there is deliberately NO key here for a token-signing secret. Gauzy
+# # signs every token in every tenant with one global HS256 secret, so Ever Async
+# # never holds one and never verifies a token locally — it asks Gauzy who the
+# # caller is. A section naming `jwt_secret`, `signing_key` or `token_secret`
+# # fails at startup with an explanation rather than being ignored.
 
 # ── Channels ─────────────────────────────────────────────────────────────
 # [channels.slack]

@@ -1,14 +1,22 @@
 ---
 sidebar_position: 4
 title: Self-hosting
-description: Binary, Docker, compose and Kubernetes — plus TLS, the Windows excluded-port-range gotcha, and what to do when SQLite is no longer enough.
+description: Binary, Docker, compose and Kubernetes — the four storage drivers, authentication before you publish a hostname, TLS, the Windows excluded-port-range gotcha, and what to do when SQLite is no longer enough.
 ---
 
 # Self-hosting
 
-One static binary, one TOML file, embedded SQLite. `everasync serve` is a
-complete deployment — no database to provision, no queue, no external service
-required.
+One static binary, one TOML file, embedded SQLite **by default**. `everasync
+serve` is a complete deployment — no database to provision, no queue, no external
+service required. If you would rather it used Postgres (or MySQL), that is one
+config line: see [Choosing a storage backend](#choosing-a-storage-backend).
+
+:::danger Authentication is off by default
+`[auth] mode` defaults to `local_trusted`: **no credential is required and every
+caller is treated as a board principal.** That is right for a private network and
+wrong for anything reachable from the internet, because `/api/v1` is writable.
+Read [Security & authentication](./security.md) before you publish a hostname.
+:::
 
 ## Production hostnames
 
@@ -64,15 +72,61 @@ cargo build --release -p ever-async-cli \
   --no-default-features --features slack,github,openrouter
 ```
 
-Available features: `slack`, `discord`, `github`, `jira`, `gauzy`,
-`anthropic`, `openai`, `openrouter`, `gemini`, `grok`, `ollama`, `compat`,
-`novu`, `auth-token`, `auth-local`.
+Available features, by family:
+
+| Family | Features |
+| --- | --- |
+| Channels | `slack`, `discord` |
+| Connectors | `github`, `jira`, `gauzy` |
+| LLM | `anthropic`, `openai`, `openrouter`, `gemini`, `grok`, `ollama`, `compat` |
+| Notify | `novu` |
+| Auth | `auth-token`, `auth-local`, `auth-oauth` |
+| Storage | `postgres`, `orm` (and `orm-mysql`, which adds the MySQL driver) |
+
+Every one of them is in the `default` set. `memory` and `sqlite` storage are not
+features — they live in the core and are always available.
 
 A config that names a provider whose feature was compiled out fails at startup
-with a message listing what the binary *does* support — never silently. The two
-auth features additionally back the `everasync auth` subcommands: `auth token`
+with a message listing what the binary *does* support — never silently. Two of
+the auth features additionally back an `everasync auth` subcommand: `auth token`
 needs `auth-token`, `auth hash` needs `auth-local`, and each says so by name if
-you trimmed it out. See [Security & authentication](./security.md).
+you trimmed it out. `auth-oauth` backs no subcommand — the credentials it
+consumes are issued by Slack, Discord, GitHub, Google or Ever Gauzy, not by this
+binary. See [Security & authentication](./security.md).
+
+### Choosing a storage backend
+
+`[storage] driver` picks one of four, and it is the decision that governs how
+many replicas you can run:
+
+| `driver` | What it is | Replicas |
+| --- | --- | --- |
+| `"sqlite"` **(default)** | One file at `[storage] path`. Nothing to provision | **One** |
+| `"postgres"` | Several replicas share one database. `url_env` is required | Many (but read [Scaling later](#scaling-later)) |
+| `"orm"` | The same storage over SeaORM: SQLite, Postgres **or MySQL** from one implementation, with versioned migrations. `url_env` picks the database by URL scheme; with no `url_env` it opens `path` as SQLite | Depends on the URL |
+| `"memory"` | Ephemeral — everything is lost on restart | Trying it out, tests |
+
+```toml
+# The default: nothing to run.
+[storage]
+driver = "sqlite"
+path = "/app/data/everasync.db"
+```
+
+```toml
+# Postgres. The connection string carries a password, so the file only names
+# the variable holding it.
+[storage]
+driver = "postgres"
+url_env = "EVERASYNC_DATABASE_URL"   # postgresql://everasync:…@postgres:5432/everasync
+pool_size = 16
+```
+
+An unknown `driver` **refuses to start** and lists the ids this binary can
+actually open, rather than quietly falling back to a local file. Switching an
+existing install to `driver = "orm"` is one word — the same `everasync.db` is
+adopted and migrated in place, and the switch is reversible. Full key reference:
+[Configuration → `[storage]`](./configuration.md#storage).
 
 ### The dashboard
 
@@ -146,8 +200,8 @@ docker compose up -d
 Nothing special is required — one Deployment, one Service, one Ingress. Four
 things to get right:
 
-**1. State.** SQLite is a file. Use a `PersistentVolumeClaim` and **one
-replica**:
+**1. State.** With the default `driver = "sqlite"` the database is a file: use a
+`PersistentVolumeClaim` and **one replica**.
 
 ```yaml
 spec:
@@ -155,6 +209,11 @@ spec:
   strategy:
     type: Recreate               # never two pods on one RWO volume
 ```
+
+With `driver = "postgres"` there is no volume to mount and no `Recreate` strategy
+needed — but keep `replicas: 1` anyway until the nudge scheduler and the session
+store are shared. Both are still per-process; see
+[Scaling later](#scaling-later).
 
 **2. Config and secrets, separately.** The TOML in a `ConfigMap`, the values in
 a `Secret` — the `*_env` rule maps onto Kubernetes exactly:
@@ -200,8 +259,21 @@ tokens_env = "EVERASYNC_API_TOKENS"
 
 `EVERASYNC_API_TOKENS` goes in the same `Secret` as everything else — the
 `*_env` rule is unchanged. Mint the values with `everasync auth token`. The
-`token` provider is stateless, unlike the `local` provider's in-memory
-sessions, so it is also the one that survives a pod restart cleanly.
+`token` provider is stateless, unlike the `local` and `oauth` providers'
+in-memory sessions, so it is also the one that survives a pod restart cleanly.
+
+For humans rather than machines, `provider = "local"` gives the dashboard a
+password form, and `provider = "oauth"` gives it browser SSO against Slack,
+Discord, GitHub, Google and Ever Gauzy — nothing to mint and no passwords to
+store. Follow **[Setting up SSO](./sso-setup.md)** for the exact redirect URIs
+and scopes.
+
+:::warning A `subPath` ConfigMap mount never hot-reloads
+Ever Async reads `everasync.toml` once, at startup, and the standard mount above
+is a `subPath` mount — which the kubelet resolves once when the container starts
+and **never** refreshes. Editing the ConfigMap changes nothing in the running
+pod. `kubectl rollout restart deployment/everasync` after every config change.
+:::
 
 Leave `/ingress/*` and `/healthz` out of any `nginx.ingress.kubernetes.io/auth-*`
 annotation you add at the Ingress: Slack cannot satisfy a basic-auth challenge
@@ -229,10 +301,12 @@ replay attacks rejects requests that look stale, and clock skew reads as skew.
 Two more:
 
 - **Only `/ingress/*` needs to be reachable from the internet.** Slack must
-  reach it; nothing else must. (Ever Async's own auth allowlist is four
-  prefixes — `/ingress`, `/healthz`, and the two `/api/v1/auth/{mode,login}`
-  routes the dashboard needs before it holds a credential — but that is the
-  *app's* gate, not a reason to publish them.)
+  reach it; nothing else must. (Ever Async's own auth allowlist is six
+  prefixes — `/ingress`, `/healthz`, `/api/v1/auth/mode`, `/api/v1/auth/login`
+  and the two SSO browser routes `/api/v1/auth/oauth/*/{start,callback}` — but
+  that is the *app's* gate, not a reason to publish them. If you use SSO, the
+  callback route **does** have to be reachable by the person's browser, which is
+  what `[auth.providers.oauth] base_url` names.)
 - **`/api/v1` is a writable API, and authentication is off by default.**
   `PUT /api/v1/charter` rewrites the rules every nudge cites, `PUT
   /api/v1/policies/…` can silence the bot in a channel, and `POST
@@ -253,35 +327,50 @@ role-to-endpoint table, and a lockdown checklist if you are exposed right now.
 
 ## Backups
 
-Everything that matters is the SQLite file at `[storage] path`: events,
-policies, the stored charter, pending nudges and context records. Copy it on a
-schedule.
+Everything that matters is in the storage backend: events, policies, the stored
+charter, pending nudges, context records, and — once anyone signs in — tenants,
+memberships and workspace bindings.
 
-Use the SQLite backup API rather than `cp` on a live file:
+**On `sqlite` (and `orm` pointed at a file)** that is the single file at
+`[storage] path`. Copy it on a schedule, and use the SQLite backup API rather
+than `cp` on a live file:
 
 ```bash
 sqlite3 /app/data/everasync.db ".backup '/backup/everasync-$(date +%F).db'"
 ```
 
-Losing it is not catastrophic — Ever Async re-learns from traffic — but you
-lose per-conversation policies and the charter, so a restore is cheaper than a
-re-setup.
+**On `postgres` (and `orm` with a server URL)** Ever Async is an ordinary
+database client: your existing `pg_dump` / WAL-archiving story covers it, and
+there is nothing on the container's filesystem worth keeping.
+
+Losing it is not catastrophic — Ever Async re-learns from traffic — but you lose
+per-conversation policies, the charter, and every tenant membership, so a restore
+is cheaper than a re-setup.
 
 ## Scaling later
 
-SQLite is a deliberate MVP choice: *"easy to run" beats scale we do not have
-yet.* When a deployment outgrows it, the `Storage` trait is the exit — a
-Postgres implementation slots in behind the same schema (events, seen events,
-policies, settings, pending nudges, nudges, contexts) without touching the
-pipeline or any plugin.
+SQLite is the *default*, not the only option, and it is a deliberate one:
+*"easy to run" beats scale most self-hosters do not have.* The `Storage` trait is
+the exit, and it has been used — `memory`, `sqlite`, `postgres` and `orm` all
+implement the same interface, tenant column included, so moving off SQLite is one
+config line and no code.
 
-Before running more than one replica, two things must change:
+Before running more than one replica, three things must be true:
 
-1. **Storage.** SQLite on a shared volume is not a multi-writer database.
-2. **The nudge scheduler.** It is an in-process `tokio` delay map. Two replicas
-   would each arm their own timer for the same message and **double-nudge** the
-   author — the worst failure this product has. Pending nudges are persisted
-   and restorable, but the timers themselves are per-process.
+1. **Storage is not a file.** SQLite on a shared volume is not a multi-writer
+   database. ✅ **Solved** — set `driver = "postgres"` (or `"orm"` with a
+   Postgres/MySQL URL). Idempotent event claiming is a database-level operation,
+   so de-duplication stays correct across replicas.
+2. **The nudge scheduler.** ⚠️ **Still open.** It is an in-process `tokio` delay
+   map. Two replicas would each arm their own timer for the same message and
+   **double-nudge** the author — the worst failure this product has. Pending
+   nudges are persisted, but the timers are per-process and nothing elects a
+   single holder.
+3. **Sessions.** ⚠️ **Still open for `local` and `oauth`.** Both keep their
+   session store in process memory, so a second replica does not see the first
+   one's sessions and a restart logs everyone out. The `token` provider is
+   stateless and unaffected.
 
-Until both are addressed: **one instance, one SQLite file, regular copies of
-`/app/data`.**
+So today: **one replica.** Point it at Postgres if you want your existing
+backup and HA story to cover it, or if you are preparing for the scheduler work
+— but do not raise `replicas` yet.

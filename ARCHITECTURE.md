@@ -6,27 +6,40 @@
 ## Design priorities (in order)
 
 1. **Extreme speed / easy to run** — one static binary, one TOML file,
-   embedded SQLite, zero external services required. `everasync serve` is a
-   complete deployment. LLM and Novu are optional; the heuristic path costs
-   microseconds and no tokens.
+   embedded SQLite by default, zero external services required. `everasync
+   serve` is a complete deployment. LLM, Novu and auth are all optional; the
+   heuristic path costs microseconds and no tokens.
 2. **Extreme modularity** — the core crate never names Slack, GitHub, or any
-   platform. Four object-safe traits are the entire extension surface.
+   platform. Five object-safe traits are the entire extension surface.
    Plugins depend on `ever-async-core` and nothing else; the CLI assembles
    them behind cargo features, so any plugin compiles out cleanly.
 3. **Polite by default** — nudges are always private, sensitivity defaults to
    `conservative` (high precision over recall), and every nudge cites the
    team's own charter. False positives are the product's #1 kill risk.
 
+## Toolchain
+
+`rust-toolchain.toml` pins **1.94**; the workspace `rust-version` (MSRV) is
+**1.85**, and `clippy.toml` pins `msrv = "1.85"` to match. That split is
+deliberate and mirrors ever-os: the toolchain tracks what *dependencies* need
+(SeaORM 2 and the sqlx 0.9 stack under it declare `rust-version = 1.94`, and
+cargo refuses to build them on anything older), the MSRV tracks what the *code*
+needs. `ever-async-storage-orm` is the only crate that needs 1.94, and it says so
+in its own `rust-version`. Edition 2021, `rustfmt.toml` `max_width = 100`.
+
 ## Crate tiers (mirrors ever-co/ever-os)
 
 ```
 Tier 0  crates/core          ever-async-core      types · traits · pipeline · policy ·
-                                                  metrics · storage
-Tier 1  crates/plugins/*     channel-slack, channel-discord,
-                             connector-github, connector-jira, connector-gauzy,
-                             llm-shared + llm-{openai,openrouter,anthropic,
-                                              gemini,grok,ollama,compat},
-                             notify-novu
+                                                  metrics · storage (memory + sqlite) ·
+                                                  auth · tenancy
+Tier 1  crates/plugins/*     channels    channel-slack, channel-discord
+                             connectors  connector-github, connector-jira, connector-gauzy
+                             llm         llm-shared + llm-{openai,openrouter,anthropic,
+                                                            gemini,grok,ollama,compat}
+                             notify      notify-novu
+                             auth        auth-token, auth-local, auth-oauth
+                             storage     storage-postgres, storage-orm
 Tier 2  crates/server        axum HTTP surface (library)
         crates/cli           the `everasync` binary — the only place plugins meet
 ```
@@ -50,7 +63,7 @@ The LLM layer is optional throughout: deterministic heuristics settle the
 textbook cases for free, and the model is consulted only for the ambiguous
 middle, only when sensitivity is `balanced` or `high`.
 
-## The four traits
+## The five traits
 
 - `ChannelPlugin` — `ingest(IngressRequest) -> IngressOutcome` (verify
   signature, normalize webhooks into `InboundEvent`s / `SlashCommand`s /
@@ -62,6 +75,43 @@ middle, only when sensitivity is `balanced` or `high`.
   (private nudge suggestions). Optional; the pipeline degrades gracefully.
 - `NotifyProvider` — out-of-band delivery (weekly digests via Novu, email…).
   Optional.
+- `AuthProvider` — `authenticate(Credential) -> Principal`, plus an optional
+  `login` for providers that issue sessions. Optional: with none configured the
+  server stays in `AuthMode::LocalTrusted` and every caller is the local board
+  principal. This is the trait `ever-co/ever-os` specifies in
+  `docs/spec/15-auth-and-deployment.md` but never implemented; the shape is kept
+  identical so an ever-os provider lifts across unchanged.
+
+Two rules bind every `AuthProvider`: **every** failure returns
+`AsyncError::Unauthorized` with the same generic message (the discriminator goes
+to a `tracing` event, so a caller cannot enumerate users), and any secret
+comparison is constant-time.
+
+## Auth and tenancy
+
+Three auth providers ship — `token` (static `user:role:secret` entries),
+`local` (Argon2id users → sessions), and `oauth` (browser SSO against **five**
+identity providers: Slack, Discord, GitHub, Google and Ever Gauzy). `[auth]
+provider` names exactly one. Roles are ordinal: `viewer < operator < board`.
+
+A provider's access token is treated as **opaque** — presented back to the
+provider, and whatever the provider answers *is* the identity. No signature
+check, no JWT decode, and no config key that accepts a signing key: Ever Gauzy
+signs every token in every tenant with one global HS256 secret, so holding it
+would mean being able to mint tokens for anyone.
+
+`Principal` carries the tenant it is acting in plus every tenant it may switch
+to, and **every scoped storage call derives its tenant from that verified
+principal** — never from a path segment, query parameter, header or body field.
+`POST /api/v1/auth/switch-tenant` is the only place a tenant id travels inbound;
+it is checked against the caller's own memberships and re-issues the session.
+Self-hosting is a tenant count of one, not a special case.
+
+`crates/server` re-exports `OAuthProvider` concretely because the browser flow
+needs `authorize_url` / `exchange` / `mint_session`, none of which the
+type-erased trait object can express. Registering the provider without also
+handing the server that concrete handle compiles, starts, and then 404s every
+login route.
 
 ## Pipeline walk
 
@@ -94,9 +144,13 @@ suggested text, so no server-side session exists to expire and a restart never
 orphans a live button. Pressing it posts the rewrite into the thread, always
 attributed to the author — the bot does not impersonate people.
 
-Pending nudges are persisted and restored at startup, so a deploy no longer
-drops the queue. Firing is still guarded by the self-correction check, so a
-restored nudge that is no longer warranted is dropped rather than sent late.
+Pending nudges are **persisted**, and `Pipeline::start_background` restores them
+(and starts the scheduled digest loop). ⚠️ **The CLI does not call it today**, so
+in a shipped binary a restart drops the pending queue and scheduled digests do
+not fire — use `POST /api/v1/digest/send` from a cron job. That is an accepted
+trade-off: missing one nudge is strictly better than double-nudging. Whenever it
+is restored, firing is still guarded by the self-correction check, so a restored
+nudge that is no longer warranted is dropped rather than sent late.
 
 ## Sensitivity model
 
@@ -108,10 +162,32 @@ restored nudge that is no longer warranted is dropped rather than sent late.
 
 ## Storage
 
-`Storage` trait; `SqliteStorage` (embedded, default, single file) and
-`MemoryStorage` (tests/ephemeral). Postgres later as a third impl — schema is
-four tables (events, policies, nudges, contexts). No ORM; storage is not the
-interesting part of this system and must never become a deployment burden.
+One `Storage` trait, four implementations, chosen at runtime by
+`[storage] driver`:
+
+| `driver` | Impl | Crate |
+|---|---|---|
+| `memory` | `MemoryStorage` | `crates/core` |
+| `sqlite` **(default)** | `SqliteStorage` (rusqlite) | `crates/core`, `sqlite` feature |
+| `postgres` | `PostgresStorage` (tokio-postgres + deadpool) | `crates/plugins/storage-postgres` |
+| `orm` | `OrmStorage` (SeaORM — SQLite/Postgres/MySQL from one query set, versioned migrations) | `crates/plugins/storage-orm` |
+
+An unrecognised driver id is a startup error listing what the binary supports,
+never a silent fallback. Nothing above the storage layer knows which backend is
+running.
+
+Ten tables. Seven are tenant-scoped — `events`, `seen_events`, `policies`,
+`settings`, `pending_nudges`, `nudges`, `contexts` — with `tenant` leading every
+primary key and index (without it a single global `settings.key='charter'` row
+would cap the deployment at one charter). Three are tenancy-only: `tenants`,
+`memberships`, `workspace_bindings`. A pre-tenancy database is migrated in place,
+one table per transaction, with every existing row assigned to `DEFAULT_TENANT`.
+
+The hand-written SQLite and Postgres backends drifted from each other — the
+Postgres one grew indexes the SQLite one never got — which is why `orm` describes
+the schema **once**, in `crates/plugins/storage-orm/src/migration/`. It ships
+*beside* the other two rather than replacing them, and adopts an existing
+`everasync.db` in place, so switching is one word and reversible.
 
 ## Config
 
@@ -119,6 +195,13 @@ One TOML file; per-plugin sections passed through as raw tables
 (`[channels.slack]`, `[connectors.gauzy]`…), each plugin deserializes its own
 shape — the core stays ignorant of plugin config. Secrets are always
 `*_env = "VAR_NAME"` indirections; values live only in the environment.
+
+Assembly rules: an **absent** section silently disables its plugin (compiled in,
+unregistered); a **present but rejected** section is a hard startup error.
+`[llm]` and `[auth]` are the exception in one direction — naming a provider with
+no matching `providers.<id>` section is an error, and for `[auth]` booting anyway
+would serve a writable API with no credential. `[storage]` is not optional at
+all.
 
 ## Why not X
 

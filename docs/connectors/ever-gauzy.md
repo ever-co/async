@@ -54,6 +54,18 @@ organization_id = "..."
 
 ### How it resolves
 
+**Links first**, then inference. The two paths are separate, and only the second
+one needs a `user_map` entry.
+
+**1 — Task links the author already posted** (needs `[policy] unfurl_links`, on
+by default). Any URL on the `app_base_url` host that names a task id is claimed,
+the task is fetched, and it is returned at **0.95**. A linked task is shown
+**whatever its status** — "completed" is exactly the answer the reader of that
+link needs — and no `user_map` entry is involved, because the id is exact. A URL
+on any other host is silently left to the other connectors: no item, no error.
+
+**2 — Vague references** (*"my last task"*):
+
 1. Map `author.id` through `user_map` to a Gauzy employee id. **No mapping →
    no result** (a normal answer, not an error).
 2. Pull that employee's short recent tail of tasks (10 per resolve).
@@ -61,12 +73,26 @@ organization_id = "..."
    `completed`, `done`, `closed`, `cancelled`, `canceled` — matched
    case-insensitively. **A missing or unrecognised status counts as open**, on
    the principle that a stale candidate beats a silently dropped one.
-4. Score by recency plus title-token overlap with the message text.
-5. Return `ContextItem { kind: Task, url, status, confidence }`.
+4. Drop any task already answered from a link in step 1, so the same task is
+   never offered twice.
+5. Score by recency plus title-token overlap with the message text, capped at
+   `0.80`.
+6. Return `ContextItem { kind: Task, url, status, confidence }`.
 
-### The 0.8 confidence cap
+Inferred items all point at the tasks **dashboard** rather than a single task:
+Gauzy's per-task deep-link route varies by workspace layout, and a link that
+lands somewhere wrong is worse than one that lands on the list. A task resolved
+from a posted URL keeps **the URL as posted**, which is known to work.
 
-Every Gauzy item is capped at **0.80**, no matter how good the match looks:
+| Path | Confidence |
+| --- | --- |
+| Named by a **URL** in the message | **0.95** |
+| Inferred — most recent open task, by recency + title overlap | ≤ **0.80** (the cap) |
+
+### The 0.8 confidence cap on *inferred* matches
+
+Every **inferred** Gauzy item is capped at **0.80**, no matter how good the match
+looks. A pasted link is exempt, because it is not a guess:
 
 ```rust
 /// Hard ceiling on confidence: user_map and the task filter are hand-mapped
@@ -79,8 +105,12 @@ The cap is honest about what the MVP knows. A hand-maintained user map can be
 stale, and "the author's most recent open task" is an inference, not a lookup.
 With the default `[policy] min_confidence = 0.7` a good Gauzy match still posts
 a card; raise the threshold above `0.8` and this connector stops posting
-publicly at all — which is the intended escape hatch if the mapping is not
-trustworthy yet.
+*inferred* matches publicly at all — which is the intended escape hatch if the
+mapping is not trustworthy yet. Links keep working, because a link is exact.
+
+A link is still scored below the `0.99` GitHub and Jira use, because the Gauzy
+deep-link shape is not finalized and the route matched may not stay the canonical
+one.
 
 Scoring, for reference: the most recently active task starts at `0.5` and each
 older one loses `0.05` (floor `0.1`); title-token overlap with the message adds
@@ -128,9 +158,23 @@ a 404 is usually `base_url` pointing at the web app instead of the API — note
 that `base_url` and `app_base_url` are **different hosts** on Gauzy Cloud
 (`api.gauzy.co` vs `app.gauzy.co`).
 
+## Ever Gauzy SSO is a different thing
+
+This page is the **connector**: a service token that reads tasks out of Gauzy so
+`"my last task"` resolves. It has nothing to do with **Ever Gauzy SSO**, which is
+an *auth provider* letting a person signed in at `app.gauzy.co` sign in to the
+Ever Async dashboard — different config block (`[auth.providers.oauth.gauzy]`),
+different credential (an OAuth client, not an API token), different crate
+(`auth-oauth`, not `connector-gauzy`).
+
+A deployment can run either, both, or neither. →
+[Ever Gauzy SSO](../integrations/gauzy-sso.md)
+
 ## Behaviour and limits
 
 - **10 tasks per resolve.** The author's recent tail, not their backlog.
+- **Task links need no `user_map` entry**, and are returned whatever the task's
+  status.
 - **6-second timeout**, counted as
   `ever_async_connector_calls_total{connector="gauzy",outcome="timeout"}`.
 - **Read-only.** Ever Async never creates or transitions a Gauzy task.

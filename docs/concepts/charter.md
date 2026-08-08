@@ -97,10 +97,10 @@ flowchart LR
     B["charter saved at runtime<br/>(storage: settings)"] -->|"overrides"| C
 ```
 
-- `[charter]` in `everasync.toml` is the **default** — what a fresh install
-  cites.
-- A charter saved at runtime is stored in the database and takes precedence
-  from then on, for every conversation.
+- `[charter]` in `everasync.toml` is the **default** — what a fresh install, and
+  any tenant that has never saved one, cites.
+- A charter saved at runtime is stored in the database **against that tenant**
+  and takes precedence from then on, for every conversation in it.
 
 The pipeline reads the stored charter on every nudge, so an edit applies
 immediately without a restart. If the lookup fails for any reason, it falls
@@ -108,19 +108,42 @@ back to the configured default and logs a warning — a broken read never
 silences a nudge.
 
 :::note Editing at runtime
-`GET /api/v1/charter` returns the rules in force. The dashboard writes through
-`Pipeline::set_charter`; there is no `PUT /api/v1/charter` route in the current
-server — the read endpoint and the config file are the two supported paths
-today.
+`GET /api/v1/charter` returns the rules in force and `PUT /api/v1/charter`
+replaces them — both are served, and the dashboard uses exactly these.
+
+```bash
+curl -s http://localhost:8100/api/v1/charter
+curl -X PUT http://localhost:8100/api/v1/charter \
+  -H 'content-type: application/json' \
+  -d '{"rules":["Lead with the ask.","Link the artifact."]}'   # → 204 No Content
+```
+
+Two validations, both `400`, and neither disturbs what is already stored:
+
+- **An empty `rules` array is rejected.** The charter is the justification a
+  nudge carries, so saving none would silently turn every nudge into an
+  unexplained correction.
+- **A rule longer than 500 characters is rejected.** A rule is a sentence a nudge
+  quotes back to an author, not a policy document.
+
+The write needs the **`operator`** role (action `charter.write`) when
+`[auth] mode = "authenticated"`; the read needs `viewer`. Under the default
+`local_trusted` mode both pass with no credential.
 :::
 
-## One charter per deployment
+## One charter per tenant
 
-The charter is workspace-wide, not per-channel. Two teams that genuinely need
-different rules should run two deployments — the charter is what the whole
-product cites, and per-channel charters would turn every nudge into a question
-of *which* rules applied.
+The charter is **tenant-wide**, not per-channel. `GET`/`PUT /api/v1/charter` act
+on the tenant of the *verified principal* — never on a tenant named in the
+request — and the stored row is keyed `(tenant, 'charter')`, so one customer's
+charter can never overwrite another's.
+
+For a self-hosted install that is a distinction without a difference: there is
+one implicit tenant, and the charter is simply workspace-wide. Two teams inside
+one self-hosted deployment that genuinely need different rules should run two
+deployments — per-channel charters would turn every nudge into a question of
+*which* rules applied.
 
 Per-channel *behaviour* is a different thing, and that is what
-[policy](./policy.md) is for: on/off, sensitivity, delay and quiet hours are
-all per conversation.
+[policy](./policy.md) is for: on/off, sensitivity, delay and quiet hours are all
+per conversation.

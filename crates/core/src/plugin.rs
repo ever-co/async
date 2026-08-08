@@ -1,11 +1,18 @@
 //! Plugin traits — the entire extension surface of Ever Async.
 //!
-//! Four kinds of plugin, all object-safe, all swappable:
+//! Five kinds of plugin, all object-safe, all swappable:
 //! - [`ChannelPlugin`]  — moves messages in/out of a platform (Slack, Discord, ...)
 //! - [`ConnectorPlugin`] — resolves references into context (GitHub, Jira, Gauzy, ...)
 //! - [`LlmProvider`]     — classification + rewrite suggestions (OpenAI, OpenRouter,
 //!   Anthropic, Gemini, Grok, Ollama, ...)
 //! - [`NotifyProvider`]  — out-of-band delivery (Novu, email, ...)
+//! - [`AuthProvider`]    — turns a credential into a [`Principal`] (static tokens,
+//!   local Argon2id users, browser SSO). Optional: with none configured the server
+//!   runs in [`crate::auth::AuthMode::LocalTrusted`].
+//!
+//! Storage is deliberately NOT in that list: [`crate::storage::Storage`] is a trait
+//! with several implementations, but it is infrastructure the core owns rather than
+//! an extension point a third party plugs into.
 //!
 //! Plugins depend ONLY on `ever-async-core`. The core never depends on a plugin.
 //! (LLM plugins may additionally share `ever-async-llm-shared`, which is itself

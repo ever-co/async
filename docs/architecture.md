@@ -16,28 +16,49 @@ you need is here.
 ## Design priorities, in order
 
 1. **Extreme speed / easy to run.** One static binary, one TOML file, embedded
-   SQLite, zero external services. `everasync serve` is a complete deployment.
-   The heuristic path costs microseconds and no tokens.
+   SQLite by default, zero external services. `everasync serve` is a complete
+   deployment. The heuristic path costs microseconds and no tokens.
 2. **Extreme modularity.** The core crate never names Slack, GitHub or any
-   platform. **Four object-safe traits are the entire extension surface.**
+   platform. **Five object-safe traits are the entire extension surface.**
    Plugins depend on `ever-async-core` and nothing else; the CLI assembles them
    behind cargo features, so any plugin compiles out cleanly.
 3. **Polite by default.** Nudges are always private, sensitivity defaults to
    conservative, and every nudge cites the team's own charter. False positives
    are the product's #1 kill risk.
 
+## Toolchain
+
+| | Version | Why |
+| --- | --- | --- |
+| Pinned toolchain (`rust-toolchain.toml`) | **1.94** | SeaORM 2 and the sqlx 0.9 stack under it declare `rust-version = 1.94`; cargo refuses to build them on anything older |
+| Workspace MSRV (`Cargo.toml` `rust-version`) | **1.85** | What the code itself needs. Every crate except `ever-async-storage-orm` still compiles on it, and `clippy.toml` pins `msrv = "1.85"` |
+| Edition | 2021 | `rustfmt.toml`: `max_width = 100`, Unix newlines |
+
+The split is deliberate and mirrors `ever-co/ever-os`: **the toolchain tracks
+what dependencies need, the MSRV tracks what the code needs.** rustup reads
+`rust-toolchain.toml` on the first `cargo` command, so no manual selection is
+needed.
+
 ## Crate tiers
 
 ```
-Tier 0  crates/core          ever-async-core   types · traits · pipeline · policy · storage · metrics
-Tier 1  crates/plugins/*     channel-slack, channel-discord,
-                             connector-github, connector-jira, connector-gauzy,
-                             llm-shared, llm-anthropic, llm-openai, llm-openrouter,
-                             llm-gemini, llm-grok, llm-ollama, llm-compat,
-                             notify-novu
+Tier 0  crates/core          ever-async-core   types · traits · pipeline · policy · storage ·
+                                               metrics · auth · tenancy
+Tier 1  crates/plugins/*     channels    channel-slack, channel-discord
+                             connectors  connector-github, connector-jira, connector-gauzy
+                             llm         llm-shared, llm-anthropic, llm-openai, llm-openrouter,
+                                         llm-gemini, llm-grok, llm-ollama, llm-compat
+                             notify      notify-novu
+                             auth        auth-token, auth-local, auth-oauth
+                             storage     storage-postgres, storage-orm
 Tier 2  crates/server        axum HTTP surface (library)
         crates/cli           the `everasync` binary — the only place plugins meet
 ```
+
+Twenty plugin crates in five families. `memory` and `sqlite` storage are not in
+that list because they live in the core itself (`crates/core/src/storage.rs`) and
+are always available; `storage-postgres` and `storage-orm` are the two that ship
+as plugins behind cargo features.
 
 **The dependency rule: plugins depend only on Tier 0. The core never depends on
 a plugin. The CLI is the composition root.**
@@ -49,14 +70,28 @@ flowchart TD
     CLI --> P2["connector-*"]
     CLI --> P3["llm-*"]
     CLI --> P4["notify-*"]
+    CLI --> P5["auth-*"]
+    CLI --> P6["storage-*"]
     SRV --> CORE["crates/core"]
     P1 --> CORE
     P2 --> CORE
     P3 --> CORE
     P4 --> CORE
+    P5 --> CORE
+    P6 --> CORE
     P3 --> SHARED["llm-shared<br/>(prompts + parsing)"]
     SHARED --> CORE
 ```
+
+:::note `auth-oauth` is the one plugin the server also holds concretely
+`crates/server` re-exports `ever_async_auth_oauth::OAuthProvider` and takes it as
+a typed argument to `router_with_sso`. The registry only ever sees the
+type-erased `dyn AuthProvider`, and the browser flow needs `authorize_url`,
+`exchange` and `mint_session` — none of which a "verify this credential" trait
+can express. Registering the provider **without** also passing the concrete
+handle compiles, starts, reports `provider = "oauth"`, and then 404s every login
+route.
+:::
 
 `llm-shared` is the one horizontal: it holds the two prompts every provider
 sends and the strict-JSON parsing of the classifier reply. It is itself
@@ -148,9 +183,34 @@ so a caller cannot tell "unknown subject" from "bad secret" from "expired
 session" and enumerate users — the discriminator belongs in a `tracing` event.
 And any secret comparison MUST be constant-time. `supports_login` is how the
 dashboard knows whether to render a password form (`local`) or ask for a token
-(`token`).
+(`token`); the `oauth` provider reports `false` because signing in is a redirect,
+not a form.
 
-→ [Security & authentication](./security.md)
+Three implementations ship, and `[auth] provider` names exactly one:
+
+| id | Crate | Credential | Login form |
+| --- | --- | --- | --- |
+| `token` | `auth-token` | `Authorization: Bearer` — static `user:role:secret` entries | No |
+| `local` | `auth-local` | Argon2id users → session token (bearer or `everasync_session` cookie), or HTTP Basic | Yes |
+| `oauth` | `auth-oauth` | Browser SSO against **five** identity providers — Slack, Discord, GitHub, Google and **Ever Gauzy** | No — one button each |
+
+→ [Security & authentication](./security.md) · [Setting up SSO](./sso-setup.md)
+
+## Tenancy
+
+`Principal` carries the tenant it is acting in **right now**, plus every tenant it
+may switch to. Every scoped storage call derives its tenant from that verified
+principal — never from a path segment, query parameter, header or body field,
+because a caller who can name their tenant can name someone else's.
+
+`POST /api/v1/auth/switch-tenant` is the single place a tenant id travels inbound,
+and it is checked against the caller's own memberships before anything happens;
+success **re-issues the session** bound to the new tenant rather than moving a
+server-side pointer. Self-hosting is a tenant count of one, not a special case:
+`Principal::local_trusted()` sits in `DEFAULT_TENANT` and the machinery is
+invisible.
+
+→ [Multi-tenancy](./architecture-multitenancy.md)
 
 ## The domain types
 
@@ -345,18 +405,65 @@ The assembly rules:
 - **An absent section silently disables the plugin.** Compiled in, unregistered.
 - **A present-but-rejected section is a hard startup error.** No half-configured
   plugin ever runs.
-- LLM providers are the one exception in one direction: naming a provider in
-  `[llm]` without a `[llm.providers.<id>]` section **is** an error, because the
-  operator asked for something the binary cannot deliver.
+- `[llm]` and `[auth]` are the exception in one direction: naming a provider
+  without a matching `providers.<id>` section **is** an error, because the
+  operator asked for something the binary cannot deliver. For `[auth]` that is
+  not merely tidy — booting anyway would serve a writable API with no credential
+  to an operator who believes it is closed.
+- **`[storage]` is not optional at all.** The pipeline cannot run without
+  storage, so every branch either returns a live backend or refuses to start.
 
 ## Storage
 
-A `Storage` trait with two implementations: `SqliteStorage` (embedded, default,
-one file) and `MemoryStorage` (tests, ephemeral). The schema is seven tables —
-`events`, `seen_events`, `policies`, `settings`, `pending_nudges`, `nudges`,
-`contexts`. No ORM: storage is not the interesting part of this system and must
-never become a deployment burden. A Postgres implementation slots in behind the
-same trait.
+One `Storage` trait, **four implementations**, selected at runtime by
+`[storage] driver`. Nothing above the storage layer knows which one is running.
+
+| `driver` | Implementation | Where it lives | Notes |
+| --- | --- | --- | --- |
+| `"memory"` | `MemoryStorage` | `crates/core` | Ephemeral. Tests and trying it out |
+| `"sqlite"` **(default)** | `SqliteStorage` (rusqlite) | `crates/core`, `sqlite` feature | One file, one writer — so one replica |
+| `"postgres"` | `PostgresStorage` (tokio-postgres + deadpool) | `crates/plugins/storage-postgres` | Several replicas share one database |
+| `"orm"` | `OrmStorage` (SeaORM) | `crates/plugins/storage-orm` | **SQLite, Postgres *and* MySQL from one query set**, with versioned migrations. MySQL is behind the crate's own `mysql` feature (`orm-mysql` in the CLI) |
+
+An unrecognised driver id is a **startup error listing the ones this binary was
+built with**, never a silent fallback to SQLite — quietly writing a company's
+data to the wrong backend is worse than not booting. A driver whose cargo feature
+was compiled out gets a different sentence, because that is fixed by a rebuild
+rather than an edit.
+
+### The schema
+
+Ten tables. Seven are tenant-scoped and carry a `tenant` column that leads every
+primary key and every index:
+
+```
+events · seen_events · policies · settings · pending_nudges · nudges · contexts
+```
+
+Three exist only in the tenant-aware schema:
+
+```
+tenants · memberships · workspace_bindings
+```
+
+`tenant` is *part of the primary key* wherever there was one. Without it a single
+global `settings.key = 'charter'` row would mean one charter for the whole
+deployment, and one tenant's policy would overwrite another's.
+
+A database written before multi-tenancy is **migrated in place**: each
+pre-tenancy table is rebuilt with the column added and every existing row
+assigned to `DEFAULT_TENANT`, one table per transaction. A file already at the
+current schema is left completely untouched, so the upgrade is a no-op for anyone
+who has already taken it.
+
+`driver = "orm"` describes those tables **once**, in
+`crates/plugins/storage-orm/src/migration/`, rather than as a hand-written
+`CREATE TABLE IF NOT EXISTS` batch per backend — which is how the two
+hand-written backends drifted (the Postgres one grew indexes the SQLite one never
+got). It adopts an existing `everasync.db` in place, so switching to it is one
+word and is reversible.
+
+→ [Multi-tenancy](./architecture-multitenancy.md) for what the tenant column buys.
 
 ## Why not X
 
@@ -372,9 +479,20 @@ binary and zero loader complexity. The trait surface is deliberately
 WASM-friendly — plain data in and out, no lifetimes in signatures — so a guest
 ABI can follow without a redesign.
 
-**Why SQLite?** "Easy to run" beats scale we do not have yet. The trait
-boundary keeps the exit open. See
+**Why SQLite by default?** "Easy to run" beats scale most self-hosters do not
+have. The trait boundary keeps the exit open — and it has been used: `Storage`
+now has four implementations, and moving between them is one config line. See
 [Self-hosting → Scaling later](./self-hosting.md#scaling-later).
+
+**Why no token verification in `auth-oauth`?** A provider's access token is
+treated as an opaque bearer: it is presented back to the provider and whatever
+the provider answers *is* the identity. Ever Gauzy signs its tokens HS256 with a
+single global secret, so verifying one locally would mean holding a key that can
+*mint* tokens for any user in any Gauzy tenant. There is therefore no signature
+check, no JWT decode, and no config key that accepts a signing key — one is
+refused at startup with an explanation rather than ignored. `openidconnect` is
+deliberately not used for the same reason: its client is built around verifying
+an ID token.
 
 ## Future direction
 

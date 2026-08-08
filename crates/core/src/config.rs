@@ -38,21 +38,28 @@ impl Default for ServerConfig {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct StorageConfig {
-    /// "sqlite" (default), "memory", or "postgres". An id the binary does not
-    /// recognize is a startup error, not a silent fallback.
+    /// One of four: "sqlite" (default), "memory", "postgres", or "orm" — the
+    /// SeaORM backend, which serves SQLite, Postgres and MySQL from a single
+    /// implementation with versioned migrations. An id the binary does not
+    /// recognize is a startup error, not a silent fallback; so is one whose
+    /// cargo feature was compiled out, with a different message.
     #[serde(default = "default_driver")]
     pub driver: String,
-    /// Database file, for `driver = "sqlite"`.
+    /// Database file, for `driver = "sqlite"` — and for `driver = "orm"` when
+    /// no `url_env` is given, which is what lets an existing install switch
+    /// backends by changing one word.
     #[serde(default = "default_db_path")]
     pub path: String,
-    /// Name of the environment variable holding the Postgres connection
-    /// string, for `driver = "postgres"`. A libpq URL carries a password, so —
-    /// like every other credential here — the value lives only in the
-    /// environment and the file names the variable.
+    /// Name of the environment variable holding the connection string.
+    /// **Required** for `driver = "postgres"`; optional for `driver = "orm"`,
+    /// where the URL scheme (`sqlite:` / `postgres:` / `mysql:`) picks the
+    /// database. A libpq URL carries a password, so — like every other
+    /// credential here — the value lives only in the environment and the file
+    /// names the variable.
     #[serde(default)]
     pub url_env: Option<String>,
-    /// Connections in the Postgres pool. Absent leaves the backend's own
-    /// default in place.
+    /// Connections in the pool, for the `postgres` and `orm` drivers. Absent
+    /// leaves the backend's own default in place.
     #[serde(default)]
     pub pool_size: Option<i64>,
 }
