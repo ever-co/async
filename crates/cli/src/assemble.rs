@@ -106,8 +106,10 @@ pub async fn assemble(config: &AppConfig) -> anyhow::Result<Assembled> {
     }
 
     // Registers into `registry`, which is where everything else — the server's
-    // middleware, `doctor` — reads the live provider from.
-    assemble_auth(config, &registry)?;
+    // middleware, `doctor` — reads the live provider from. The browser-SSO
+    // handle comes back out of the same call so the server is handed the very
+    // provider the middleware will verify against.
+    let auth = assemble_auth(config, &registry)?;
 
     let chain = build_llm_chain(config)?;
     let llm_chain: Vec<PluginInfo> = chain.iter().map(|p| p.info()).collect();
@@ -135,7 +137,7 @@ pub async fn assemble(config: &AppConfig) -> anyhow::Result<Assembled> {
         llm_chain,
         storage: storage_report,
         #[cfg(feature = "auth-oauth")]
-        sso: assemble_sso(config)?,
+        sso: auth.sso,
     })
 }
 
@@ -305,32 +307,34 @@ fn supported_storage_drivers() -> String {
 /// id, a missing section, a provider this binary was not built with, a section
 /// the provider rejects — all refuse to boot. Serving unauthenticated because
 /// the auth config was wrong is the one outcome that must be impossible.
-fn assemble_auth(config: &AppConfig, registry: &Arc<PluginRegistry>) -> anyhow::Result<()> {
-    assemble_auth_inner(config, registry).map(|_| ())
+fn assemble_auth(config: &AppConfig, registry: &Arc<PluginRegistry>) -> anyhow::Result<AuthWiring> {
+    let mut wiring = AuthWiring::default();
+    assemble_auth_inner(config, registry, &mut wiring)?;
+    Ok(wiring)
 }
 
-/// Like [`assemble_auth`], but also hands back the concrete SSO provider so the
-/// caller can give it to the server. See [`Assembled::sso`].
-#[cfg(feature = "auth-oauth")]
-fn assemble_sso(
+/// What `[auth]` wiring produced besides the registration itself.
+///
+/// Only browser SSO needs anything here, and it needs it for one reason: the
+/// login routes and the auth middleware **must be the same object**. Sessions
+/// live in a `DashMap` field on `OAuthProvider`, so a second instance built for
+/// the server would mint tokens into a map the middleware never reads — a
+/// sign-in that completes and then 401s every request it was supposed to
+/// authorize.
+#[derive(Default)]
+struct AuthWiring {
+    /// The concrete provider, kept alongside the type-erased registration.
+    /// `Arc<OAuthProvider>` → `Arc<dyn AuthProvider>` is an unsizing coercion,
+    /// so both handles address one allocation and one session store.
+    #[cfg(feature = "auth-oauth")]
+    sso: Option<Arc<ever_async_auth_oauth::OAuthProvider>>,
+}
+
+fn assemble_auth_inner(
     config: &AppConfig,
-) -> anyhow::Result<Option<Arc<ever_async_auth_oauth::OAuthProvider>>> {
-    if !config.auth.mode.requires_authentication() {
-        return Ok(None);
-    }
-    if config.auth.provider.as_deref() != Some("oauth") {
-        return Ok(None);
-    }
-    let section = config.auth.providers.get("oauth").ok_or_else(|| {
-        anyhow!("[auth] provider = \"oauth\" but there is no [auth.providers.oauth] section")
-    })?;
-    Ok(Some(Arc::new(
-        ever_async_auth_oauth::OAuthProvider::from_config(section)
-            .context("[auth.providers.oauth]")?,
-    )))
-}
-
-fn assemble_auth_inner(config: &AppConfig, registry: &Arc<PluginRegistry>) -> anyhow::Result<()> {
+    registry: &Arc<PluginRegistry>,
+    wiring: &mut AuthWiring,
+) -> anyhow::Result<()> {
     if !config.auth.mode.requires_authentication() {
         if !bind_is_loopback(&config.server.bind) {
             tracing::warn!(
@@ -358,17 +362,22 @@ fn assemble_auth_inner(config: &AppConfig, registry: &Arc<PluginRegistry>) -> an
         anyhow!("[auth] names provider `{id}` but there is no [auth.providers.{id}] section")
     })?;
 
-    let provider = build_auth_provider(id, section)?;
+    let provider = build_auth_provider(id, section, wiring)?;
     tracing::info!(provider = %provider.info().id, "authentication is enforced");
     registry.set_auth(provider);
     Ok(())
 }
 
-/// Construct the auth provider registered under `id`.
-fn build_auth_provider(id: &str, section: &PluginSection) -> anyhow::Result<Arc<dyn AuthProvider>> {
-    // Read only by the feature-gated arms below; the parameter keeps this
+/// Construct the auth provider registered under `id`, recording anything the
+/// server needs a concrete handle to in `wiring`.
+fn build_auth_provider(
+    id: &str,
+    section: &PluginSection,
+    wiring: &mut AuthWiring,
+) -> anyhow::Result<Arc<dyn AuthProvider>> {
+    // Read only by the feature-gated arms below; the parameters keep this
     // signature stable in a binary built with no auth feature at all.
-    let _ = section;
+    let _ = (section, &mut *wiring);
     match id {
         #[cfg(feature = "auth-token")]
         "token" => Ok(Arc::new(
@@ -383,11 +392,20 @@ fn build_auth_provider(id: &str, section: &PluginSection) -> anyhow::Result<Arc<
         // Browser SSO. The section carries one sub-table per identity provider
         // and refuses to build if none of them is usable, so a deployment that
         // asked for SSO can never come up with no way to sign in.
+        //
+        // Built exactly ONCE. The same `Arc` is handed to the server as
+        // `Assembled::sso` (which mounts the login routes and mints sessions)
+        // and registered here type-erased (which is what the auth middleware
+        // verifies against). Two instances would be two session stores.
         #[cfg(feature = "auth-oauth")]
-        "oauth" => Ok(Arc::new(
-            ever_async_auth_oauth::OAuthProvider::from_config(section)
-                .context("[auth.providers.oauth]")?,
-        )),
+        "oauth" => {
+            let provider = Arc::new(
+                ever_async_auth_oauth::OAuthProvider::from_config(section)
+                    .context("[auth.providers.oauth]")?,
+            );
+            wiring.sso = Some(Arc::clone(&provider));
+            Ok(provider)
+        }
         other => Err(anyhow!(
             "unknown auth provider `{other}` — this binary supports: {}",
             supported_auth_providers()
@@ -533,6 +551,8 @@ fn supported_llm_providers() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "auth-oauth")]
+    use ever_async_core::{Credential, Principal, Role};
 
     #[test]
     fn loopback_binds_are_recognized() {
@@ -714,6 +734,71 @@ mod tests {
         std::env::remove_var(VAR);
     }
 
+    /// The whole browser-SSO flow in one assertion: the session the **login
+    /// routes** mint has to be a session the **auth middleware** accepts.
+    ///
+    /// The server mints from `Assembled::sso` and the middleware verifies
+    /// through `registry.auth()`. Sessions live in a `DashMap` field on
+    /// `OAuthProvider`, so if assembly builds one provider for each of those
+    /// two paths, every sign-in completes, hands the browser a token, and then
+    /// 401s every request made with it — with nothing in the log to say why.
+    /// Assembly must therefore yield one provider, not two.
+    #[cfg(feature = "auth-oauth")]
+    #[tokio::test]
+    async fn a_session_minted_by_the_sso_routes_is_accepted_by_the_middleware() {
+        const VAR: &str = "EVERASYNC_TEST_CLI_SSO_ONE_INSTANCE";
+        std::env::set_var(VAR, "test-secret");
+
+        let assembled = assemble(&config(&format!(
+            r#"
+            [storage]
+            driver = "memory"
+
+            [auth]
+            mode = "authenticated"
+            provider = "oauth"
+
+            [auth.providers.oauth]
+            base_url = "https://async.example.com"
+            allowed_domains = ["example.com"]
+
+            [auth.providers.oauth.slack]
+            client_id = "1234.5678"
+            client_secret_env = "{VAR}"
+            "#
+        )))
+        .await
+        .expect("assembly should succeed");
+        std::env::remove_var(VAR);
+
+        let sso = assembled
+            .sso
+            .as_ref()
+            .expect("`provider = \"oauth\"` must hand the server an SSO handle");
+
+        // What the OAuth callback does once an identity provider has vouched
+        // for someone.
+        let issued = sso.mint_session(Principal {
+            user_id: "alice@example.com".to_string(),
+            tenant: "acme".to_string(),
+            roles: vec![Role::Board],
+            memberships: Vec::new(),
+            workspaces: Vec::new(),
+        });
+
+        // What the auth middleware does on the browser's very next request.
+        let principal = assembled
+            .registry
+            .auth()
+            .expect("oauth should be registered")
+            .authenticate(&Credential::Bearer(issued.token))
+            .await
+            .expect("the middleware must recognise a session the login routes just issued");
+
+        assert_eq!(principal.user_id, "alice@example.com");
+        assert_eq!(principal.tenant, "acme");
+    }
+
     /// Every id the unknown-provider error advertises must actually build, or
     /// the message sends operators after a provider this binary cannot make.
     #[test]
@@ -721,7 +806,7 @@ mod tests {
         let advertised = supported_auth_providers();
         for id in ["token", "local", "oauth"] {
             let recognized = !matches!(
-                build_auth_provider(id, &PluginSection::new()),
+                build_auth_provider(id, &PluginSection::new(), &mut AuthWiring::default()),
                 Err(ref e) if e.to_string().starts_with("unknown auth provider")
             );
             assert_eq!(

@@ -422,7 +422,7 @@ One `Storage` trait, **four implementations**, selected at runtime by
 | --- | --- | --- | --- |
 | `"memory"` | `MemoryStorage` | `crates/core` | Ephemeral. Tests and trying it out |
 | `"sqlite"` **(default)** | `SqliteStorage` (rusqlite) | `crates/core`, `sqlite` feature | One file, one writer — so one replica |
-| `"postgres"` | `PostgresStorage` (tokio-postgres + deadpool) | `crates/plugins/storage-postgres` | Several replicas share one database |
+| `"postgres"` | `PostgresStorage` (tokio-postgres + deadpool) | `crates/plugins/storage-postgres` | Several replicas share one database. Both cross-process gates — `claim_event` and `claim_pending_nudge` — are single atomic statements here |
 | `"orm"` | `OrmStorage` (SeaORM) | `crates/plugins/storage-orm` | **SQLite, Postgres *and* MySQL from one query set**, with versioned migrations. MySQL is behind the crate's own `mysql` feature (`orm-mysql` in the CLI) |
 
 An unrecognised driver id is a **startup error listing the ones this binary was
@@ -462,6 +462,29 @@ who has already taken it.
 hand-written backends drifted (the Postgres one grew indexes the SQLite one never
 got). It adopts an existing `everasync.db` in place, so switching to it is one
 word and is reversible.
+
+### Two rows that are gates, not records
+
+`seen_events` and `pending_nudges` are load-bearing for correctness above one
+replica, and both are read the same way: **a single statement whose affected-row
+count is the answer**, decided by the database rather than by any process.
+
+| Gate | Statement | Answers |
+| --- | --- | --- |
+| `claim_event` | `INSERT INTO seen_events … ON CONFLICT (tenant, message_key) DO NOTHING` | "Am I the first to *see* this message?" — a Slack redelivery must not produce a second nudge |
+| `claim_pending_nudge` | `DELETE FROM pending_nudges WHERE tenant = ? AND message_key = ?` (`RETURNING` in the hand-written backend, `rows_affected` in the ORM one, which also serves MySQL) | "Am I the one who *delivers* this nudge?" — N replicas arm N timers for it and all N fire |
+
+🛑 **Neither may become a read-then-write.** Look the row up, decide, then write,
+and two replicas both read "unseen"/"pending", both act, and the author is nudged
+twice — by a product whose entire premise is not being annoying. It is not a
+corner case: `tests/live_postgres.rs` in both storage crates races 16–32 real
+connections at each gate through a barrier, and the naive version hands *every*
+racer the win.
+
+The nudge gate is what makes the scheduler safe: `crates/core/src/scheduler.rs`
+is a per-process `tokio` delay map and always will be, because timers cannot
+elect anything across processes. They do not have to — they all fire, and the
+claim picks the one that sends.
 
 → [Multi-tenancy](./architecture-multitenancy.md) for what the tenant column buys.
 

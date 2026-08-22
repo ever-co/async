@@ -168,15 +168,27 @@ pub(crate) async fn get_policy(
 }
 
 /// `PUT /api/v1/policies/{channel}/{conversation}` — store a full policy.
+///
+/// The body is a **whole** [`ChannelPolicy`]; there is no partial update. The
+/// rejection below exists because the derived one is discovered one field at a
+/// time — `missing field 'nudge_delay_secs'`, fix it, `missing field
+/// 'min_confidence'`, fix it — while `GET` on a conversation with no override
+/// answers `null`, so there is nothing to copy and edit either. An operator
+/// reaching for the documented "silence this channel" should be told the shape
+/// once, in full.
 pub(crate) async fn put_policy(
     State(state): State<AppState>,
     caller: Caller,
     Path((channel, conversation)): Path<(String, String)>,
-    Json(policy): Json<ChannelPolicy>,
+    body: Result<Json<ChannelPolicy>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
     if let Some(refusal) = caller.deny(Role::Operator, "policy.write") {
         return refusal;
     }
+    let Json(policy) = match body {
+        Ok(body) => body,
+        Err(rejection) => return malformed_policy(&rejection),
+    };
     match state
         .pipeline
         .storage()
@@ -186,6 +198,38 @@ pub(crate) async fn put_policy(
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => error_response(e),
     }
+}
+
+/// 400 for a body that is not a complete policy, carrying the whole shape the
+/// endpoint wants — filled in with the defaults, so the refusal doubles as a
+/// document to edit and re-send. Serialized from [`ChannelPolicy::default`]
+/// rather than hand-written, so it cannot drift from the type.
+fn malformed_policy(rejection: &axum::extract::rejection::JsonRejection) -> Response {
+    // A named struct rather than `json!`, because `json!` funnels every value
+    // through `serde_json::Value` — and that widens `min_confidence: f32` to
+    // f64, printing the default 0.7 as 0.699999988079071. An example an
+    // operator is told to copy has to look like something a human would type.
+    #[derive(serde::Serialize)]
+    struct MalformedPolicy<'a> {
+        error: &'a str,
+        detail: String,
+        hint: &'a str,
+        example: ChannelPolicy,
+    }
+
+    (
+        StatusCode::BAD_REQUEST,
+        Json(MalformedPolicy {
+            error: "not a complete policy object",
+            detail: rejection.body_text(),
+            hint: "PUT replaces the whole record — there is no partial update, so every \
+                   required field must be present. `example` is the default policy: edit it \
+                   and send it back. GET on a conversation with no stored override answers \
+                   `null`, which is why there may be nothing to copy.",
+            example: ChannelPolicy::default(),
+        }),
+    )
+        .into_response()
 }
 
 /// 400 with a machine-readable reason — these are the operator's own input,

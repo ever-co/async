@@ -18,11 +18,20 @@
 //! be nudged twice. Postgres is what makes the deployment horizontal.
 //!
 //! That difference shapes the code. **This backend genuinely runs concurrently**,
-//! so anything that reads state and then acts on it is a race. The idempotency
-//! gate is therefore a single `INSERT ... ON CONFLICT DO NOTHING` whose row count
-//! *is* the answer — see [`PostgresStorage::claim_event`] — never a `SELECT`
-//! followed by an `INSERT`. Schema creation takes an advisory lock for the same
-//! reason: replicas boot together.
+//! so anything that reads state and then acts on it is a race. There are two
+//! gates, and both are one statement whose row count *is* the answer, never a
+//! `SELECT` followed by a write:
+//!
+//! - [`PostgresStorage::claim_event`] — `INSERT … ON CONFLICT DO NOTHING` at
+//!   ingress, so a retried webhook produces one nudge, not one per replica.
+//! - [`PostgresStorage::claim_pending_nudge`] — `DELETE … RETURNING` at
+//!   delivery, so the per-process nudge timers may all fire and exactly one of
+//!   them sends. This is what makes the in-process scheduler safe above one
+//!   replica, including the boot-time restore, where every replica arms a timer
+//!   for every pending nudge.
+//!
+//! Schema creation takes an advisory lock for the same reason: replicas boot
+//! together.
 //!
 //! ## Isolation
 //!
@@ -432,6 +441,20 @@ impl Storage for PostgresStorage {
         )
         .await?;
         Ok(())
+    }
+
+    /// The delivery gate, decided by the database — see [`sql`].
+    ///
+    /// `query_opt` is safe here without a `LIMIT`: `(tenant, message_key)` is
+    /// the primary key, so the statement can return at most one row.
+    async fn claim_pending_nudge(&self, tenant: &str, message_key: &str) -> Result<bool> {
+        let row = self
+            .client()
+            .await?
+            .query_opt(sql::CLAIM_PENDING_NUDGE, &[&tenant, &message_key])
+            .await
+            .map_err(|e| AsyncError::Storage(format!("claim pending nudge: {e}")))?;
+        Ok(row.is_some())
     }
 
     async fn load_pending_nudges(&self) -> Result<Vec<PendingNudge>> {

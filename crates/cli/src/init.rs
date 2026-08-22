@@ -77,6 +77,24 @@ unfurl_links = true
 # Suppress nudges inside this UTC window (start > end wraps midnight).
 # quiet_hours = { start = "22:00", end = "07:00" }
 
+[nudges]
+# Pending nudges are persisted, and `everasync serve` re-arms them at startup —
+# a restart no longer drops the queue. This is the one thing that behaviour
+# needs bounding: how late a nudge may be and still be worth sending.
+#
+# A nudge that came due while this process was down has no waiting left to do,
+# so it would otherwise fire the instant storage answers. After a 30-second
+# rolling deploy that is exactly right. After a two-hour outage it is a pile of
+# nudges about messages nobody is reading any more, delivered all at once — the
+# single most annoying thing this bot could do. Anything overdue by more than
+# this is dropped at boot instead, and counted in
+# `ever_async_nudges_stale_dropped_total`.
+#
+# 900s = 15 minutes: six times the default grace period and longer than any
+# ordinary restart, far shorter than an outage. Set 0 to deliver nothing that
+# fell due while the process was stopped.
+max_overdue_secs = 900
+
 [charter]
 # The team's own async-communication rules; every nudge cites them, so the
 # bot enforces YOUR norms. The three rules below are the built-in defaults —
@@ -380,6 +398,15 @@ mod tests {
         assert!(config.llm.chain().is_empty());
         assert!(config.channels.is_empty() && config.connectors.is_empty());
         assert!(!config.digest.enabled);
+        // The template spells the staleness cutoff out rather than relying on
+        // the serde default, so the number an operator tunes is visible in the
+        // file they were handed — and it must agree with that default.
+        assert_eq!(config.nudges.max_overdue_secs, 900);
+        assert_eq!(
+            config.nudges.max_overdue_secs,
+            ever_async_core::NudgeConfig::default().max_overdue_secs,
+            "the template must not ship a different cutoff from the built-in default"
+        );
     }
 
     /// Every alternative the template offers has to be one the binary

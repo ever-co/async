@@ -12,9 +12,11 @@ touched to write it. Everything under [What is true today](#0-what-is-true-today
 read with `get`/`exec … psql -Atc`/`gh api` and nothing else.
 
 The plan also contains **work that does not exist yet** — the row copier has to be
-written (see [Step 1](#step-1--write-the-copier-it-does-not-exist)), and so does the
-delivery claim that makes a second replica safe (see
-[§4](#4-what-becomes-possible-after--and-what-must-be-re-verified)). Read those two
+written (see [Step 1](#step-1--write-the-copier-it-does-not-exist)). The delivery
+claim that makes a second replica safe *did* not exist when this was written and now
+does: `Storage::claim_pending_nudge` has shipped in all four backends, with a live
+Postgres race test (see
+[§4](#4-what-becomes-possible-after--and-what-must-be-re-verified)). Read both
 sections before estimating this.
 :::
 
@@ -725,37 +727,76 @@ every replica that receives it. Today an edit only leads to `cancel_nudge`, whic
 idempotent, so the effect is benign. Confirm that is still true rather than assuming
 it, and re-confirm whenever edit handling grows.
 
-**b. The nudge scheduler is in-process, and it is the actual blocker.**
-`NudgeScheduler` (`crates/core/src/scheduler.rs`) is a `DashMap` of `tokio` timers —
-per process, with nothing in the database electing a winner. Two concrete failures:
+**b. The nudge scheduler is in-process.** ✅ **Fixed — this is no longer the blocker.**
 
-- **Restore-on-boot fans out.** `Pipeline::start_background` calls
-  `load_pending_nudges()`, which is **global, not sharded**, and arms a timer for every
-  pending nudge. With N replicas, N timers fire for the same nudge. `arm_nudge`
-  re-checks `has_author_followup` and then sends — **there is no claim on delivery**.
-  The author gets up to N copies of the same private nudge. That is the worst failure
-  this product has, and it happens on every rollout, not under rare load.
-- **Cancellation is local.** `cancel_nudge` aborts only *this* process's task and
-  deletes the row. A timer armed on another replica survives. When the cancellation
-  came from an author follow-up, the surviving timer's `has_author_followup` re-check
-  saves it. When it came from a **button press** or **`/async off`**, there is no
-  follow-up row to find — so the other replica nudges someone who just asked it to
-  stop.
+`NudgeScheduler` (`crates/core/src/scheduler.rs`) is still a `DashMap` of `tokio`
+timers, per process, and it will stay that way: timers cannot elect anything across
+processes. What was missing was a claim on *delivery*, and it now exists.
 
-**The fix is small and uses machinery that already exists.** Make delivery claim its
-slot in the database, exactly the way `claim_event` claims a message: a
-`claim_pending_nudge(tenant, message_key) -> Result<bool>` on the `Storage` trait,
-implemented as a `DELETE … WHERE tenant = $1 AND message_key = $2` whose affected-row
-count is the answer, and send only when it is `1`. That turns `pending_nudges` into the
-same atomic gate `seen_events` already is, and it makes the boot-time fan-out harmless
-(N timers, one winner). It needs: the trait method, four backend implementations, the
-call site in `arm_nudge`, and a live-Postgres race test in the same shape as the
-existing `claim_event` one. **Ship that before `replicas: 2`, not after.**
+`Storage::claim_pending_nudge(tenant, message_key) -> Result<bool>` is implemented in
+all four backends as a single atomic statement —
+`DELETE FROM pending_nudges WHERE tenant = ? AND message_key = ?`, with `RETURNING`
+in `storage-postgres` and the same delete's `rows_affected` in `storage-orm` (which
+also serves MySQL, where `DELETE … RETURNING` does not exist). `pending_nudges` is now
+the same kind of gate `seen_events` already was. Both original failures are closed:
+
+- **Restore-on-boot fans out — and that is now the design.** Every replica restores
+  every pending nudge and arms its own timer; all N fire; exactly one wins the claim
+  and delivers. It also makes the restore robust, since no nudge is tied to a replica
+  that may not come back. The restore is **wired up**: `Pipeline::start_background`
+  is called from `ever_async_server::run_with_sso`, which `run` delegates to, so
+  every `everasync serve` restores the queue exactly once. (It previously had zero
+  call sites, so every deploy silently dropped every pending nudge — that is fixed,
+  and `crates/server/src/lib.rs` has a test that starts the real `run` and watches
+  it act on a row already in storage.)
+- **Overdue nudges are bounded.** A nudge whose grace period ended while the pod was
+  down is re-armed only if it is overdue by ≤ `[nudges] max_overdue_secs`
+  (default 900s). Staler ones are claimed and dropped, counted in
+  `ever_async_nudges_stale_dropped_total`. This matters most exactly here: the first
+  boot after a long Postgres cutover or a failed rollout is the moment a naive
+  restore would dump hours of backlog into a channel at once.
+- **Cancellation now travels.** `cancel_nudge` still only aborts this process's task,
+  but it deletes the row — so a timer surviving on another replica finds nothing to
+  claim and stays silent. This was the nastier of the two, because a **button press**
+  or **`/async off`** leaves no author follow-up for the self-correction re-check to
+  find.
+
+Two design points worth knowing before relying on it:
+
+- **Order.** The self-correction check runs **first**, the claim **second**. The claim
+  is irreversible — it deletes the row and nothing re-creates it — so it is taken as
+  late as possible, immediately before the send; and self-correction stays a decision
+  about the message rather than about who won a race. The drop path claims too, so the
+  row is deleted once and `ever_async_nudges_cancelled_total` counts once fleet-wide.
+- **Delivery is at-most-once.** A nudge whose send fails after the claim is gone, not
+  retried. Deliberate: restoring the row would turn a delivery that timed out but
+  actually landed into a second nudge hours later.
+
+**Evidence, not assertion.** `crates/core/src/pipeline.rs` has two `Pipeline`
+instances over one shared `Storage` — two "replicas" — both arming the same nudge,
+asserting the channel received exactly one ephemeral; with the claim removed it
+receives two. `tests/live_postgres.rs` in both storage crates races 16–32 real
+connections at `claim_pending_nudge` behind a barrier and asserts one winner; against
+the naive read-then-write on a real Postgres, **all 16 racers won**.
+`tests/postgres_parity.rs` asserts the two backends share the one gate, so a rolling
+restart with a pod on each cannot double-nudge.
+
+**Still watch on stage:** `ever_async_nudges_claim_lost_total` should be ~0 at one
+replica and grow with `replicas - 1` per nudge above that. Watch
+`ever_async_nudges_stale_dropped_total` too — 0 through a rolling restart; anything
+else means the pods were down longer than `[nudges] max_overdue_secs` and says how
+many nudges that cost.
 
 **c. The digest loop is per-process.**
 `spawn_digest_loop` (`crates/core/src/pipeline.rs`) starts a `tokio::time::interval` in
 every process, so N replicas deliver N digests per interval. It also delivers only
 `DEFAULT_TENANT`'s counters, which the code documents.
+
+⚠️ **This loop now actually runs** — `start_background` is called from the serve path,
+and it starts the digest whenever `[digest] enabled = true`. Before that wiring it was
+dead code, so "we have not enabled it" and "it cannot fire" were the same sentence;
+they are two different sentences now. `enabled` defaults to `false`, and a core test
+asserts the restore does not switch it on.
 
 This is **not** a blocker today — `[digest]` is commented out in the prod ConfigMap, so
 nothing is being delivered. But it becomes one the moment the digest is enabled with
@@ -767,10 +808,23 @@ interval wins. Write down which of the two was chosen.
 ### The order
 
 1. Postgres cutover (this document). Replicas stay at **1**.
-2. Ship `claim_pending_nudge` + its race test; verify on stage with 2 replicas that a
-   restart fans out timers and still delivers exactly one nudge.
+2. ~~Ship `claim_pending_nudge` + its race test~~ ✅ **shipped** — see §4b above.
+   ~~Wire `start_background` into the serve path~~ ✅ **shipped** with a staleness
+   cutoff (`[nudges] max_overdue_secs`, default 900s).
+   Still verify both **on stage with 2 replicas**: restart both, confirm the timers
+   fan out and the author gets exactly one nudge, and confirm
+   `ever_async_nudges_claim_lost_total` moved on the losing pod. Then stop both pods
+   for longer than the cutoff, start them, and confirm no ancient nudge is delivered
+   while `ever_async_nudges_stale_dropped_total` moves **once** for the fleet, not
+   once per pod. The unit and live tests prove the gates; only stage proves the
+   deployment.
 3. Decide the digest question (leader-elect it, or keep it disabled while scaled out).
-4. Only then: `replicas: 2`, `strategy: RollingUpdate`, hostname anti-affinity, still
+   🛑 It is commented out in the prod ConfigMap today, so the default answer is
+   "leave it disabled" — but write the decision down.
+4. Sessions: `local` and `oauth` keep their session store in process memory. Either
+   stay on the `token` provider, or accept that a sign-in only works against the pod
+   that issued it.
+5. Only then: `replicas: 2`, `strategy: RollingUpdate`, hostname anti-affinity, still
    off the `ever-db-*` nodes.
 
 Steps 1 and 4 are separate changes on separate days. Bundling them means that if the
@@ -811,7 +865,8 @@ Every line is a hard gate. Any single "no" stops the work.
     this work must not overlap a Gauzy release, migration or incident.
 12. **Replica count stays at 1 through this change.** Scaling out is
     [§4](#4-what-becomes-possible-after--and-what-must-be-re-verified), on a different
-    day, after `claim_pending_nudge` ships.
+    day. `claim_pending_nudge` has since shipped, so the nudge blocker is closed —
+    that changes what §4 costs, not whether §4 is a separate change.
 
 ## What this document could not verify
 

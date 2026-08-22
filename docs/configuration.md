@@ -153,6 +153,38 @@ treatment in [policy](./concepts/policy.md).
 `start > end` wraps midnight. Quiet hours suppress **nudges only** — context
 cards are unaffected.
 
+### `[nudges]` — optional
+
+How a nudge that fell due while the process was stopped is treated when
+`everasync serve` restores the schedule at boot.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `max_overdue_secs` | `900` (15 min) | How late a restored nudge may be and still be delivered. Anything more overdue is dropped at startup |
+
+Unlike everything in `[policy]`, this is **not** per conversation and cannot be
+changed with `/async`: it is a property of this process's restart, applied once
+before any conversation is known.
+
+Why there is a cutoff at all: a pending nudge has already spent its grace period
+waiting, so one that came due during a restart would otherwise fire the instant
+storage answers. For a 30-second deploy that is correct. For the first boot after
+a two-hour outage it is a batch of nudges about messages nobody is reading any
+more — the most annoying thing this bot can do, in a product whose whole premise
+is not being annoying.
+
+15 minutes is six times the default `nudge_delay_secs` and longer than any
+ordinary restart, so a normal deploy delivers everything it was holding; it is
+far shorter than an outage, a weekend, or a pod that sat unschedulable overnight.
+
+- `0` — deliver nothing that came due while the process was down.
+- A very large value — deliver everything, however old (the pre-cutoff
+  behaviour).
+
+Dropped nudges are **consumed**, not left in the table, and counted in
+`ever_async_nudges_stale_dropped_total`. See
+[Operations → Restoring the queue](./operations.md#restoring-the-queue-after-a-restart).
+
 ### `[charter]`
 
 | Key | Default | Meaning |

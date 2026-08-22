@@ -53,6 +53,14 @@ outside the CORS layer — a scraper is not a browser.
 Every metric is a **counter**. Series are sorted, so scrapes and diffs are
 stable.
 
+:::note A fresh install scrapes empty
+Counters are created the first time something increments them, so a server that
+has not seen a webhook yet answers `200` with an **empty body**. That is a valid
+Prometheus scrape, not a broken endpoint — check the status code and the
+`content-type`, not the length. Post one message in a watched channel and
+`ever_async_events_total` appears.
+:::
+
 ### The full counter list
 
 | Counter | Labels | Meaning |
@@ -61,6 +69,8 @@ stable.
 | `ever_async_events_duplicate_total` | `channel` | Webhook redeliveries suppressed by idempotency |
 | `ever_async_nudges_total` | `channel` | Private nudges delivered |
 | `ever_async_nudges_cancelled_total` | — | Nudges dropped because the author self-corrected |
+| `ever_async_nudges_claim_lost_total` | — | Nudge timers that fired after another replica had claimed the nudge. ~0 at one replica; grows with `replicas - 1` per nudge above that |
+| `ever_async_nudges_stale_dropped_total` | — | Pending nudges dropped at startup for being overdue beyond `[nudges] max_overdue_secs`. `0` after an ordinary restart; non-zero counts the messages an outage cost you |
 | `ever_async_rewrites_accepted_total` | `channel` | Suggested rewrites the author chose to post |
 | `ever_async_context_cards_total` | `channel` | Context cards attached to threads |
 | `ever_async_connector_calls_total` | `connector`, `outcome` | Connector resolutions. `outcome` ∈ `ok` · `error` · `timeout` |
@@ -212,17 +222,59 @@ curl -X POST http://localhost:8100/api/v1/digest/send
 This uses the `[digest]` settings for the window, the channel and the recipient
 list.
 
-:::caution The periodic loop is not started by `everasync serve` yet
-`Pipeline::start_background` — which restores nudges that were pending at
-shutdown **and** starts the scheduled digest loop — exists in the core but is
-not called by the CLI today. In practice that means:
+:::caution The scheduled loop starts, and it is still the per-process piece
+`everasync serve` calls `Pipeline::start_background` once — from
+`run_with_sso`, which `run` delegates to, so both entry points get it exactly
+once. It does two things, and they have very different multi-replica stories.
 
-- **Scheduled** digests do not fire. Use `POST /api/v1/digest/send` from a cron
-  job or a Kubernetes `CronJob`, which is a more observable schedule anyway.
-- **Pending nudges do not survive a restart.** They are persisted, but nothing
-  re-arms their timers on boot. A restart drops them — an accepted trade-off,
-  since missing one nudge is strictly better than double-nudging.
+**Pending nudges now survive a restart.** They were always persisted; nothing
+read them back. Boot re-arms them, and that is safe at any replica count:
+`load_pending_nudges` is global, so every replica restores every nudge and arms
+its own timer, and `claim_pending_nudge` elects the single one that delivers.
+Nudges that came due while the process was down are re-armed too — but only up
+to `[nudges] max_overdue_secs` (default 15 min). Anything staler is dropped at
+boot and counted in `ever_async_nudges_stale_dropped_total`; see
+[Restoring the queue](#restoring-the-queue-after-a-restart) below.
+
+**The digest loop is the part that is still per-process.** It starts only when
+`[digest] enabled = true` (the default is `false`), and it is a plain
+`tokio::time::interval` with no claim behind it, so **N replicas deliver N
+digests per interval**. Either keep it disabled while `replicas > 1` and drive
+`POST /api/v1/digest/send` from a single cron job or Kubernetes `CronJob` — a
+more observable schedule anyway — or leave it on and accept a digest per pod.
+It also delivers the **default tenant's** counters only.
 :::
+
+### Restoring the queue after a restart
+
+A nudge waits out a grace period (`[policy] nudge_delay_secs`, default 150s) on
+an in-process timer. If the process stops during that window the row outlives it
+and the timer does not, so boot has to decide what to do with a nudge whose
+waiting is already over.
+
+Firing all of them immediately is the wrong answer. After a 30-second rolling
+deploy it is right — the message is minutes old, the thread is live. After a
+two-hour outage it means a pile of nudges landing at once, every one about a
+message nobody is reading any more. `[nudges] max_overdue_secs` is where that
+line is drawn:
+
+| Restored nudge | What boot does |
+| --- | --- |
+| Due in the future | Re-armed for the time it has left |
+| Overdue by ≤ `max_overdue_secs` | Armed immediately — still runs the self-correction check and the claim |
+| Overdue by more | **Claimed and dropped.** `ever_async_nudges_stale_dropped_total` +1 |
+
+The drop takes the same claim a delivery takes, so the row is consumed once
+fleet-wide and the counter moves once however many replicas booted — and a
+dropped nudge is never also delivered somewhere else.
+
+```promql
+increase(ever_async_nudges_stale_dropped_total[1d])
+```
+
+Zero is the normal reading. Anything else says a restart took longer than
+`max_overdue_secs` and names how many messages went unanswered because of it —
+after an incident, this is the number that says what the outage cost in nudges.
 
 ## `everasync doctor`
 
@@ -362,5 +414,6 @@ Warnings worth alerting on:
 | `connector resolve timed out` | a connector is over its 6s budget on every message |
 | `llm provider failed; trying next` | fine occasionally; constant means the primary is down |
 | `nudge delivery failed` | the channel token lost a scope, or the bot was removed |
-| `could not persist pending nudge` | storage problem — the nudge is scheduled in memory only |
+| `could not persist pending nudge` | storage problem. The timer is armed anyway, but delivery goes through a claim on that row — so if the write really did not land, the nudge is dropped rather than sent unclaimed |
+| `dropped pending nudges that were overdue beyond the cutoff` | this process was down for longer than `[nudges] max_overdue_secs`; the count is how many nudges that cost |
 | `duplicate delivery ignored` | normal. Platforms retry; this is dedup working |

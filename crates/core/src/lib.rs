@@ -41,7 +41,8 @@ pub use charter::Charter;
 pub use classify::{heuristic_classify, Classification, HeuristicResult, Missing, Verdict};
 pub use config::{
     section_bool, section_int, section_map, section_secret, section_secret_opt, section_str,
-    AppConfig, AuthConfig, DigestConfig, LlmConfig, PluginSection, ServerConfig, StorageConfig,
+    AppConfig, AuthConfig, DigestConfig, LlmConfig, NudgeConfig, PluginSection, ServerConfig,
+    StorageConfig,
 };
 pub use context::{ArtifactKind, ContextItem, ResolveQuery};
 pub use digest::{render_digest, DigestCounters};
@@ -49,7 +50,7 @@ pub use error::{AsyncError, Result};
 pub use event::{ChannelJoin, InboundEvent, Interaction, SlashCommand, UserRef};
 pub use llm_router::LlmRouter;
 pub use metrics::Metrics;
-pub use pipeline::{IngressReply, Pipeline};
+pub use pipeline::{Background, IngressReply, Pipeline};
 pub use plugin::{
     AuthProvider, ChannelPlugin, ConnectorPlugin, IngressOutcome, IngressRequest, LlmProvider,
     ModelInfo, Notification, NotifyProvider, PluginInfo, PluginKind,

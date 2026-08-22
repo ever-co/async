@@ -157,6 +157,25 @@ pub(crate) const UPSERT_PENDING_NUDGE: &str =
 pub(crate) const DELETE_PENDING_NUDGE: &str =
     "DELETE FROM pending_nudges WHERE tenant = $1 AND message_key = $2";
 
+/// **The delivery gate.** Whoever this statement returns a row to is the one
+/// process in the fleet that sends this nudge.
+///
+/// 🛑 `SELECT` the row, decide, then `DELETE` it — the obvious spelling — is
+/// wrong here for exactly the reason [`CLAIM_EVENT`] is an `ON CONFLICT` insert
+/// rather than a lookup: the read and the write are two statements, so two
+/// replicas whose in-process timers fire at the same instant both read
+/// "pending", both conclude they should send, and the author gets two copies of
+/// a private nudge. `DELETE ... RETURNING` is one statement. Postgres
+/// serializes concurrent deletes of the same row and re-evaluates the predicate
+/// against the committed version, so the loser matches nothing and returns no
+/// row — the winner is chosen by the database, not by this process.
+///
+/// It is also why the claim *consumes* the row: the winner has nothing left to
+/// clean up, and a nudge already cancelled by a button press or `/async off` has
+/// no row for any replica to win.
+pub(crate) const CLAIM_PENDING_NUDGE: &str =
+    "DELETE FROM pending_nudges WHERE tenant = $1 AND message_key = $2 RETURNING message_key";
+
 pub(crate) const INSERT_NUDGE: &str = "INSERT INTO nudges (tenant, message_key, author_id, at_ms)
     VALUES ($1, $2, $3, $4)";
 
@@ -241,6 +260,7 @@ mod tests {
         ("COUNT_NUDGES_SINCE", COUNT_NUDGES_SINCE),
         ("SUM_CONTEXT_ITEMS_SINCE", SUM_CONTEXT_ITEMS_SINCE),
         ("DELETE_PENDING_NUDGE", DELETE_PENDING_NUDGE),
+        ("CLAIM_PENDING_NUDGE", CLAIM_PENDING_NUDGE),
     ];
 
     /// Scoped writes: `tenant` must be the first column and take `$1`.
@@ -369,6 +389,23 @@ mod tests {
         assert!(CLAIM_EVENT.contains("ON CONFLICT (tenant, message_key) DO NOTHING"));
         assert!(
             !CLAIM_EVENT.contains("SELECT"),
+            "the claim must not read before writing"
+        );
+    }
+
+    /// The delivery gate, held to the same standard as the ingress one. If it
+    /// ever became a read-then-write, two replicas whose timers fire together
+    /// would both decide to send and the author would be nudged twice — the one
+    /// failure this product cannot have.
+    #[test]
+    fn the_nudge_claim_is_one_statement_not_a_read_then_write() {
+        assert!(CLAIM_PENDING_NUDGE.starts_with("DELETE FROM pending_nudges"));
+        assert!(
+            CLAIM_PENDING_NUDGE.contains("RETURNING"),
+            "the claim must report the row it took"
+        );
+        assert!(
+            !CLAIM_PENDING_NUDGE.contains("SELECT"),
             "the claim must not read before writing"
         );
     }
