@@ -212,6 +212,7 @@ fn component_outcome(mut payload: Payload, api_base: &str) -> Result<IngressOutc
     let user = invoking_user(&mut payload);
 
     Ok(IngressOutcome::Interaction(Interaction {
+        connection_id: None,
         channel: "discord".to_string(),
         workspace,
         conversation,
@@ -238,6 +239,7 @@ fn command_outcome(mut payload: Payload, api_base: &str) -> Result<IngressOutcom
     let user = invoking_user(&mut payload);
 
     Ok(IngressOutcome::Command(SlashCommand {
+        connection_id: None,
         channel: "discord".to_string(),
         workspace,
         conversation,

@@ -7,6 +7,7 @@
 
 mod api;
 mod auth;
+mod connections;
 mod ingress;
 mod oauth;
 
@@ -57,6 +58,7 @@ pub struct AppState {
     /// credential" can express. `None` is the ordinary self-hosted shape and
     /// mounts no SSO routes at all.
     pub(crate) oauth: Option<Arc<OAuthProvider>>,
+    pub(crate) connections: Option<Arc<connections::ConnectionManager>>,
 }
 
 /// Build the full router: ingress, health, metrics, `/api/v1`, dashboard
@@ -87,11 +89,19 @@ pub fn router_with_sso(
     auth: AuthConfig,
     sso: Option<Arc<OAuthProvider>>,
 ) -> Router {
+    let connections = pipeline.connections().map(|runtime| {
+        Arc::new(connections::ConnectionManager::new(
+            Arc::clone(runtime.storage()),
+            runtime.cipher().clone(),
+            runtime.clone(),
+        ))
+    });
     let state = AppState {
         pipeline,
         digest: Arc::new(digest),
         auth: Arc::new(auth),
         oauth: sso,
+        connections,
     };
 
     // Asking for enforcement the process cannot deliver is a security
@@ -134,6 +144,16 @@ pub fn router_with_sso(
         api = api.route("/auth/login", post(auth::login));
     }
 
+    if state.connections.is_some() {
+        api = api
+            .route(
+                "/connections",
+                get(connections::list).post(connections::create),
+            )
+            .route("/connections/{id}", axum::routing::put(connections::update))
+            .route("/connections/{id}/test", post(connections::test));
+    }
+
     // The SSO flow, mounted only when an OAuth provider was handed in. Both
     // browser routes are public (see `auth::PUBLIC_PREFIXES`); switching tenant
     // is not — it re-issues a session, which needs one to start with.
@@ -141,7 +161,8 @@ pub fn router_with_sso(
         api = api
             .route("/auth/oauth/{provider}/start", get(oauth::start))
             .route("/auth/oauth/{provider}/callback", get(oauth::callback))
-            .route("/auth/switch-tenant", post(oauth::switch_tenant));
+            .route("/auth/switch-tenant", post(oauth::switch_tenant))
+            .route("/tenants", post(oauth::create_tenant));
     }
 
     let api = api.layer(
@@ -159,6 +180,8 @@ pub fn router_with_sso(
         .route("/metrics", get(metrics))
         .route("/ingress/{channel}", post(ingress::bare))
         .route("/ingress/{channel}/{*rest}", post(ingress::with_path))
+        .route("/ingress/connections/{id}", post(ingress::connection_bare))
+        .route("/ingress/connections/{id}/{*rest}", post(ingress::connection_with_path))
         .nest("/api/v1", api)
         // `route_layer`, not `layer`: authentication runs only for requests
         // that match a route, so an unknown path stays a 404 instead of
@@ -411,6 +434,7 @@ mod tests {
     /// A top-level human message, enough for the pipeline to count an event.
     fn test_event() -> InboundEvent {
         InboundEvent {
+            connection_id: None,
             tenant: ever_async_core::DEFAULT_TENANT.into(),
             channel: "slack".into(),
             workspace: "T1".into(),
@@ -768,6 +792,7 @@ mod tests {
             .save_pending_nudge(
                 DEFAULT_TENANT,
                 &PendingNudge {
+                    connection_id: None,
                     tenant: DEFAULT_TENANT.into(),
                     message_key: "slack:C1:1.1".into(),
                     channel: "slack".into(),

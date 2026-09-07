@@ -114,11 +114,35 @@ pub async fn assemble(config: &AppConfig) -> anyhow::Result<Assembled> {
     let chain = build_llm_chain(config)?;
     let llm_chain: Vec<PluginInfo> = chain.iter().map(|p| p.info()).collect();
 
-    let pipeline = Pipeline::new(
+    let connections = match std::env::var("EVERASYNC_CONNECTION_ENCRYPTION_KEY") {
+        Ok(key) => {
+            if !config.auth.mode.requires_authentication() || registry.auth().is_none() {
+                return Err(anyhow!(
+                    "tenant connections require authenticated dashboard access"
+                ));
+            }
+            let cipher = ever_async_core::ConnectionCipher::from_base64(&key)?;
+            let factory =
+                Arc::new(crate::connections::TenantConnectionFactory::from_environment()?);
+            Some(ever_async_core::ConnectionRuntime::new(
+                Arc::clone(&storage),
+                cipher,
+                factory,
+            ))
+        }
+        Err(std::env::VarError::NotPresent) => None,
+        Err(_) => {
+            return Err(anyhow!(
+                "invalid connection encryption key environment value"
+            ))
+        }
+    };
+    let pipeline = Pipeline::with_connections(
         Arc::clone(&registry),
         storage,
         config.policy.clone(),
         config.charter.clone(),
+        connections,
     );
 
     // The router counts per-provider outcomes into the pipeline's metrics, but

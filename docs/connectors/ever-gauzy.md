@@ -11,7 +11,58 @@ into the chat context Ever Async resolves. It supports integration credentials
 with mappings managed in Gauzy, and the existing personal-token configuration.
 Both modes are read-only: Ever Async does not create or transition Gauzy tasks.
 
-## Integration setup
+## Connect from the dashboard
+
+Sign in to Ever Async, create or select your tenant, and open **Connections**.
+An account can own multiple connections of the same provider. Tenant board
+members manage the connections; saved credentials are encrypted and are never
+returned by the API or shown again in the dashboard.
+
+1. Add a Slack or Discord connection. Slack needs the app signing secret and
+   installed bot token; Async discovers the workspace using `auth.test`.
+   Discord needs its guild ID, application public key, and installed bot token;
+   Async verifies the application and its access to that guild.
+2. Copy the returned connection callback base. Slack uses `/events`,
+   `/commands`, and `/interactions` beneath that base; Discord uses
+   `/interactions`. Disabled connections accept signed setup challenges, while
+   message processing, commands, and deliveries remain disabled. Enable the
+   connection after completing platform setup.
+3. In the intended Gauzy organization, configure the Ever Async integration,
+   select allowed projects, and map each chat user with its **platform and
+   workspace**, for example `slack`, `T0123WORKSPACE`, `U0123ABC`.
+4. Add a Gauzy connection in Async with the Gauzy API and app URLs, integration
+   tenant ID, Gauzy tenant ID, organization ID, API key identifier and secret.
+   Choose the chat connections allowed to use it. Async verifies the exact
+   Gauzy tenant, organization and integration before saving.
+
+The Async tenant comes from the authenticated dashboard session and verified
+connection record. It is distinct from the Gauzy tenant. Employee mappings and
+project selection stay in Gauzy and are read on every lookup. Rotation in the
+Connections form takes effect on subsequent requests without restarting Async.
+Disabling a connection also prevents pending reminders from using it after a
+restart. Provider login through SSO does not install a bot.
+
+For API clients, omitted `source_connection_ids` means all verified chat
+connections in the same Async tenant; an empty array means none; an explicit
+list permits only those same-tenant connection IDs. Every query uses an
+immutable snapshot, and every outbound action rechecks the saved enabled state.
+
+## Server preparation
+
+Dashboard connections require authenticated access, persistent storage, and
+`EVERASYNC_CONNECTION_ENCRYPTION_KEY`: a server-held, base64-encoded 32-byte
+random key. Keep it in your deployment secret store and retain it with the
+database backup; changing it without re-encrypting records makes existing
+credentials unreadable. Every server replica must use the same key.
+
+`EVERASYNC_GAUZY_ALLOWED_ORIGINS` is a comma-separated operator allowlist,
+defaulting to `https://api.gauzy.co`. Add the exact origin of a self-hosted Gauzy
+API before users pair it. The server checks this policy before any request
+carrying a Gauzy credential and refuses redirects. Tenant forms cannot override
+the Slack or Discord API origins. No live bot installation is implied by a
+successful connection test; verify a message in the intended workspace too.
+
+## Dedicated self-hosted TOML setup
 
 The Gauzy installation must include `integration-ever-async` and its integration
 settings UI. An organization administrator configures the integration in Gauzy,
@@ -19,7 +70,9 @@ including the Ever Async server URL, chat-user to employee mappings, and the
 projects whose tasks may be shared. The Async connector uses that saved mapping
 and project selection on every lookup.
 
-The server pairing is an operator setup step:
+Existing dedicated installations can retain the static operator setup below.
+Use dashboard connections for a server shared by multiple customer tenants.
+The static server pairing is an operator setup step:
 
 1. Create the Ever Async integration in the intended Gauzy tenant and
    organization, then generate its API credentials. Save the key identifier and
@@ -106,7 +159,7 @@ A mismatch stops task lookup. Inferred references and linked tasks then use the
 same scoped tasks endpoint, with one selector:
 
 ```http
-GET /api/integration/ever-async/connector/tasks?chatUserId=U0123ABC
+GET /api/integration/ever-async/connector/tasks?chatUserId=U0123ABC&channel=slack&workspace=T0123WORKSPACE
 GET /api/integration/ever-async/connector/tasks?taskId=task-uuid
 ```
 
@@ -128,6 +181,8 @@ GET /api/integration/ever-async/connector/tasks?taskId=task-uuid
 Gauzy enforces its current organization scope, mappings, and project selection
 for each request. The project selection also applies to explicit links.
 Missing mappings, excluded projects, and deleted tasks return an empty list.
+An inferred lookup never falls back to a bare chat user ID: platform and
+workspace are required because user IDs can collide across installations.
 `taskNumber` may be a string or number; `status` may be a string or null.
 
 Invalid, revoked, or mismatched credentials return `401`; a disabled integration

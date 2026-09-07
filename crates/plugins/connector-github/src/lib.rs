@@ -1013,6 +1013,7 @@ mod tests {
 
     fn query_with(refs: Vec<ExtractedRef>) -> ResolveQuery {
         ResolveQuery {
+            connection_id: None,
             tenant: "default".into(),
             channel: "slack".into(),
             workspace: "T1".into(),

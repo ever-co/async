@@ -201,6 +201,39 @@ impl GauzyConnector {
         let integration = ["integration_id", "api_key_env", "api_secret_env"]
             .iter()
             .any(|key| section.contains_key(*key));
+        let auth = if integration {
+            GauzyAuth::Integration {
+                id: required_string(section, "integration_id")?,
+                api_key: secret_header(section, "api_key")?,
+                api_secret: secret_header(section, "api_secret")?,
+            }
+        } else {
+            GauzyAuth::Legacy {
+                token: section_secret(section, "token")?,
+            }
+        };
+        Self::build(section, auth)
+    }
+
+    /// Build a tenant-managed instance without touching process environment.
+    /// The caller supplies credentials decrypted for one stored connection.
+    pub fn from_integration_credentials(
+        section: &PluginSection,
+        api_key: &str,
+        api_secret: &str,
+    ) -> Result<Self> {
+        Self::build(
+            section,
+            GauzyAuth::Integration {
+                id: required_string(section, "integration_id")?,
+                api_key: secret_header_value(api_key, "api_key")?,
+                api_secret: secret_header_value(api_secret, "api_secret")?,
+            },
+        )
+    }
+
+    fn build(section: &PluginSection, auth: GauzyAuth) -> Result<Self> {
+        let integration = matches!(auth, GauzyAuth::Integration { .. });
         let scope = if integration
             || ["async_tenant_id", "channel", "workspace"]
                 .iter()
@@ -213,17 +246,6 @@ impl GauzyConnector {
             })
         } else {
             None
-        };
-        let auth = if integration {
-            GauzyAuth::Integration {
-                id: required_string(section, "integration_id")?,
-                api_key: secret_header(section, "api_key")?,
-                api_secret: secret_header(section, "api_secret")?,
-            }
-        } else {
-            GauzyAuth::Legacy {
-                token: section_secret(section, "token")?,
-            }
         };
         let base_url = config_url(section, "base_url", DEFAULT_API_BASE)?;
         let tenant_id = required_string(section, "tenant_id")?;
@@ -308,13 +330,13 @@ impl GauzyConnector {
         Ok(())
     }
 
-    async fn fetch_integration_tasks(&self, key: &str, value: &str) -> Result<Vec<GauzyTask>> {
+    async fn fetch_integration_tasks(&self, selectors: &[(&str, &str)]) -> Result<Vec<GauzyTask>> {
         let response = self
             .get(&format!(
                 "{}/api/integration/ever-async/connector/tasks",
                 self.base_url
             ))
-            .query(&[(key, value)])
+            .query(selectors)
             .send()
             .await
             .map_err(|e| AsyncError::Http(format!("gauzy: integration tasks failed: {e}")))?;
@@ -413,7 +435,7 @@ impl GauzyConnector {
             }
             let task = match &self.auth {
                 GauzyAuth::Integration { .. } => self
-                    .fetch_integration_tasks("taskId", &task_id)
+                    .fetch_integration_tasks(&[("taskId", &task_id)])
                     .await?
                     .into_iter()
                     .find(|task| task.id == task_id),
@@ -479,12 +501,16 @@ fn required_string(section: &PluginSection, key: &str) -> Result<String> {
 
 fn secret_header(section: &PluginSection, key: &str) -> Result<HeaderValue> {
     let value = section_secret(section, key)?;
+    secret_header_value(&value, key)
+}
+
+fn secret_header_value(value: &str, key: &str) -> Result<HeaderValue> {
     if value.trim().is_empty() {
         return Err(AsyncError::Config(format!(
             "connectors.gauzy: empty `{key}` credential"
         )));
     }
-    let mut header = HeaderValue::from_str(&value)
+    let mut header = HeaderValue::from_str(value)
         .map_err(|_| AsyncError::Config(format!("connectors.gauzy: invalid `{key}` credential")))?;
     header.set_sensitive(true);
     Ok(header)
@@ -762,7 +788,11 @@ impl ConnectorPlugin for GauzyConnector {
             let (mut items, linked) = self.resolve_links(query).await?;
             if wants_tasks(&query.refs) {
                 let tasks = self
-                    .fetch_integration_tasks("chatUserId", &query.author.id)
+                    .fetch_integration_tasks(&[
+                        ("chatUserId", &query.author.id),
+                        ("channel", &query.channel),
+                        ("workspace", &query.workspace),
+                    ])
                     .await?;
                 items.extend(self.to_context_items(&tasks, &query.text, &linked));
             }
@@ -868,6 +898,7 @@ mod tests {
 
     fn task_query(author_id: &str, text: &str) -> ResolveQuery {
         ResolveQuery {
+            connection_id: None,
             tenant: "default".into(),
             channel: "slack".into(),
             workspace: "T1".into(),

@@ -51,26 +51,53 @@ impl SlackChannel {
     pub fn from_config(section: &PluginSection) -> Result<Self> {
         let signing_secret = section_secret(section, "signing_secret")?;
         let bot_token = section_secret(section, "bot_token")?;
-        let api_base = section_str(section, "api_base")
-            .unwrap_or_else(|| DEFAULT_API_BASE.to_string())
+        Self::from_credentials(
+            &signing_secret,
+            &bot_token,
+            section_str(section, "api_base").as_deref(),
+            section_str(section, "bot_user_id").as_deref(),
+        )
+    }
+
+    /// Credentials belong to one immutable connection, not process globals.
+    pub fn from_credentials(
+        signing_secret: &str,
+        bot_token: &str,
+        api_base: Option<&str>,
+        bot_user_id: Option<&str>,
+    ) -> Result<Self> {
+        if signing_secret.trim().is_empty() || bot_token.trim().is_empty() {
+            return Err(AsyncError::Config(
+                "slack: signing secret and bot token are required".into(),
+            ));
+        }
+        let api_base = api_base
+            .unwrap_or(DEFAULT_API_BASE)
             .trim_end_matches('/')
             .to_string();
         let http = reqwest::Client::builder()
             .timeout(HTTP_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| AsyncError::Config(format!("slack: build HTTP client: {e}")))?;
+        let seeded_bot_user_id = bot_user_id;
         let bot_user_id = OnceLock::new();
-        if let Some(id) = section_str(section, "bot_user_id").filter(|id| !id.is_empty()) {
+        if let Some(id) = seeded_bot_user_id.filter(|id| !id.is_empty()) {
             // Infallible: nothing else can have set it yet.
-            let _ = bot_user_id.set(id);
+            let _ = bot_user_id.set(id.to_string());
         }
         Ok(Self {
-            signing_secret,
-            bot_token,
+            signing_secret: signing_secret.to_string(),
+            bot_token: bot_token.to_string(),
             api_base,
             http,
             bot_user_id,
         })
+    }
+
+    /// Authoritative workspace and bot identity from the supplied bot token.
+    pub async fn connection_identity(&self) -> Result<serde_json::Value> {
+        self.call("auth.test", serde_json::json!({})).await
     }
 
     /// Signature gate applied to every ingress request. Slack signs Events

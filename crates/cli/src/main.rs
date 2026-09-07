@@ -11,6 +11,7 @@
 
 mod assemble;
 mod auth;
+mod connections;
 mod init;
 
 use anyhow::Context;

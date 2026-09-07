@@ -115,7 +115,11 @@ impl Fixture {
 impl Drop for Fixture {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
-        self.thread.take().unwrap().join().unwrap();
+        if let Err(error) = self.thread.take().unwrap().join() {
+            if !std::thread::panicking() {
+                std::panic::resume_unwind(error);
+            }
+        }
     }
 }
 
@@ -230,7 +234,10 @@ async fn integration_uses_fresh_server_mappings_and_numeric_task_numbers() {
         if request.target == STATUS_PATH {
             return reply(200, STATUS);
         }
-        assert_eq!(request.target, format!("{TASKS_PATH}?chatUserId=U0123ABC"));
+        assert_eq!(
+            request.target,
+            format!("{TASKS_PATH}?chatUserId=U0123ABC&channel=slack&workspace=T-workspace-1")
+        );
         if index == 1 {
             reply(200, TASKS)
         } else {

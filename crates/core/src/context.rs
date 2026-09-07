@@ -39,6 +39,9 @@ pub struct ContextItem {
 /// What the pipeline hands a connector when asking it to resolve references.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResolveQuery {
+    /// Verified source installation; never a provider-global registry key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_id: Option<String>,
     /// Async tenant resolved by the pipeline from the trusted workspace
     /// binding, never from the webhook's tenant field. An absent scope stays
     /// empty so older serialized queries cannot authorize a scoped connector.

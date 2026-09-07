@@ -64,25 +64,9 @@
 //! this crate needs restructuring to accept it. Egress (the `api` module) is
 //! already complete and would be reused as-is.
 //!
-//! ## Two wiring seams above this plugin
-//!
-//! Both are outside a `ChannelPlugin`'s reach and are listed here so they are
-//! not rediscovered as bugs:
-//!
-//! 1. **PONG content type.** [`ChannelPlugin::ingest`] returns the exact body
-//!    Discord requires, but the server sends an [`IngressOutcome::Challenge`]
-//!    as `text/plain` (right for Slack's echo). Discord's endpoint check reads
-//!    the body; if it ever insists on `application/json`, that is one line in
-//!    `crates/server/src/ingress.rs`, not a change here.
-//! 2. **Interaction acknowledgement.** Discord expects a callback within 3
-//!    seconds of a button press (`POST /interactions/{id}/{token}/callback`),
-//!    and the pipeline instead answers the webhook with a bare 200 and does
-//!    its work asynchronously. Until something sends that callback, a button
-//!    press shows "This interaction failed" in the client and the follow-up
-//!    [`ChannelAction::Replace`] has no acknowledged response to edit. The fix
-//!    is an ack at ingest time (`{"type":6}`, DEFERRED_UPDATE_MESSAGE), which
-//!    needs the interaction *id* that [`IngressOutcome::Interaction`] has
-//!    nowhere to carry.
+//! The pipeline returns JSON PONG, private command responses, and deferred
+//! button acknowledgements. Managed ingress additionally checks the saved
+//! application and guild identity before dispatching any work.
 
 mod api;
 mod events;
@@ -146,22 +130,63 @@ impl DiscordChannel {
                 ))
             }
         };
-        let public_key = verify::parse_public_key(&public_key)?;
         let bot_token = section_secret(section, "bot_token")?;
-        let api_base = section_str(section, "api_base")
-            .unwrap_or_else(|| DEFAULT_API_BASE.to_string())
+        Self::from_credentials(
+            &public_key,
+            &bot_token,
+            section_str(section, "api_base").as_deref(),
+        )
+    }
+
+    /// Build one stored connection without mutating process environment.
+    pub fn from_credentials(
+        public_key: &str,
+        bot_token: &str,
+        api_base: Option<&str>,
+    ) -> Result<Self> {
+        let public_key = verify::parse_public_key(public_key)?;
+        if bot_token.trim().is_empty() {
+            return Err(AsyncError::Config("discord: bot token is required".into()));
+        }
+        let api_base = api_base
+            .unwrap_or(DEFAULT_API_BASE)
             .trim_end_matches('/')
             .to_string();
         let http = reqwest::Client::builder()
             .timeout(HTTP_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| AsyncError::Config(format!("discord: build HTTP client: {e}")))?;
         Ok(Self {
             public_key,
-            bot_token,
+            bot_token: bot_token.to_string(),
             api_base,
             http,
         })
+    }
+
+    /// Verify both the token's application and its access to the chosen guild.
+    pub async fn connection_identity(&self, guild_id: &str) -> Result<serde_json::Value> {
+        if guild_id.is_empty()
+            || guild_id.len() > 30
+            || !guild_id.bytes().all(|c| c.is_ascii_digit())
+        {
+            return Err(AsyncError::Config(
+                "discord: guild_id must be a numeric Discord server ID".into(),
+            ));
+        }
+        let application = self
+            .call(reqwest::Method::GET, "/oauth2/applications/@me", None)
+            .await?;
+        let guild = self
+            .call(reqwest::Method::GET, &format!("/guilds/{guild_id}"), None)
+            .await?;
+        if guild.get("id").and_then(|v| v.as_str()) != Some(guild_id) {
+            return Err(AsyncError::Verification(
+                "discord: returned guild does not match".into(),
+            ));
+        }
+        Ok(application)
     }
 
     /// Signature gate applied to every interaction delivery.

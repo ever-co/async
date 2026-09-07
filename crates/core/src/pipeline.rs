@@ -41,6 +41,7 @@ use crate::plugin::{IngressOutcome, IngressRequest, Notification};
 use crate::policy::{ChannelPolicy, Sensitivity};
 use crate::refs::refs_from_links;
 use crate::registry::PluginRegistry;
+use crate::runtime::ConnectionRuntime;
 use crate::scheduler::NudgeScheduler;
 use crate::storage::{PendingNudge, Storage};
 use crate::tenant::DEFAULT_TENANT;
@@ -52,6 +53,8 @@ pub enum IngressReply {
     Ok,
     /// 200 with this body (Slack URL-verification echo, slash-command reply).
     Body(String),
+    /// Platform protocol response (Discord interactions require JSON).
+    Json(serde_json::Value),
 }
 
 /// What [`Pipeline::start_background`] actually did.
@@ -82,6 +85,7 @@ pub struct Pipeline {
     default_policy: ChannelPolicy,
     charter: Charter,
     metrics: Arc<Metrics>,
+    connections: Option<Arc<ConnectionRuntime>>,
 }
 
 impl Pipeline {
@@ -91,6 +95,16 @@ impl Pipeline {
         default_policy: ChannelPolicy,
         charter: Charter,
     ) -> Arc<Self> {
+        Self::with_connections(registry, storage, default_policy, charter, None)
+    }
+
+    pub fn with_connections(
+        registry: Arc<PluginRegistry>,
+        storage: Arc<dyn Storage>,
+        default_policy: ChannelPolicy,
+        charter: Charter,
+        connections: Option<Arc<ConnectionRuntime>>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             registry,
             storage,
@@ -98,7 +112,53 @@ impl Pipeline {
             default_policy,
             charter,
             metrics: Arc::new(Metrics::new()),
+            connections,
         })
+    }
+
+    pub fn connections(&self) -> Option<&Arc<ConnectionRuntime>> {
+        self.connections.as_ref()
+    }
+
+    async fn source_tenant(
+        &self,
+        connection: Option<&str>,
+        channel: &str,
+        workspace: &str,
+    ) -> Result<String> {
+        if let Some(id) = connection {
+            let runtime = self.connections.as_ref().ok_or_else(|| {
+                AsyncError::Verification("managed connections unavailable".into())
+            })?;
+            let source = runtime.channel(id).await?;
+            if source.record.provider != channel
+                || source.record.workspace.as_deref() != Some(workspace)
+            {
+                return Err(AsyncError::Verification(
+                    "workspace does not match connection".into(),
+                ));
+            }
+            return Ok(source.record.tenant);
+        }
+        let tenant = self.tenant_for(channel, workspace).await?;
+        if self.connections.is_some() && tenant != DEFAULT_TENANT {
+            return Err(AsyncError::Verification(
+                "tenant requires its own connection ingress".into(),
+            ));
+        }
+        if self.connections.is_some()
+            && self
+                .storage
+                .list_connections(&tenant)
+                .await?
+                .iter()
+                .any(|r| r.provider == channel && r.workspace.as_deref() == Some(workspace))
+        {
+            return Err(AsyncError::Verification(
+                "workspace requires its connection ingress".into(),
+            ));
+        }
+        Ok(tenant)
     }
 
     pub fn registry(&self) -> &Arc<PluginRegistry> {
@@ -293,7 +353,7 @@ impl Pipeline {
             }
         };
 
-        let outcome = match channel.ingest(req).await {
+        let mut outcome = match channel.ingest(req).await {
             Ok(o) => o,
             Err(e) => {
                 let reason = match &e {
@@ -306,12 +366,78 @@ impl Pipeline {
             }
         };
 
+        stamp_connection(&mut outcome, None);
+        self.dispatch_ingress(outcome, channel_id == "discord")
+            .await
+    }
+
+    /// Opaque installation route. Signature verification precedes identity checks;
+    /// payload fields never select an installation, tenant or credential.
+    pub async fn handle_connection_ingress(
+        self: Arc<Self>,
+        id: &str,
+        req: IngressRequest,
+    ) -> Result<IngressReply> {
+        let runtime = self
+            .connections
+            .as_ref()
+            .ok_or_else(|| AsyncError::NotFound("connections".into()))?;
+        let source = runtime.ingress_channel(id).await?;
+        let raw = req.body.clone();
+        let mut outcome = source.plugin.ingest(req).await?;
+        if source.record.provider == "discord" {
+            let body: serde_json::Value = serde_json::from_slice(&raw)
+                .map_err(|_| AsyncError::Verification("invalid Discord payload".into()))?;
+            let expected = source
+                .record
+                .settings
+                .get("application_id")
+                .and_then(|v| v.as_str());
+            if expected.is_none() || body.get("application_id").and_then(|v| v.as_str()) != expected
+            {
+                return Err(AsyncError::Verification(
+                    "Discord application mismatch".into(),
+                ));
+            }
+        }
+        validate_outcome_scope(
+            &outcome,
+            &source.record.provider,
+            source.record.workspace.as_deref().unwrap_or_default(),
+        )?;
+        if !source.record.enabled && !matches!(outcome, IngressOutcome::Challenge(_)) {
+            return Err(AsyncError::Verification("connection is disabled".into()));
+        }
+        stamp_connection(&mut outcome, Some(id));
+        self.dispatch_ingress(outcome, source.record.provider == "discord")
+            .await
+    }
+
+    async fn dispatch_ingress(
+        self: Arc<Self>,
+        outcome: IngressOutcome,
+        discord: bool,
+    ) -> Result<IngressReply> {
         match outcome {
-            IngressOutcome::Challenge(body) => Ok(IngressReply::Body(body)),
+            IngressOutcome::Challenge(body) => {
+                if discord {
+                    Ok(IngressReply::Json(serde_json::from_str(&body).map_err(
+                        |_| AsyncError::Channel("invalid Discord challenge response".into()),
+                    )?))
+                } else {
+                    Ok(IngressReply::Body(body))
+                }
+            }
             IngressOutcome::Ignored => Ok(IngressReply::Ok),
             IngressOutcome::Command(cmd) => {
                 let reply = self.handle_command(cmd).await?;
-                Ok(IngressReply::Body(reply))
+                if discord {
+                    Ok(IngressReply::Json(
+                        serde_json::json!({"type":4,"data":{"content":reply,"flags":64}}),
+                    ))
+                } else {
+                    Ok(IngressReply::Body(reply))
+                }
             }
             IngressOutcome::Interaction(interaction) => {
                 // Acknowledge immediately; the platform gives us ~3s and the
@@ -322,7 +448,11 @@ impl Pipeline {
                         warn!(error = %e, "interaction handling failed");
                     }
                 });
-                Ok(IngressReply::Ok)
+                if discord {
+                    Ok(IngressReply::Json(serde_json::json!({"type":6})))
+                } else {
+                    Ok(IngressReply::Ok)
+                }
             }
             IngressOutcome::Joined(join) => {
                 let this = Arc::clone(&self);
@@ -352,7 +482,13 @@ impl Pipeline {
         // Resolve the tenant exactly once, before anything is read or written.
         // Whatever the channel plugin put in `event.tenant` is overwritten: the
         // binding is the authority, the payload is not.
-        event.tenant = self.tenant_for(&event.channel, &event.workspace).await?;
+        event.tenant = self
+            .source_tenant(
+                event.connection_id.as_deref(),
+                &event.channel,
+                &event.workspace,
+            )
+            .await?;
         let tenant = event.tenant.clone();
 
         // Platforms retry webhooks whenever an ack looks slow. Claim the
@@ -382,7 +518,7 @@ impl Pipeline {
         // A thread reply from anyone marks the conversation moving; a reply
         // from the author cancels their pending nudge (they self-corrected).
         if let Some(root) = &event.thread_root {
-            let root_key = format!("{}:{}:{}", event.channel, event.conversation, root);
+            let root_key = format!("{}:{}:{}", event.scope_channel(), event.conversation, root);
             self.cancel_nudge(&tenant, &root_key).await;
             return Ok(());
         }
@@ -393,7 +529,7 @@ impl Pipeline {
         }
 
         let policy = self
-            .policy_for(&tenant, &event.channel, &event.conversation)
+            .policy_for(&tenant, event.scope_channel(), &event.conversation)
             .await;
         if !policy.enabled {
             return Ok(());
@@ -437,6 +573,7 @@ impl Pipeline {
         let mut context_items = Vec::new();
         if !refs.is_empty() {
             let query = ResolveQuery {
+                connection_id: event.connection_id.clone(),
                 tenant: event.tenant.clone(),
                 channel: event.channel.clone(),
                 workspace: event.workspace.clone(),
@@ -459,6 +596,9 @@ impl Pipeline {
         if !strong.is_empty() {
             let card = render_context_card(&strong);
             self.act(
+                &tenant,
+                event.connection_id.as_deref(),
+                &event.workspace,
                 &event.channel,
                 ChannelAction::ThreadReply {
                     conversation: event.conversation.clone(),
@@ -485,6 +625,7 @@ impl Pipeline {
         if actionable && !quiet {
             let now = Utc::now();
             let pending = PendingNudge {
+                connection_id: event.connection_id.clone(),
                 tenant: tenant.clone(),
                 message_key: event.message_key(),
                 channel: event.channel.clone(),
@@ -568,11 +709,20 @@ impl Pipeline {
         let this = Arc::clone(&self);
         self.scheduler.schedule(slot, delay, async move {
             let tenant = pending.tenant.clone();
+            if !matches!(this.source_tenant(pending.connection_id.as_deref(), &pending.channel, &pending.workspace).await, Ok(ref resolved) if resolved == &tenant) {
+                this.claim_nudge(&tenant, &key).await;
+                return;
+            }
+            let policy = this.policy_for(&tenant, pending.connection_id.as_deref().unwrap_or(&pending.channel), &pending.conversation).await;
+            if !policy.enabled {
+                this.claim_nudge(&tenant, &key).await;
+                return;
+            }
             match this
                 .storage
                 .has_author_followup(
                     &tenant,
-                    &pending.channel,
+                    pending.connection_id.as_deref().unwrap_or(&pending.channel),
                     &pending.conversation,
                     &pending.message_id,
                     &pending.author_id,
@@ -626,7 +776,7 @@ impl Pipeline {
                     text,
                 },
             };
-            if let Err(e) = this.act(&pending.channel, action).await {
+            if let Err(e) = this.act(&tenant, pending.connection_id.as_deref(), &pending.workspace, &pending.channel, action).await {
                 warn!(error = %e, "nudge delivery failed");
                 return;
             }
@@ -700,7 +850,11 @@ impl Pipeline {
         // to the tenant that owns the workspace it came from — and so a lookup
         // failure refuses the interaction rather than guessing.
         let tenant = self
-            .tenant_for(&interaction.channel, &interaction.workspace)
+            .source_tenant(
+                interaction.connection_id.as_deref(),
+                &interaction.channel,
+                &interaction.workspace,
+            )
             .await?;
         debug!(
             %tenant,
@@ -713,6 +867,9 @@ impl Pipeline {
             match RewritePayload::decode(&interaction.value) {
                 Some(payload) => {
                     self.act(
+                        &tenant,
+                        interaction.connection_id.as_deref(),
+                        &interaction.workspace,
                         &interaction.channel,
                         ChannelAction::ThreadReply {
                             conversation: interaction.conversation.clone(),
@@ -735,6 +892,9 @@ impl Pipeline {
 
         if let Some(url) = &interaction.response_url {
             self.act(
+                &tenant,
+                interaction.connection_id.as_deref(),
+                &interaction.workspace,
                 &interaction.channel,
                 ChannelAction::Replace {
                     response_url: url.clone(),
@@ -752,9 +912,18 @@ impl Pipeline {
     /// workspace — introducing another customer's rules would be both wrong
     /// and a disclosure.
     pub async fn handle_join(&self, join: ChannelJoin) -> Result<()> {
-        let tenant = self.tenant_for(&join.channel, &join.workspace).await?;
+        let tenant = self
+            .source_tenant(
+                join.connection_id.as_deref(),
+                &join.channel,
+                &join.workspace,
+            )
+            .await?;
         let charter = self.charter(&tenant).await;
         self.act(
+            &tenant,
+            join.connection_id.as_deref(),
+            &join.workspace,
             &join.channel,
             ChannelAction::Post {
                 conversation: join.conversation,
@@ -767,7 +936,23 @@ impl Pipeline {
     /// Fan the query out to every connector concurrently (bounded by a
     /// per-connector timeout), keep the best three answers.
     async fn resolve_context(&self, query: &ResolveQuery) -> Vec<ContextItem> {
-        let futs = self.registry.connectors().into_iter().map(|connector| {
+        let connectors = if query.connection_id.is_some() {
+            match &self.connections {
+                Some(runtime) => match runtime.connectors(query).await {
+                    Ok(connectors) => connectors,
+                    Err(e) => {
+                        warn!(error = %e, "connection snapshot unavailable");
+                        return Vec::new();
+                    }
+                },
+                None => return Vec::new(),
+            }
+        } else if self.connections.is_none() || query.tenant == DEFAULT_TENANT {
+            self.registry.connectors()
+        } else {
+            return Vec::new();
+        };
+        let futs = connectors.into_iter().map(|connector| {
             let q = query.clone();
             let metrics = Arc::clone(&self.metrics);
             async move {
@@ -812,11 +997,35 @@ impl Pipeline {
         items
     }
 
-    async fn act(&self, channel_id: &str, action: ChannelAction) -> Result<()> {
-        let channel = self
-            .registry
-            .channel(channel_id)
-            .ok_or_else(|| AsyncError::NotFound(format!("channel `{channel_id}`")))?;
+    async fn act(
+        &self,
+        tenant: &str,
+        connection: Option<&str>,
+        workspace: &str,
+        channel_id: &str,
+        action: ChannelAction,
+    ) -> Result<()> {
+        let channel = if let Some(id) = connection {
+            let runtime = self.connections.as_ref().ok_or_else(|| {
+                AsyncError::Verification("managed connections unavailable".into())
+            })?;
+            let source = runtime
+                .scoped_channel(tenant, id, channel_id, workspace)
+                .await?;
+            if let ChannelAction::Replace { response_url, .. } = &action {
+                validate_callback_url(channel_id, &source.record.settings, response_url)?;
+            }
+            source.plugin
+        } else {
+            if self.connections.is_some() && tenant != DEFAULT_TENANT {
+                return Err(AsyncError::Verification(
+                    "tenant connection required".into(),
+                ));
+            }
+            self.registry
+                .channel(channel_id)
+                .ok_or_else(|| AsyncError::NotFound(format!("channel `{channel_id}`")))?
+        };
         let kind = match &action {
             ChannelAction::Ephemeral { .. } => "ephemeral",
             ChannelAction::EphemeralWithButtons { .. } => "ephemeral_buttons",
@@ -846,9 +1055,15 @@ impl Pipeline {
     /// `/async ...` — per-conversation control, replied privately by the
     /// platform (Slack shows slash-command responses ephemerally).
     pub async fn handle_command(&self, cmd: SlashCommand) -> Result<String> {
-        let tenant = self.tenant_for(&cmd.channel, &cmd.workspace).await?;
+        let tenant = self
+            .source_tenant(cmd.connection_id.as_deref(), &cmd.channel, &cmd.workspace)
+            .await?;
         let mut policy = self
-            .policy_for(&tenant, &cmd.channel, &cmd.conversation)
+            .policy_for(
+                &tenant,
+                cmd.connection_id.as_deref().unwrap_or(&cmd.channel),
+                &cmd.conversation,
+            )
             .await;
         let parts: Vec<String> = cmd
             .text
@@ -948,7 +1163,12 @@ impl Pipeline {
         policy: &ChannelPolicy,
     ) -> Result<()> {
         self.storage
-            .set_policy(tenant, &cmd.channel, &cmd.conversation, policy)
+            .set_policy(
+                tenant,
+                cmd.connection_id.as_deref().unwrap_or(&cmd.channel),
+                &cmd.conversation,
+                policy,
+            )
             .await
     }
 
@@ -993,6 +1213,12 @@ impl Pipeline {
     /// Public so `everasync digest --send` and the dashboard can trigger it on
     /// demand.
     pub async fn deliver_digest(&self, tenant: &str, config: &DigestConfig) -> Result<()> {
+        if self.connections.is_some() && tenant != DEFAULT_TENANT {
+            return Err(AsyncError::Config(
+                "scheduled digest recipients are configured for the dedicated default tenant only"
+                    .into(),
+            ));
+        }
         let counters = self.digest(tenant, config.days).await?;
         let period = format!("last {} days", config.days);
         let body = render_digest(&period, &counters);
@@ -1000,6 +1226,9 @@ impl Pipeline {
         if let Some(channel_id) = &config.channel {
             for user in &config.recipients {
                 self.act(
+                    tenant,
+                    None,
+                    "",
                     channel_id,
                     ChannelAction::DirectMessage {
                         user: user.clone(),
@@ -1030,6 +1259,73 @@ impl Pipeline {
     }
 }
 
+fn validate_outcome_scope(outcome: &IngressOutcome, provider: &str, workspace: &str) -> Result<()> {
+    let check = |channel: &str, actual: &str| {
+        if channel == provider && actual == workspace && !workspace.is_empty() {
+            Ok(())
+        } else {
+            Err(AsyncError::Verification(
+                "ingress workspace does not match connection".into(),
+            ))
+        }
+    };
+    match outcome {
+        IngressOutcome::Events(events) => {
+            for event in events {
+                check(&event.channel, &event.workspace)?;
+            }
+            Ok(())
+        }
+        IngressOutcome::Command(cmd) => check(&cmd.channel, &cmd.workspace),
+        IngressOutcome::Interaction(value) => check(&value.channel, &value.workspace),
+        IngressOutcome::Joined(value) => check(&value.channel, &value.workspace),
+        IngressOutcome::Challenge(_) | IngressOutcome::Ignored => Ok(()),
+    }
+}
+
+fn validate_callback_url(provider: &str, settings: &serde_json::Value, value: &str) -> Result<()> {
+    let url = url::Url::parse(value)
+        .map_err(|_| AsyncError::Verification("invalid callback URL".into()))?;
+    let common = url.scheme() == "https"
+        && url.port_or_known_default() == Some(443)
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.fragment().is_none();
+    let valid = match provider {
+        "slack" => url.host_str() == Some("hooks.slack.com") && url.path().starts_with("/actions/"),
+        "discord" => settings
+            .get("application_id")
+            .and_then(|v| v.as_str())
+            .is_some_and(|id| {
+                url.host_str() == Some("discord.com")
+                    && url.path().starts_with(&format!("/api/v10/webhooks/{id}/"))
+            }),
+        _ => false,
+    };
+    if common && valid {
+        Ok(())
+    } else {
+        Err(AsyncError::Verification(
+            "callback URL is outside provider scope".into(),
+        ))
+    }
+}
+
+fn stamp_connection(outcome: &mut IngressOutcome, id: Option<&str>) {
+    let id = id.map(str::to_owned);
+    match outcome {
+        IngressOutcome::Events(events) => {
+            for event in events {
+                event.connection_id = id.clone();
+            }
+        }
+        IngressOutcome::Command(cmd) => cmd.connection_id = id,
+        IngressOutcome::Interaction(value) => value.connection_id = id,
+        IngressOutcome::Joined(value) => value.connection_id = id,
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1039,6 +1335,37 @@ mod tests {
     use crate::storage::MemoryStorage;
     use crate::tenant::WorkspaceBinding;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn managed_callback_urls_cannot_target_other_hosts_or_applications() {
+        let settings = serde_json::json!({"application_id":"123"});
+        assert!(validate_callback_url(
+            "slack",
+            &settings,
+            "https://hooks.slack.com/actions/T1/B1/callback"
+        )
+        .is_ok());
+        assert!(validate_callback_url(
+            "discord",
+            &settings,
+            "https://discord.com/api/v10/webhooks/123/token"
+        )
+        .is_ok());
+        for url in [
+            "http://127.0.0.1/actions/a",
+            "https://hooks.slack.com.evil.example/actions/a",
+            "https://user:pass@hooks.slack.com/actions/a",
+            "https://hooks.slack.com:8443/actions/a",
+        ] {
+            assert!(validate_callback_url("slack", &settings, url).is_err());
+        }
+        assert!(validate_callback_url(
+            "discord",
+            &settings,
+            "https://discord.com/api/v10/webhooks/456/token"
+        )
+        .is_err());
+    }
 
     fn pipeline(storage: Arc<dyn Storage>) -> Arc<Pipeline> {
         Pipeline::new(
@@ -1051,6 +1378,7 @@ mod tests {
 
     fn event(workspace: &str, message_id: &str) -> InboundEvent {
         InboundEvent {
+            connection_id: None,
             // Deliberately a lie: a channel plugin cannot know the tenant, and
             // the pipeline must overwrite whatever arrives here.
             tenant: "attacker-supplied".into(),
@@ -1203,6 +1531,7 @@ mod tests {
 
         // `/async off` in Acme's workspace must not silence Globex.
         let off = SlashCommand {
+            connection_id: None,
             channel: "slack".into(),
             workspace: "T-acme".into(),
             conversation: "C1".into(),
@@ -1362,6 +1691,7 @@ mod tests {
     fn pending_nudge() -> PendingNudge {
         let now = Utc::now();
         PendingNudge {
+            connection_id: None,
             tenant: DEFAULT_TENANT.into(),
             message_key: "slack:C1:1.1".into(),
             channel: "slack".into(),
@@ -1383,6 +1713,7 @@ mod tests {
     fn pending_nudge_due_in(due_in: chrono::Duration) -> PendingNudge {
         let due_at = Utc::now() + due_in;
         PendingNudge {
+            connection_id: None,
             due_at,
             scheduled_at: due_at - chrono::Duration::seconds(150),
             ..pending_nudge()

@@ -1,5 +1,8 @@
 //! Plugin registry — maps plugin ids to live instances. Assembled once at
-//! startup by the CLI from config + enabled cargo features.
+//! startup by the CLI from config + enabled cargo features. These are the
+//! dedicated self-hosted instances. Tenant-managed channels and connectors
+//! are constructed by [`crate::runtime::ConnectionRuntime`] from persisted
+//! records and never inserted into these provider-global maps.
 
 use dashmap::DashMap;
 use std::sync::{Arc, RwLock};
