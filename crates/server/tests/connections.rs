@@ -142,6 +142,113 @@ fn create_body() -> Value {
     json!({"provider":"slack","label":"Support","enabled":true,"settings":{},"secrets":{"bot_token":"private-bot-token","signing_secret":"private-signing-secret"}})
 }
 
+async fn saved_policy_connection(
+    storage: &dyn Storage,
+    tenant: &str,
+    provider: &str,
+    enabled: bool,
+) -> String {
+    let id = uuid::Uuid::new_v4().to_string();
+    let cipher =
+        ConnectionCipher::from_base64("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=").unwrap();
+    let record = TenantConnection {
+        id: id.clone(),
+        tenant: tenant.into(),
+        provider: provider.into(),
+        label: "Policy fixture".into(),
+        enabled,
+        settings: json!({}),
+        workspace: Some(format!("workspace-{id}")),
+        revision: 1,
+        encrypted_secrets: cipher
+            .encrypt(tenant, &id, provider, &ConnectionSecrets::default())
+            .unwrap(),
+    };
+    assert!(storage
+        .save_connection(tenant, &record, None, None)
+        .await
+        .unwrap());
+    id
+}
+
+#[tokio::test]
+async fn managed_policy_routes_reject_foreign_missing_and_nonchat_connections() {
+    let (app, auth, storage, _) = app().await;
+    let board = token(&auth, storage.as_ref(), "owner", "a", Role::Board).await;
+    let foreign = saved_policy_connection(storage.as_ref(), "b", "slack", true).await;
+    let gauzy = saved_policy_connection(storage.as_ref(), "a", "gauzy", true).await;
+    let missing = uuid::Uuid::new_v4().to_string();
+    let policy = serde_json::to_value(ChannelPolicy::default()).unwrap();
+    for id in [
+        foreign.as_str(),
+        gauzy.as_str(),
+        &missing,
+        "slack",
+        "discord",
+    ] {
+        let path = format!("/api/v1/policies/{id}/C1");
+        for method in ["GET", "PUT"] {
+            let body = if method == "PUT" {
+                policy.clone()
+            } else {
+                Value::Null
+            };
+            let (status, _) = send(&app, method, &path, Some(&board), body).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{method} {id}");
+        }
+        assert!(storage.get_policy("a", id, "C1").await.unwrap().is_none());
+    }
+    assert!(storage
+        .get_policy("b", &foreign, "C1")
+        .await
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn managed_policy_routes_accept_owned_chat_connections_before_enabling() {
+    let (app, auth, storage, _) = app().await;
+    let operator = token(&auth, storage.as_ref(), "operator", "a", Role::Operator).await;
+    let viewer = token(&auth, storage.as_ref(), "viewer", "a", Role::Viewer).await;
+    for (provider, enabled) in [("slack", true), ("slack", false), ("discord", false)] {
+        let id = saved_policy_connection(storage.as_ref(), "a", provider, enabled).await;
+        let path = format!("/api/v1/policies/{id}/C1");
+        let (status, body) = send(&app, "GET", &path, Some(&viewer), Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.is_null());
+        let policy = ChannelPolicy {
+            nudge_delay_secs: 42,
+            ..Default::default()
+        };
+        let body = serde_json::to_value(&policy).unwrap();
+        assert_eq!(
+            send(&app, "PUT", &path, Some(&viewer), body.clone())
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            send(&app, "PUT", &path, Some(&operator), body).await.0,
+            StatusCode::NO_CONTENT
+        );
+        let (status, body) = send(&app, "GET", &path, Some(&viewer), Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_value::<ChannelPolicy>(body).unwrap(),
+            policy
+        );
+        assert_eq!(
+            storage.get_policy("a", &id, "C1").await.unwrap(),
+            Some(policy)
+        );
+        assert!(storage
+            .get_policy("a", provider, "C1")
+            .await
+            .unwrap()
+            .is_none());
+    }
+}
+
 #[tokio::test]
 async fn connection_routes_enforce_tenant_membership_cas_and_redaction() {
     let (app, auth, storage, factory) = app().await;
