@@ -822,6 +822,7 @@ upstream repair when one is published.
 
 ## Reporting a vulnerability
 
-Email **security@ever.co**. Do not open a public GitHub issue — see
+Email **security@ever.co** with the affected component, reproduction steps,
+and impact. Do not open a public GitHub issue. Contributors with access can see
 [`SECURITY.md`](https://github.com/ever-co/ever-async/blob/main/SECURITY.md) for
 the disclosure process and what is in scope.

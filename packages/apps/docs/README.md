@@ -64,6 +64,27 @@ public Ever-family links. For a local stage build:
 EVER_ASYNC_DEPLOY_ENV=stage pnpm --filter @ever-async/docs build
 ```
 
+## Public source links
+
+Source browse/edit links are hidden by default while the repository is private.
+Set `EVER_ASYNC_PUBLIC_SOURCE=true` only after anonymous readers can access it.
+The value must be exactly `true`, matching the website's `VITE_PUBLIC_SOURCE`
+opt-in. This changes site links; it does not change repository visibility.
+
+The docs Dockerfile accepts `EVER_ASYNC_PUBLIC_SOURCE` as a build argument.
+The container workflow supplies it from the `ASYNC_PUBLIC_SOURCE` repository
+variable, defaulting to `false` in every environment. Both build attempts use
+the same value. Rebuild after changing it.
+
+Turbo includes the base domain, deployment environment, source visibility,
+and repo-root Markdown in the docs build hash. The Markdown transform also
+receives visibility as an explicit option so Docusaurus invalidates its cache.
+
+When hidden, navigation, footer, and edit links to the source are omitted.
+Markdown source references remain readable as plain text; code examples and
+links to other GitHub repositories or provider instructions stay intact.
+The public Apache license and the local security reporting page remain linked.
+
 ## Theming
 
 - [`src/css/custom.css`](./src/css/custom.css) — the Ever Works docs stylesheet

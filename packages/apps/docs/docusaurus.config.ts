@@ -1,6 +1,7 @@
 import type { Config } from '@docusaurus/types';
 import { themes as prismThemes } from 'prism-react-renderer';
 import { environmentLinks, resolveHosts } from './hosts';
+import { sourceLinks } from './sourceLinks';
 
 /* ============================================================================
  * Hosts — ONE place, on purpose.
@@ -21,6 +22,11 @@ const BASE_DOMAIN = process.env.EVER_ASYNC_BASE_DOMAIN || 'ever.co';
 const HOSTS = resolveHosts(BASE_DOMAIN, process.env.EVER_ASYNC_DEPLOY_ENV || 'prod');
 
 const GITHUB_REPO = 'https://github.com/ever-co/ever-async';
+// Enable only after anonymous readers can access the product repository.
+const PUBLIC_SOURCE = process.env.EVER_ASYNC_PUBLIC_SOURCE === 'true';
+const LICENSE_URL = PUBLIC_SOURCE
+	? `${GITHUB_REPO}/blob/develop/LICENSE`
+	: 'https://www.apache.org/licenses/LICENSE-2.0';
 
 /**
  * Repo-root `docs/` relative to THIS app (`packages/apps/docs`).
@@ -100,10 +106,13 @@ const config: Config = {
 					// contributors read on GitHub. One source, two renderings.
 					path: `${ROOT_DOCS_DIR}/`,
 					routeBasePath: '/',
-					editUrl: `${GITHUB_REPO}/tree/develop/`,
+					editUrl: PUBLIC_SOURCE ? `${GITHUB_REPO}/tree/develop/` : undefined,
 					showLastUpdateTime: true,
 					// Explicit options invalidate the Markdown cache when the environment changes.
-					remarkPlugins: [[environmentLinks, HOSTS]]
+					remarkPlugins: [
+						[environmentLinks, HOSTS],
+						[sourceLinks, { publicSource: PUBLIC_SOURCE, repository: GITHUB_REPO }]
+					]
 				},
 				theme: {
 					customCss: './src/css/custom.css'
@@ -137,12 +146,12 @@ const config: Config = {
 				{ to: '/configuration', label: 'Configuration', position: 'left' },
 				{ to: '/ai/', label: 'AI providers', position: 'left' },
 				{ to: '/architecture', label: 'Architecture', position: 'left' },
-				{
+				...(PUBLIC_SOURCE ? [{
 					href: GITHUB_REPO,
 					label: 'GitHub',
 					position: 'right',
 					className: 'header-github-link'
-				}
+				}] : [])
 			]
 		},
 
@@ -171,14 +180,14 @@ const config: Config = {
 				{
 					title: 'Project',
 					items: [
-						{ label: 'GitHub', href: GITHUB_REPO },
+						...(PUBLIC_SOURCE ? [{ label: 'GitHub', href: GITHUB_REPO }] : []),
 						{ label: 'Website', href: `https://${HOSTS.website}` },
 						{ label: 'Ever Co.', href: 'https://ever.co' },
-						{ label: 'License', href: `${GITHUB_REPO}/blob/develop/LICENSE` }
+						{ label: 'License', href: LICENSE_URL }
 					]
 				}
 			],
-			copyright: `Copyright © ${new Date().getFullYear()} Ever Co. LTD. Released under the Apache License 2.0.`
+			copyright: `Copyright © ${new Date().getFullYear()} Ever Co. LTD. Licensed under the Apache License 2.0.`
 		},
 
 		prism: {
@@ -194,11 +203,13 @@ const config: Config = {
 	 */
 	customFields: {
 		hosts: HOSTS,
+		publicSource: PUBLIC_SOURCE,
 		footerData: {
-			description:
-				'Ever Async — the open-source context layer for async work. Source → Ever Async → Target.',
+			description: PUBLIC_SOURCE
+				? 'Ever Async — the open-source context layer for async work. Source → Ever Async → Target.'
+				: 'Ever Async — the context layer for async work. Source → Ever Async → Target.',
 			socialLinks: [
-				{ title: 'GitHub', href: GITHUB_REPO, icon: 'github' },
+				...(PUBLIC_SOURCE ? [{ title: 'GitHub', href: GITHUB_REPO, icon: 'github' }] : []),
 				{ title: 'Ever Co.', href: 'https://ever.co', icon: 'globe' }
 			],
 			systemStatus: { status: 'normal', message: 'All systems normal' },
@@ -207,9 +218,9 @@ const config: Config = {
 				disclaimer:
 					'Ever®, Ever Async™, Ever Gauzy™, Ever Teams™ and Ever Works™ are trademarks of Ever Co. LTD.',
 				legalLinks: [
-					{ text: 'Apache License 2.0', href: `${GITHUB_REPO}/blob/develop/LICENSE` },
-					{ text: 'Security', href: `${GITHUB_REPO}/blob/develop/SECURITY.md` },
-					{ text: 'Contributing', href: `${GITHUB_REPO}/blob/develop/CONTRIBUTING.md` }
+					{ text: 'Apache License 2.0', href: LICENSE_URL },
+					{ text: 'Security', href: PUBLIC_SOURCE ? `${GITHUB_REPO}/blob/develop/SECURITY.md` : '/security/#reporting-a-vulnerability' },
+					...(PUBLIC_SOURCE ? [{ text: 'Contributing', href: `${GITHUB_REPO}/blob/develop/CONTRIBUTING.md` }] : [])
 				]
 			}
 		}
