@@ -76,6 +76,8 @@ pub struct Background {
     /// default). Dropping it detaches the task, which keeps running; the handle
     /// exists so a caller can abort it.
     pub digest: Option<tokio::task::JoinHandle<()>>,
+    /// Tenant Gateway receiver supervisor, coordinated by renewable storage leases.
+    pub sources: Option<tokio::task::JoinHandle<()>>,
 }
 
 pub struct Pipeline {
@@ -328,6 +330,10 @@ impl Pipeline {
             restored,
             dropped_stale,
             digest,
+            sources: self
+                .connections
+                .as_ref()
+                .and_then(|runtime| runtime.start_sources(Arc::downgrade(self))),
         }
     }
 

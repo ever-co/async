@@ -27,42 +27,27 @@
 //! global command named `async`. Discord validates the URL by posting a signed
 //! `PING` before it will save it — see [`ChannelPlugin::ingest`] below.
 //!
-//! ## 🛑 Gateway messages are OUT OF SCOPE, and that is a real limitation
+//! ## Managed ordinary-message receiver
 //!
-//! **Discord does not deliver ordinary channel messages by webhook.** The
-//! Interactions endpoint only ever receives things a user aimed at this bot:
-//! slash commands, button presses, modal submits. Everything else — the
-//! ordinary conversation Ever Async exists to watch and classify — arrives
-//! **only over a Gateway WebSocket connection**.
+//! Enabled dashboard connections with Message Content Intent enabled run a
+//! guild-scoped Gateway receiver. Twilight handles heartbeat acknowledgments,
+//! reconnect and session resume; the core renews a database lease every ten
+//! seconds so replicas do not run the same connection concurrently. Connection
+//! disable, credential rotation and lost leases stop the current receiver.
 //!
-//! So on Discord today: `/async` works, buttons work, the bot posts and DMs.
-//! **Message classification and nudging do not run at all**, because no
-//! message ever reaches [`ChannelPlugin::ingest`]. On Slack they do.
+//! Discord's developer portal must enable the privileged Message Content Intent.
+//! Verified applications in 100 or more servers require Discord's approval for
+//! that intent. Save or enable the connection again after changing the portal
+//! setting so verification refreshes its capability. Interactions remain usable
+//! when ordinary-message intake is unavailable. Static TOML installations only
+//! configure interactions; use a dashboard connection for Gateway intake.
 //!
-//! Closing that gap needs a Gateway client, which is a genuinely different
-//! shape of software and is deliberately NOT half-built here:
-//!
-//! - **The privileged MESSAGE CONTENT intent.** Without it Discord delivers
-//!   message events with `content` blanked out — useless to a classifier. It
-//!   is switched on per-application in the developer portal, and once a bot is
-//!   in **100 or more servers it must be verified and the intent explicitly
-//!   approved by Discord**, with a written justification. A self-hosted
-//!   install under that threshold can just enable it.
-//! - **A persistent, stateful connection.** Identify, heartbeat, resume after
-//!   a disconnect, and shard past 2500 guilds. That fits badly with a
-//!   stateless HTTP ingress path and worse with more than one replica: every
-//!   replica would open its own connection and classify every message N times,
-//!   so it needs a single-holder election or a dedicated gateway process.
-//!
-//! ### The seam
-//!
-//! A Gateway client belongs behind this same plugin id, as a background task
-//! that turns `MESSAGE_CREATE`/`MESSAGE_UPDATE` frames into
-//! [`ever_async_core::InboundEvent`]s and hands them to the pipeline — the
-//! same normalized shape the `events` module already produces for
-//! interactions. Nothing above the plugin boundary changes, and nothing in
-//! this crate needs restructuring to accept it. Egress (the `api` module) is
-//! already complete and would be reused as-is.
+//! All replicas coordinate IDENTIFY using the verified application ID, with a
+//! conservative six-second database permit and an in-process queue. Hosts must
+//! have synchronized clocks. The receiver checks Discord's current session-start
+//! budget before every IDENTIFY and reserves five starts for recovery. Bot
+//! removal and fatal token or intent rejection stop intake; bounded retries use
+//! backoff. No credential or raw Gateway frame is included in logs.
 //!
 //! The pipeline returns JSON PONG, private command responses, and deferred
 //! button acknowledgements. Managed ingress additionally checks the saved
@@ -70,6 +55,7 @@
 
 mod api;
 mod events;
+pub mod gateway;
 mod verify;
 
 use std::time::Duration;
@@ -89,6 +75,7 @@ const DEFAULT_API_BASE: &str = "https://discord.com/api/v10";
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Discord implementation of [`ChannelPlugin`].
+#[derive(Clone)]
 pub struct DiscordChannel {
     /// The application's Ed25519 public key, decoded once at startup so a
     /// typo fails the boot instead of every interaction.

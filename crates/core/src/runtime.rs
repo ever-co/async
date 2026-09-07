@@ -1,6 +1,7 @@
 //! Tenant connection snapshots. No global registry mutation or per-tenant environment state.
 
-use std::sync::Arc;
+use std::sync::{atomic::AtomicBool, Arc};
+mod sources;
 
 use crate::{
     async_trait, AsyncError, ChannelPlugin, ConnectionCipher, ConnectionVerifier, ConnectorPlugin,
@@ -16,6 +17,17 @@ pub trait ConnectionFactory: Send + Sync {
         connection: &ResolvedConnection,
         query: &ResolveQuery,
     ) -> Result<Arc<dyn ConnectorPlugin>>;
+    /// A long-running source, cancelled by dropping the future on lease loss.
+    async fn run_source(
+        &self,
+        _connection: &ResolvedConnection,
+        _storage: Arc<dyn Storage>,
+        _events: tokio::sync::mpsc::Sender<crate::InboundEvent>,
+    ) -> Result<()> {
+        Err(AsyncError::Config(
+            "background source is unavailable".into(),
+        ))
+    }
 }
 
 pub struct ChannelInstance {
@@ -27,6 +39,7 @@ pub struct ConnectionRuntime {
     storage: Arc<dyn Storage>,
     cipher: ConnectionCipher,
     factory: Arc<dyn ConnectionFactory>,
+    sources_started: AtomicBool,
 }
 
 impl ConnectionRuntime {
@@ -39,6 +52,7 @@ impl ConnectionRuntime {
             storage,
             cipher,
             factory,
+            sources_started: AtomicBool::new(false),
         })
     }
     pub fn storage(&self) -> &Arc<dyn Storage> {

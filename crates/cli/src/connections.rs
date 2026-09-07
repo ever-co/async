@@ -127,8 +127,10 @@ impl ConnectionFactory for TenantConnectionFactory {
                         ));
                     }
                 }
+                let content =
+                    ever_async_channel_discord::gateway::message_content_enabled(&identity);
                 Ok(VerifiedConnection {
-                    settings: json!({"guild_id":guild,"public_key":key,"application_id":application}),
+                    settings: json!({"guild_id":guild,"public_key":key,"application_id":application,"gateway_message_content_enabled":content}),
                     workspace: Some(guild.into()),
                 })
             }
@@ -211,6 +213,33 @@ impl ConnectionFactory for TenantConnectionFactory {
                 )?,
             )),
             _ => Err(config("connector provider is not available in this server")),
+        }
+    }
+
+    async fn run_source(
+        &self,
+        connection: &ResolvedConnection,
+        storage: Arc<dyn ever_async_core::Storage>,
+        events: tokio::sync::mpsc::Sender<ever_async_core::InboundEvent>,
+    ) -> Result<()> {
+        match connection.record.provider.as_str() {
+            #[cfg(feature = "discord")]
+            "discord" => {
+                let channel = ever_async_channel_discord::DiscordChannel::from_credentials(
+                    setting(&connection.record.settings, "public_key")?,
+                    secret(connection, "bot_token")?,
+                    None,
+                )?;
+                channel
+                    .run_gateway(
+                        setting(&connection.record.settings, "guild_id")?,
+                        setting(&connection.record.settings, "application_id")?,
+                        storage,
+                        events,
+                    )
+                    .await
+            }
+            _ => Err(config("background source is unavailable")),
         }
     }
 }
