@@ -15,6 +15,7 @@ const sidebars: SidebarsConfig = {
 	platformSidebar: [
 		'index',
 		'getting-started',
+		'connections',
 		{
 			type: 'category',
 			label: 'Concepts',
