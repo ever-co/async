@@ -148,7 +148,7 @@ restart.
 The server selects one `[auth].provider`: `oauth`, `local`, or `token`.
 Configuring an additional token-provider section does not make service tokens
 work alongside OAuth for account or tenant APIs. Use public `/healthz` for
-liveness; `/api/v1/health` and other protected diagnostics use the active
+liveness; `/api/v1/status` and other protected diagnostics use the active
 authentication provider.
 
 An operator can separately opt in to a **metrics-only** bearer credential for
