@@ -1,13 +1,38 @@
 ---
 sidebar_position: 2
 title: Getting started
-description: Five minutes from an empty directory to Ever Async watching a Slack channel — init, set env vars, serve, point Slack at it.
+description: Sign in, select your tenant, and connect Slack, Discord, and Ever Gauzy from the dashboard, or run your own Async server.
 ---
 
 # Getting started
 
-Five minutes, four steps: **init → set the environment → serve → point Slack at
-it.** No database to provision, no queue, no AI key required.
+## Use the hosted dashboard
+
+1. Open the [Ever Async dashboard](https://app-async.ever.co) and sign in with an
+   available provider. The first sign-in creates your initial tenant. Use the
+   tenant menu to switch teams or **Create tenant** for a separate team.
+2. Open **Connections**. Members with the board role can **Add Slack** or
+   **Add Discord**, using credentials for their own chat apps. Saving verifies
+   the identity and starts the connection disabled.
+3. Copy the saved connection's callback URLs into the chat application's setup,
+   then enable it. You can connect several Slack workspaces and Discord servers
+   at the same time. Discord currently supports interactions, not ordinary
+   channel message classification.
+4. To bring in task context, create the Ever Async integration in your Gauzy
+   organization, then use **Pair Gauzy** in Connections. Choose which verified
+   chat connections may use that pairing.
+
+See [Manage connections](./connections.md) for fields, callback URLs, credential
+rotation, and tenant access. Gauzy requires the Ever Async integration plugin
+in the selected Gauzy deployment; see the [Gauzy guide](./connectors/ever-gauzy.md).
+
+## Run your own server
+
+The steps below configure a dedicated installation from a local
+`everasync.toml`: **init → set the environment → serve → point Slack at it**.
+No separate queue or AI key is required. A self-hosted deployment can also
+enable dashboard connection management with authenticated sessions and secure
+connection storage; see [Manage connections](./connections.md).
 
 ## Prerequisites
 
@@ -52,10 +77,10 @@ That is a complete, working configuration. Everything else has a default.
 ## 2. Set the environment variables
 
 Look at the config again: it names `SLACK_SIGNING_SECRET`, it does not contain
-it. **Every credential in Ever Async is a `*_env` indirection** — the file
-stores the *name* of an environment variable and the value lives only in the
-environment. This is enforced by the config loader, not by convention, so a
-secret cannot end up in the file even by accident. See
+it. Credentials in the static TOML configuration use `*_env` indirection: the
+file stores the *name* of an environment variable, and its value lives in the
+environment. Dashboard-managed connections store their credentials encrypted
+on the server instead. See
 [the secret indirection rule](./configuration.md#the-_env-secret-indirection-rule).
 
 Get the two Slack values from [Slack setup](./channels/slack.md#2-install-and-collect-credentials),
@@ -154,8 +179,8 @@ Post this in that channel, from an account that is not the bot:
 > Hi, can I get some help?
 
 Nothing happens publicly. About 150 seconds later **you and only you** see an
-ephemeral message explaining that the message does not yet say what you need,
-citing the team charter. Reply in the thread with the detail before the window
+ephemeral message explaining that the message does not yet say what you need.
+Reply in the thread with the detail before the window
 closes and the nudge is cancelled — self-correction always wins.
 
 Now try the other path. Open a pull request on GitHub, add the
@@ -181,7 +206,7 @@ check fails. Use it in CI and after every credential rotation — see
 ## Next
 
 - Turn the sensitivity up or down per conversation → [Policy](./concepts/policy.md)
-- Make the nudges cite *your* rules → [The charter](./concepts/charter.md)
+- Configure your team's guidance → [The charter](./concepts/charter.md)
 - Resolve Jira tickets and Gauzy tasks too → [Connectors](./connectors/jira.md)
 - Add an AI provider for the ambiguous middle → [AI providers](./ai/index.md)
 - **Require a login before anyone else can reach it** →
