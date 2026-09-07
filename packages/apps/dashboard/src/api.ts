@@ -439,18 +439,23 @@ export async function fetchMe(token?: string): Promise<Principal> {
  *  carry a tenant: they are scoped from the principal the server verified, so a
  *  caller cannot reach someone else's rows just by asking. */
 export async function switchTenant(tenant: string): Promise<Principal> {
+  const originalToken = storedToken();
   const res = await request("/api/v1/auth/switch-tenant", {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ tenant }),
   });
   const session = normalizeSession(await res.json());
+  if (storedToken() !== originalToken) {
+    throw new ApiError(409, "the session changed while switching tenants; try again");
+  }
   storeToken(session.token);
   return session.principal;
 }
 
 /** Creation adopts the newly issued session, just like an explicit switch. */
 export async function createTenant(slug: string, displayName: string, signal?: AbortSignal): Promise<Principal> {
+  const originalToken = storedToken();
   const res = await request("/api/v1/tenants", {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -458,6 +463,9 @@ export async function createTenant(slug: string, displayName: string, signal?: A
     signal,
   });
   const session = normalizeSession(await res.json());
+  if (signal?.aborted || storedToken() !== originalToken) {
+    throw new ApiError(409, "the session changed while creating the tenant; sign in again to reload your memberships");
+  }
   storeToken(session.token);
   return session.principal;
 }

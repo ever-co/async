@@ -18,6 +18,8 @@ async function dashboard(page: Page, role: Role = "board") {
     rejectWrite: 0,
     holdStatus: false,
     heldStatus: null as Route | null,
+    holdSwitch: false,
+    heldSwitch: null as Route | null,
     connectionsEnabled: true,
   };
   await page.addInitScript(() => {
@@ -38,9 +40,12 @@ async function dashboard(page: Page, role: Role = "board") {
       connections_enabled: state.connectionsEnabled, supports_tenant_creation: true,
     } });
     if (path.endsWith("/auth/me")) return route.fulfill({ json: principal(tenant) });
-    if (path.endsWith("/auth/switch-tenant")) return route.fulfill({ json: {
-      token: `fixture-${body.tenant}`, principal: principal(body.tenant), expires_at: null,
-    } });
+    if (path.endsWith("/auth/switch-tenant")) {
+      if (state.holdSwitch) { state.heldSwitch = route; return; }
+      return route.fulfill({ json: {
+        token: `fixture-${body.tenant}`, principal: principal(body.tenant), expires_at: null,
+      } });
+    }
     if (path.endsWith("/tenants")) {
       memberships.push({ tenant: body.slug, tenant_name: body.display_name, roles: ["board"] });
       state.records[body.slug] = [];
@@ -208,6 +213,22 @@ test("read-only members can create their own tenant and adopt its reissued sessi
   expect(await page.evaluate(() => localStorage.getItem("everasync.token"))).toBe("fixture-new-team");
   expect(state.calls.find((call) => call.path === "/api/v1/tenants")!.body).toEqual({ slug: "new-team", display_name: "New team" });
   expect(state.calls.findLast((call) => call.path === "/api/v1/connections")!.tenant).toBe("new-team");
+});
+
+test("a delayed tenant switch cannot sign the user back in after sign-out", async ({ page }) => {
+  const state = await dashboard(page);
+  state.holdSwitch = true;
+  await page.locator(".tenant-current").click();
+  await page.getByRole("menuitem", { name: /Beta team/ }).click();
+  await expect.poll(() => state.heldSwitch !== null).toBe(true);
+  await page.getByRole("button", { name: "Sign out", exact: true }).click();
+  await expect(page.getByRole("link", { name: "Continue with GitHub" })).toBeVisible();
+  await state.heldSwitch!.fulfill({ json: {
+    token: "fixture-beta", principal: { user_id: "fixture-user", tenant: "beta", roles: ["board"], memberships: [], workspaces: [] },
+  } });
+  await expect(page.getByText(/the session changed while switching tenants/)).toBeVisible();
+  await expect(page.getByRole("link", { name: "Continue with GitHub" })).toBeVisible();
+  expect(await page.evaluate(() => localStorage.getItem("everasync.token"))).toBeNull();
 });
 
 test("stale edits and refreshed server authority are actionable without overwriting saved records", async ({ page }) => {
