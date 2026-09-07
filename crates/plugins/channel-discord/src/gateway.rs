@@ -434,9 +434,29 @@ mod tests {
             if value["op"] == op {
                 return value;
             }
-            if value["op"] == 1 {
-                send(ws, json!({"op":11})).await;
+            assert_eq!(value["op"], 1, "unexpected opcode while awaiting {op}");
+            send(ws, json!({"op":11})).await;
+        }
+    }
+    async fn until_heartbeat_sequence(
+        ws: &mut WebSocketStream<TcpStream>,
+        sequence: u64,
+    ) -> Vec<Option<u64>> {
+        let mut observed = Vec::new();
+        loop {
+            let heartbeat = until_op(ws, 1).await;
+            let received = heartbeat["d"].as_u64();
+            assert!(
+                heartbeat["d"].is_null() || received.is_some_and(|s| s <= sequence),
+                "heartbeat cannot acknowledge an unsent dispatch"
+            );
+            observed.push(received);
+            if received == Some(sequence) {
+                // The caller decides whether to ACK this heartbeat or exercise
+                // the timeout. Earlier heartbeats must always be acknowledged.
+                return observed;
             }
+            send(ws, json!({"op":11})).await;
         }
     }
     fn message(sequence: u64, id: &str, guild: &str) -> Value {
@@ -448,14 +468,22 @@ mod tests {
 
     #[tokio::test]
     async fn real_gateway_heartbeats_and_resumes_without_reidentifying_and_filters_other_guilds() {
-        exercise_resume(false).await;
+        exercise_resume(false, 3).await;
     }
     #[tokio::test]
     async fn missing_heartbeat_ack_reconnects_and_resumes() {
-        exercise_resume(true).await;
+        exercise_resume(true, 3).await;
+    }
+    #[tokio::test]
+    async fn reconnect_after_ready_replays_dispatches_from_the_received_sequence() {
+        exercise_resume(false, 1).await;
+    }
+    #[tokio::test]
+    async fn reconnect_after_foreign_guild_dispatch_preserves_its_sequence() {
+        exercise_resume(false, 2).await;
     }
 
-    async fn exercise_resume(miss_ack: bool) {
+    async fn exercise_resume(miss_ack: bool, resume_sequence: u64) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let server_url = url.clone();
@@ -466,10 +494,22 @@ mod tests {
             let identify = until_op(&mut ws, 2).await;
             assert_eq!(identify["d"]["intents"], json!(1 | 512 | 32768));
             send(&mut ws, ready(&server_url)).await;
-            send(&mut ws, message(2, "wrong", "999")).await;
-            send(&mut ws, message(3, "first", "123")).await;
-            let heartbeat = until_op(&mut ws, 1).await;
-            assert_eq!(heartbeat["d"], 3);
+            // Force the legal ordering that CI exposed: a heartbeat between
+            // READY and the next dispatch, even if the timer has not fired.
+            send(&mut ws, json!({"op":1,"d":null})).await;
+            let dispatches = [message(2, "wrong", "999"), message(3, "first", "123")];
+            for dispatch in &dispatches {
+                if dispatch["s"].as_u64().unwrap() <= resume_sequence {
+                    send(&mut ws, dispatch.clone()).await;
+                }
+            }
+            // Queuing a WebSocket write does not prove the client received it.
+            // ACK intervening heartbeats, then require proof of this sequence.
+            let heartbeats = until_heartbeat_sequence(&mut ws, resume_sequence).await;
+            assert!(
+                heartbeats.contains(&Some(1)),
+                "READY heartbeat must be exercised"
+            );
             if !miss_ack {
                 send(&mut ws, json!({"op":11})).await;
                 send(&mut ws, json!({"op":7,"d":null})).await;
@@ -486,7 +526,14 @@ mod tests {
             send(&mut ws, json!({"op":10,"d":{"heartbeat_interval":100}})).await;
             let resume = until_op(&mut ws, 6).await;
             assert_eq!(resume["d"]["session_id"], "fixture-session");
-            assert_eq!(resume["d"]["seq"], 3);
+            assert_eq!(resume["d"]["seq"], resume_sequence);
+            // Discord replays dispatches after the client's last received
+            // sequence before RESUMED. An early reconnect must lose no messages.
+            for dispatch in dispatches {
+                if dispatch["s"].as_u64().unwrap() > resume_sequence {
+                    send(&mut ws, dispatch).await;
+                }
+            }
             send(&mut ws, json!({"op":0,"s":4,"t":"RESUMED","d":{}})).await;
             send(&mut ws, message(5, "second", "123")).await;
         });
@@ -510,16 +557,29 @@ mod tests {
             )
             .await
         });
+        let server_abort = server.abort_handle();
         let received = tokio::time::timeout(Duration::from_secs(12), async {
-            let first = rx.recv().await.unwrap();
-            let second = rx.recv().await.unwrap();
-            assert_eq!(first.message_id, "first");
-            assert_eq!(second.message_id, "second");
-            server.await.unwrap();
+            tokio::try_join!(
+                async { server.await.map_err(|error| error.to_string()) },
+                async {
+                    let first = rx
+                        .recv()
+                        .await
+                        .ok_or("receiver stopped before first message")?;
+                    let second = rx
+                        .recv()
+                        .await
+                        .ok_or("receiver stopped before second message")?;
+                    Ok::<_, String>([first, second])
+                }
+            )
         })
         .await;
         receiver.abort();
-        received.unwrap();
+        server_abort.abort();
+        let (_, [first, second]) = received.unwrap().expect("Gateway fixture failed");
+        assert_eq!(first.message_id, "first");
+        assert_eq!(second.message_id, "second");
     }
 
     #[test]
