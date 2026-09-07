@@ -645,8 +645,9 @@ function policyUrl(channel: string, conversation: string): string {
 export async function loadPolicy(
   channel: string,
   conversation: string,
+  signal?: AbortSignal,
 ): Promise<ChannelPolicy | null> {
-  const res = await request(policyUrl(channel, conversation));
+  const res = await request(policyUrl(channel, conversation), { signal });
   return (await res.json()) as ChannelPolicy | null;
 }
 
@@ -654,11 +655,13 @@ export async function savePolicy(
   channel: string,
   conversation: string,
   policy: ChannelPolicy,
+  signal?: AbortSignal,
 ): Promise<void> {
   await request(policyUrl(channel, conversation), {
     method: "PUT",
     headers: { "content-type": "application/json" },
     body: JSON.stringify(policy),
+    signal,
   });
 }
 

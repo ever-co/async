@@ -132,6 +132,22 @@ credential has been revoked. **Enable** verifies the connection again. If a
 record changed while its editor was open, close the editor, refresh the list,
 and review the latest settings before saving.
 
+## Set a conversation policy
+
+Open **Policies**, select **Chat connection**, and enter the conversation's
+channel or thread ID. Each option shows its connection name, provider, and
+verified workspace/server ID. Choose **Load** to inspect the current policy,
+then **Save policy** after editing it.
+
+Policies belong to the saved connection in the current tenant. Two Slack
+workspaces can use the same conversation identifier without sharing a policy.
+Disabled verified connections remain selectable so you can prepare a policy
+before enabling their chat traffic. Switching tenants clears the selection,
+conversation, and unsaved policy; late responses cannot fill the new view.
+
+Static self-hosted deployments without managed Connections retain the explicit
+**Channel** provider field, such as `slack` or `discord`.
+
 ## Self-hosted availability
 
 If Connections reports that management is unavailable, the deployment needs

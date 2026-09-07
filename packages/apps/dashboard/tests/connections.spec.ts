@@ -20,6 +20,8 @@ async function dashboard(page: Page, role: Role = "board") {
     heldStatus: null as Route | null,
     holdSwitch: false,
     heldSwitch: null as Route | null,
+    holdPolicy: false,
+    heldPolicy: null as Route | null,
     connectionsEnabled: true,
     discordMessageContent: false,
   };
@@ -55,6 +57,13 @@ async function dashboard(page: Page, role: Role = "board") {
     if (path.endsWith("/status")) {
       if (state.holdStatus) { state.heldStatus = route; return; }
       return route.fulfill({ json: { plugins: [] } });
+    }
+    if (path.startsWith("/api/v1/policies/")) {
+      if (method === "GET") {
+        if (state.holdPolicy) { state.heldPolicy = route; return; }
+        return route.fulfill({ body: "null", contentType: "application/json" });
+      }
+      return route.fulfill({ status: 204 });
     }
     if (path === "/api/v1/connections" && method === "GET") return route.fulfill({ json: { connections: state.records[tenant] } });
     if (path.startsWith("/api/v1/connections") && method !== "GET" && state.rejectWrite) {
@@ -199,6 +208,54 @@ test("Discord intent changes are reflected only after a saved provider verificat
   await expect(card).toContainText("The connection receives ordinary channel messages");
   await card.getByRole("button", { name: "Disable", exact: true }).click();
   await expect(card).toContainText("Enable this connection to receive ordinary channel messages");
+});
+
+test("managed policies use the selected connection ID and reset across tenants", async ({ page }, testInfo) => {
+  const state = await dashboard(page);
+  await addSlack(page, "Engineering Slack");
+  await addSlack(page, "Operations Slack");
+  await page.getByRole("button", { name: "Policies", exact: true }).click();
+  const selector = page.getByRole("combobox", { name: "Chat connection", exact: true });
+  await expect(selector.locator('option[value="connection-2"]')).toHaveText("Operations Slack · Slack · T2");
+  await selector.selectOption("connection-2");
+  await page.getByLabel("Conversation", { exact: true }).fill("C-SHARED");
+  await page.getByRole("button", { name: "Load", exact: true }).click();
+  await expect(page.getByText("No stored policy for connection-2 / C-SHARED — showing defaults.")).toBeVisible();
+  await page.getByRole("button", { name: "Save policy", exact: true }).click();
+  await expect(page.getByText("Saved the policy for connection-2 / C-SHARED.")).toBeVisible();
+  const calls = state.calls.filter((call) => call.path.startsWith("/api/v1/policies/"));
+  expect(calls.map((call) => [call.method, call.path, call.tenant])).toEqual([
+    ["GET", "/api/v1/policies/connection-2/C-SHARED", "alpha"],
+    ["PUT", "/api/v1/policies/connection-2/C-SHARED", "alpha"],
+  ]);
+  await page.setViewportSize({ width: 320, height: 900 });
+  await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  await page.screenshot({ path: testInfo.outputPath("policies-320.png"), fullPage: true });
+  state.holdPolicy = true;
+  await page.getByRole("button", { name: "Load", exact: true }).click();
+  await expect.poll(() => state.heldPolicy !== null).toBe(true);
+  await switchTo(page, "Beta team");
+  await state.heldPolicy!.fulfill({ json: { enabled: false, nudge_delay_secs: 999 } });
+  await expect(page.getByText("Add and verify a Slack or Discord connection in Connections first.")).toBeVisible();
+  await expect(selector).toHaveValue("");
+  await expect(selector.locator('option[value="connection-2"]')).toHaveCount(0);
+  await expect(page.getByLabel("Conversation", { exact: true })).toHaveValue("");
+  await expect(page.getByLabel("Nudge delay (seconds)", { exact: true })).toHaveValue("150");
+  await expect(page.getByRole("button", { name: "Save policy", exact: true })).toBeDisabled();
+});
+
+test("static deployments keep explicit provider policy input", async ({ page }) => {
+  const state = await dashboard(page);
+  state.connectionsEnabled = false;
+  await page.reload();
+  await page.getByRole("button", { name: "Policies", exact: true }).click();
+  await expect(page.getByLabel("Chat connection", { exact: true })).toHaveCount(0);
+  await expect(page.getByLabel("Channel", { exact: true })).toHaveValue("slack");
+  await page.getByLabel("Channel", { exact: true }).fill("discord");
+  await page.getByLabel("Conversation", { exact: true }).fill("1234567890");
+  await page.getByRole("button", { name: "Save policy", exact: true }).click();
+  await expect(page.getByText("Saved the policy for discord / 1234567890.")).toBeVisible();
+  expect(state.calls.findLast((call) => call.method === "PUT")!.path).toBe("/api/v1/policies/discord/1234567890");
 });
 
 test("tenant switches discard secret drafts and a late old-session 401 cannot end the new session", async ({ page }) => {

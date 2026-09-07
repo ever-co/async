@@ -385,6 +385,28 @@ a {
   gap: 12px;
 }
 
+/* Native selects size to their longest option unless the flex item can shrink. */
+.policies-view {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.policies-view .row > label {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.policies-view input:not([type="checkbox"]),
+.policies-view select {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.policies-view .hint {
+  overflow-wrap: anywhere;
+}
+
 .spread {
   display: flex;
   align-items: center;
