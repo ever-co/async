@@ -32,11 +32,71 @@ use crate::error::{AsyncError, Result};
 use crate::event::InboundEvent;
 use crate::policy::ChannelPolicy;
 use crate::tenant::{validate_slug, Membership, Tenant, WorkspaceBinding, DEFAULT_TENANT};
-use crate::TenantConnection;
+use crate::{StoredNudgeAction, TenantConnection};
 
 /// Serde default for the tenant of a row written before tenancy existed.
 fn default_tenant() -> String {
     DEFAULT_TENANT.to_string()
+}
+
+/// Internal settings key; callback routes must resolve the tenant first.
+pub fn nudge_action_key(id: &str) -> Result<String> {
+    if !uuid::Uuid::parse_str(id).is_ok_and(|uuid| !uuid.is_nil() && uuid.to_string() == id) {
+        return Err(AsyncError::Storage("invalid nudge action ID".into()));
+    }
+    Ok(format!("nudge-action:{id}"))
+}
+
+fn validate_nudge_action(tenant: &str, action: &StoredNudgeAction) -> Result<()> {
+    nudge_action_key(&action.id)?;
+    nudge_action_key(&action.connection_id)?;
+    if tenant.is_empty()
+        || tenant != action.tenant
+        || action.connection_revision == 0
+        || action.expires_at <= 0
+        || action.rewrite.is_empty()
+        || [
+            &action.tenant,
+            &action.application_id,
+            &action.workspace,
+            &action.conversation,
+            &action.message_id,
+            &action.author_id,
+        ]
+        .iter()
+        .any(|value| value.is_empty() || value.len() > 200)
+    {
+        return Err(AsyncError::Storage("invalid nudge action context".into()));
+    }
+    Ok(())
+}
+
+pub fn encode_nudge_action(tenant: &str, action: &StoredNudgeAction) -> Result<String> {
+    validate_nudge_action(tenant, action)?;
+    let json = serde_json::to_string(action)
+        .map_err(|_| AsyncError::Storage("nudge action encode failed".into()))?;
+    if json.len() > 65_536 {
+        return Err(AsyncError::Storage(
+            "nudge action context is too large".into(),
+        ));
+    }
+    Ok(json)
+}
+
+pub fn decode_nudge_action(tenant: &str, id: &str, json: &str) -> Result<StoredNudgeAction> {
+    nudge_action_key(id)?;
+    if json.len() > 65_536 {
+        return Err(AsyncError::Storage(
+            "nudge action context is too large".into(),
+        ));
+    }
+    let action: StoredNudgeAction = serde_json::from_str(json)
+        .map_err(|_| AsyncError::Storage("nudge action decode failed".into()))?;
+    validate_nudge_action(tenant, &action)?;
+    if action.id != id {
+        return Err(AsyncError::Storage("nudge action ID mismatch".into()));
+    }
+    Ok(action)
 }
 
 /// A nudge waiting out its grace period, persisted so a restart does not
@@ -99,6 +159,21 @@ impl PendingNudge {
 /// workspace binding rather than from a request parameter.
 #[async_trait]
 pub trait Storage: Send + Sync {
+    /// Immutable, tenant-scoped context behind an opaque Discord nudge button.
+    async fn save_nudge_action(&self, _tenant: &str, _action: &StoredNudgeAction) -> Result<()> {
+        Err(AsyncError::Storage(
+            "nudge action storage is not supported".into(),
+        ))
+    }
+    async fn get_nudge_action(
+        &self,
+        _tenant: &str,
+        _id: &str,
+    ) -> Result<Option<StoredNudgeAction>> {
+        Err(AsyncError::Storage(
+            "nudge action storage is not supported".into(),
+        ))
+    }
     /// Internal gateway IDENTIFY pacing, shared by every connection using one
     /// provider-verified application ID. `now` is trusted Unix seconds. There
     /// is no release: a failed or abandoned IDENTIFY still consumes its slot.
@@ -303,6 +378,7 @@ struct ContextRecord {
 
 #[derive(Default)]
 struct MemoryInner {
+    nudge_actions: HashMap<(String, String), StoredNudgeAction>,
     discord_identify_deadlines: HashMap<String, i64>,
     connections: HashMap<(String, String), TenantConnection>,
     connection_leases: HashMap<(String, String), ConnectionLease>,
@@ -340,6 +416,24 @@ impl MemoryStorage {
 
 #[async_trait]
 impl Storage for MemoryStorage {
+    async fn save_nudge_action(&self, tenant: &str, action: &StoredNudgeAction) -> Result<()> {
+        encode_nudge_action(tenant, action)?;
+        let mut inner = self.lock()?;
+        let key = (tenant.to_string(), action.id.clone());
+        if inner.nudge_actions.contains_key(&key) {
+            return Err(AsyncError::Storage("nudge action already exists".into()));
+        }
+        inner.nudge_actions.insert(key, action.clone());
+        Ok(())
+    }
+    async fn get_nudge_action(&self, tenant: &str, id: &str) -> Result<Option<StoredNudgeAction>> {
+        nudge_action_key(id)?;
+        Ok(self
+            .lock()?
+            .nudge_actions
+            .get(&(tenant.to_string(), id.to_string()))
+            .cloned())
+    }
     async fn claim_discord_identify(&self, application_id: &str, now: i64) -> Result<bool> {
         let (key, next) = discord_identify_permit(application_id, now)?;
         let mut inner = self.lock()?;
@@ -956,6 +1050,36 @@ mod sqlite {
 
     #[async_trait]
     impl Storage for SqliteStorage {
+        async fn save_nudge_action(&self, tenant: &str, action: &StoredNudgeAction) -> Result<()> {
+            let json = encode_nudge_action(tenant, action)?;
+            self.lock()?
+                .execute(
+                    "INSERT INTO settings (tenant,key,json) VALUES (?1,?2,?3)",
+                    rusqlite::params![tenant, nudge_action_key(&action.id)?, json],
+                )
+                .map_err(connection_storage_error)?;
+            Ok(())
+        }
+        async fn get_nudge_action(
+            &self,
+            tenant: &str,
+            id: &str,
+        ) -> Result<Option<StoredNudgeAction>> {
+            use rusqlite::OptionalExtension;
+            let key = nudge_action_key(id)?;
+            let json: Option<String> = self
+                .lock()?
+                .query_row(
+                    "SELECT json FROM settings WHERE tenant=?1 AND key=?2",
+                    rusqlite::params![tenant, key],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(connection_storage_error)?;
+            json.as_deref()
+                .map(|json| decode_nudge_action(tenant, id, json))
+                .transpose()
+        }
         async fn claim_discord_identify(&self, application_id: &str, now: i64) -> Result<bool> {
             let (key, next) = discord_identify_permit(application_id, now)?;
             use rusqlite::OptionalExtension;

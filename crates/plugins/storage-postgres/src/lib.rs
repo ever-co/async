@@ -91,6 +91,7 @@ use ever_async_core::connections::{
     decode_discord_identify_deadline, discord_identify_permit, DISCORD_IDENTIFY_TENANT,
 };
 use ever_async_core::connections::{decode_lease, lease_json, lease_key, validate_lease};
+use ever_async_core::storage::{decode_nudge_action, encode_nudge_action, nudge_action_key};
 use ever_async_core::{
     async_trait, section_int, section_secret, AsyncError, ChannelPolicy, Charter, DigestCounters,
     InboundEvent, Membership, PendingNudge, PluginSection, Result, Storage, Tenant,
@@ -312,6 +313,37 @@ impl PostgresStorage {
 
 #[async_trait]
 impl Storage for PostgresStorage {
+    async fn save_nudge_action(
+        &self,
+        tenant: &str,
+        action: &ever_async_core::StoredNudgeAction,
+    ) -> Result<()> {
+        let json = encode_nudge_action(tenant, action)?;
+        let key = nudge_action_key(&action.id)?;
+        self.client()
+            .await?
+            .execute(
+                "INSERT INTO settings (tenant,key,json) VALUES ($1,$2,$3)",
+                &[&tenant, &key, &json],
+            )
+            .await
+            .map_err(connection_storage_error)?;
+        Ok(())
+    }
+    async fn get_nudge_action(
+        &self,
+        tenant: &str,
+        id: &str,
+    ) -> Result<Option<ever_async_core::StoredNudgeAction>> {
+        let key = nudge_action_key(id)?;
+        self.client()
+            .await?
+            .query_opt(sql::SELECT_SETTING, &[&tenant, &key])
+            .await
+            .map_err(connection_storage_error)?
+            .map(|row| decode_nudge_action(tenant, id, row.get(0)))
+            .transpose()
+    }
     async fn claim_discord_identify(&self, application_id: &str, now: i64) -> Result<bool> {
         let (key, next) = discord_identify_permit(application_id, now)?;
         let client = self.client().await?;

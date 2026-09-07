@@ -405,3 +405,139 @@ pub async fn identify_permits(first: Arc<dyn Storage>, second: Arc<dyn Storage>)
         assert_eq!(winners,1,"replicas must share one application-wide IDENTIFY permit for both absent and expired records");
     }
 }
+
+pub async fn nudge_actions(first: Arc<dyn Storage>, second: Arc<dyn Storage>) {
+    let id = uuid::Uuid::new_v4().to_string();
+    let tenant = format!("actions-{id}");
+    let action = ever_async_core::StoredNudgeAction {
+        id: id.clone(),
+        tenant: tenant.clone(),
+        connection_id: uuid::Uuid::new_v4().to_string(),
+        connection_revision: 7,
+        application_id: "123".into(),
+        workspace: "456".into(),
+        conversation: "789".into(),
+        message_id: "101".into(),
+        author_id: "102".into(),
+        rewrite: "Private proposed rewrite".into(),
+        expires_at: Utc::now().timestamp() + 86400,
+    };
+    let encoded = ever_async_core::storage::encode_nudge_action(&tenant, &action).unwrap();
+    assert!(
+        ever_async_core::storage::decode_nudge_action("another-tenant", &id, &encoded).is_err()
+    );
+    assert!(ever_async_core::storage::decode_nudge_action(
+        &tenant,
+        &uuid::Uuid::new_v4().to_string(),
+        &encoded
+    )
+    .is_err());
+    for field in [
+        "id",
+        "connection_id",
+        "application_id",
+        "workspace",
+        "author_id",
+    ] {
+        let mut corrupt = serde_json::to_value(&action).unwrap();
+        corrupt[field] = serde_json::Value::String(String::new());
+        assert!(
+            ever_async_core::storage::decode_nudge_action(&tenant, &id, &corrupt.to_string())
+                .is_err()
+        );
+    }
+    first.save_nudge_action(&tenant, &action).await.unwrap();
+    let restored = second
+        .get_nudge_action(&tenant, &id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(&restored).unwrap(),
+        serde_json::to_value(&action).unwrap()
+    );
+    assert!(!format!("{restored:?}").contains("Private proposed rewrite"));
+    assert!(second
+        .get_nudge_action("another-tenant", &id)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(second
+        .save_nudge_action("another-tenant", &action)
+        .await
+        .is_err());
+    assert!(second.get_nudge_action(&tenant, "../other").await.is_err());
+    let replacement = ever_async_core::StoredNudgeAction {
+        rewrite: "Tampered rewrite".into(),
+        ..action.clone()
+    };
+    assert!(second
+        .save_nudge_action(&tenant, &replacement)
+        .await
+        .is_err());
+    assert_eq!(
+        first
+            .get_nudge_action(&tenant, &id)
+            .await
+            .unwrap()
+            .unwrap()
+            .rewrite,
+        action.rewrite
+    );
+    let fresh = ever_async_core::StoredNudgeAction {
+        id: uuid::Uuid::new_v4().to_string(),
+        ..action
+    };
+    let barrier = Arc::new(tokio::sync::Barrier::new(16));
+    let mut jobs = Vec::new();
+    for i in 0..16 {
+        let storage = if i % 2 == 0 {
+            first.clone()
+        } else {
+            second.clone()
+        };
+        let (barrier, action, tenant) = (barrier.clone(), fresh.clone(), tenant.clone());
+        jobs.push(tokio::spawn(async move {
+            barrier.wait().await;
+            storage.save_nudge_action(&tenant, &action).await.is_ok()
+        }));
+    }
+    let mut wins = 0;
+    for job in jobs {
+        if job.await.unwrap() {
+            wins += 1;
+        }
+    }
+    assert_eq!(
+        wins, 1,
+        "action IDs cannot be overwritten by racing replicas"
+    );
+    let barrier = Arc::new(tokio::sync::Barrier::new(16));
+    let mut jobs = Vec::new();
+    for i in 0..16 {
+        let storage = if i % 2 == 0 {
+            first.clone()
+        } else {
+            second.clone()
+        };
+        let (barrier, tenant, key) = (
+            barrier.clone(),
+            tenant.clone(),
+            format!("nudge-action:{}", fresh.id),
+        );
+        jobs.push(tokio::spawn(async move {
+            barrier.wait().await;
+            storage.claim_event(&tenant, &key).await.unwrap()
+        }));
+    }
+    let mut wins = 0;
+    for job in jobs {
+        if job.await.unwrap() {
+            wins += 1;
+        }
+    }
+    assert_eq!(
+        wins, 1,
+        "action consumption must authorize at most one egress"
+    );
+}

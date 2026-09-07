@@ -12,5 +12,6 @@ async fn postgres_connection_contract_and_workspace_race() {
     support::concurrent_claim(storage.clone()).await;
     support::leases(storage.clone()).await;
     support::shared_cas(storage.clone(), storage.clone()).await;
-    support::identify_permits(storage.clone(), storage).await;
+    support::identify_permits(storage.clone(), storage.clone()).await;
+    support::nudge_actions(storage.clone(), storage).await;
 }

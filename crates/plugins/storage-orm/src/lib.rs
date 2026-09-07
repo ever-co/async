@@ -95,6 +95,7 @@ use ever_async_core::connections::{
     decode_discord_identify_deadline, discord_identify_permit, DISCORD_IDENTIFY_TENANT,
 };
 use ever_async_core::connections::{decode_lease, lease_json, lease_key, validate_lease};
+use ever_async_core::storage::{decode_nudge_action, encode_nudge_action, nudge_action_key};
 use ever_async_core::{
     async_trait, section_int, section_secret_opt, section_str, AsyncError, ChannelPolicy, Charter,
     DigestCounters, InboundEvent, Membership, PendingNudge, PluginSection, Result, Storage, Tenant,
@@ -149,6 +150,17 @@ fn connection_insert_result(inserted: std::result::Result<u64, DbErr>) -> Result
         }
         Err(error) => Err(connection_storage_error(error)),
     }
+}
+
+fn event_claim_insert(
+    tenant: &str,
+    message_key: &str,
+) -> sea_orm::Insert<seen_events::ActiveModel> {
+    seen_events::Entity::insert(seen_events::ActiveModel {
+        tenant: Set(tenant.to_string()),
+        message_key: Set(message_key.to_string()),
+        at_ms: Set(Utc::now().timestamp_millis()),
+    })
 }
 
 fn workspace_claim_insert(
@@ -531,6 +543,30 @@ fn password_of(url: &str) -> Option<String> {
 
 #[async_trait]
 impl Storage for OrmStorage {
+    async fn save_nudge_action(
+        &self,
+        tenant: &str,
+        action: &ever_async_core::StoredNudgeAction,
+    ) -> Result<()> {
+        let json = encode_nudge_action(tenant, action)?;
+        connection_setting_insert(tenant, nudge_action_key(&action.id)?, json)
+            .exec_without_returning(&self.db)
+            .await
+            .map_err(connection_storage_error)?;
+        Ok(())
+    }
+    async fn get_nudge_action(
+        &self,
+        tenant: &str,
+        id: &str,
+    ) -> Result<Option<ever_async_core::StoredNudgeAction>> {
+        settings::Entity::find_by_id((tenant.to_string(), nudge_action_key(id)?))
+            .one(&self.db)
+            .await
+            .map_err(connection_storage_error)?
+            .map(|row| decode_nudge_action(tenant, id, &row.json))
+            .transpose()
+    }
     async fn claim_discord_identify(&self, application_id: &str, now: i64) -> Result<bool> {
         let (key, next) = discord_identify_permit(application_id, now)?;
         let old = settings::Entity::find_by_id((DISCORD_IDENTIFY_TENANT.to_string(), key.clone()))
@@ -799,27 +835,19 @@ impl Storage for OrmStorage {
 
     /// The idempotency gate, decided by the database.
     ///
-    /// An insert against the `(tenant, message_key)` primary key with `ON
-    /// CONFLICT DO NOTHING` either creates the row or does not, atomically, so
+    /// An insert against the `(tenant, message_key)` primary key either creates
+    /// the row or returns a unique-key conflict, atomically, so
     /// exactly one caller anywhere in the fleet is told `true` for a given key.
     /// The row count **is** the answer. A `SELECT` followed by an `INSERT`
     /// would let two replicas handling the same Slack retry both conclude
     /// "unseen" and nudge the author twice — which is why this is the one place
     /// in the crate that must never become a read-then-write.
     async fn claim_event(&self, tenant: &str, message_key: &str) -> Result<bool> {
-        let inserted = seen_events::Entity::insert(seen_events::ActiveModel {
-            tenant: Set(tenant.to_string()),
-            message_key: Set(message_key.to_string()),
-            at_ms: Set(Utc::now().timestamp_millis()),
-        })
-        .on_conflict(
-            OnConflict::columns([seen_events::Column::Tenant, seen_events::Column::MessageKey])
-                .do_nothing()
-                .to_owned(),
-        )
-        .exec_without_returning(&self.db)
-        .await
-        .map_err(db_error("claim event"))?;
+        let inserted = connection_insert_result(
+            event_claim_insert(tenant, message_key)
+                .exec_without_returning(&self.db)
+                .await,
+        )?;
         Ok(inserted == 1)
     }
 
@@ -1232,6 +1260,11 @@ mod tests {
         };
         let workspace = workspace_claim_insert(&binding).build(DbBackend::MySql);
         assert_eq!(workspace.sql, "INSERT INTO `workspace_bindings` (`channel`, `workspace`, `tenant`, `label`, `installed_at_ms`) VALUES (?, ?, ?, ?, ?)");
+        let event = event_claim_insert("tenant", "nudge-action:uuid").build(DbBackend::MySql);
+        assert_eq!(
+            event.sql,
+            "INSERT INTO `seen_events` (`tenant`, `message_key`, `at_ms`) VALUES (?, ?, ?)"
+        );
     }
 
     #[test]
