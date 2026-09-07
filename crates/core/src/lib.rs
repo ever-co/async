@@ -15,6 +15,7 @@ pub mod auth;
 pub mod charter;
 pub mod classify;
 pub mod config;
+pub mod connections;
 pub mod context;
 pub mod digest;
 pub mod error;
@@ -26,6 +27,7 @@ pub mod plugin;
 pub mod policy;
 pub mod refs;
 pub mod registry;
+pub mod runtime;
 pub mod scheduler;
 pub mod storage;
 pub mod tenant;
@@ -44,6 +46,10 @@ pub use config::{
     AppConfig, AuthConfig, DigestConfig, LlmConfig, NudgeConfig, PluginSection, ServerConfig,
     StorageConfig,
 };
+pub use connections::{
+    ConnectionCipher, ConnectionSecrets, ConnectionVerifier, EncryptedConnectionSecrets,
+    ResolvedConnection, TenantConnection, VerifiedConnection,
+};
 pub use context::{ArtifactKind, ContextItem, ResolveQuery};
 pub use digest::{render_digest, DigestCounters};
 pub use error::{AsyncError, Result};
@@ -58,6 +64,7 @@ pub use plugin::{
 pub use policy::{ChannelPolicy, QuietHours, Sensitivity};
 pub use refs::{extract_refs, refs_from_links, ExtractedRef};
 pub use registry::PluginRegistry;
+pub use runtime::{ChannelInstance, ConnectionFactory, ConnectionRuntime};
 pub use scheduler::NudgeScheduler;
 #[cfg(feature = "sqlite")]
 pub use storage::SqliteStorage;

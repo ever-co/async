@@ -25,6 +25,7 @@ async fn storage(label: &str) -> (TempDb, OrmStorage) {
 
 fn event(conversation: &str, message_id: &str, thread_root: Option<&str>) -> InboundEvent {
     InboundEvent {
+        connection_id: None,
         tenant: String::new(),
         channel: "slack".into(),
         workspace: "T1".into(),

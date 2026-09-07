@@ -87,14 +87,25 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use deadpool_postgres::{Manager, ManagerConfig, Object, Pool, RecyclingMethod};
+use ever_async_core::connections::{decode_lease, lease_json, lease_key, validate_lease};
 use ever_async_core::{
     async_trait, section_int, section_secret, AsyncError, ChannelPolicy, Charter, DigestCounters,
     InboundEvent, Membership, PendingNudge, PluginSection, Result, Storage, Tenant,
     WorkspaceBinding,
 };
+use ever_async_core::{
+    connections::{
+        connection_key, decode_connection, encode_connection, validate_connection_write,
+    },
+    TenantConnection,
+};
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::ToSql;
 use tokio_postgres::NoTls;
+
+fn connection_storage_error(_: tokio_postgres::Error) -> AsyncError {
+    AsyncError::Storage("connection storage operation failed".into())
+}
 
 /// Pooled connections when the config does not say otherwise.
 const DEFAULT_POOL_SIZE: usize = 16;
@@ -298,6 +309,240 @@ impl PostgresStorage {
 
 #[async_trait]
 impl Storage for PostgresStorage {
+    async fn try_acquire_connection_lease(
+        &self,
+        tenant: &str,
+        id: &str,
+        holder: &str,
+        now: i64,
+        expires_at: i64,
+    ) -> Result<bool> {
+        validate_lease(holder, now, expires_at)?;
+        let mut client = self.client().await?;
+        let tx = client
+            .transaction()
+            .await
+            .map_err(connection_storage_error)?;
+        let record_key = connection_key(id);
+        tx.query_one(
+            "SELECT pg_advisory_xact_lock(hashtextextended($1,0))",
+            &[&record_key],
+        )
+        .await
+        .map_err(connection_storage_error)?;
+        let record = tx
+            .query_opt(
+                "SELECT json FROM settings WHERE tenant=$1 AND key=$2 FOR UPDATE",
+                &[&tenant, &record_key],
+            )
+            .await
+            .map_err(connection_storage_error)?;
+        if !record
+            .map(|r| decode_connection(tenant, r.get(0)).map(|c| c.enabled))
+            .transpose()?
+            .unwrap_or(false)
+        {
+            return Ok(false);
+        }
+        let key = lease_key(id);
+        let old = tx
+            .query_opt(sql::SELECT_SETTING, &[&tenant, &key])
+            .await
+            .map_err(connection_storage_error)?;
+        if old
+            .map(|r| decode_lease(r.get(0)))
+            .transpose()?
+            .is_some_and(|lease| !lease.permits(holder, now))
+        {
+            return Ok(false);
+        }
+        tx.execute(
+            sql::UPSERT_SETTING,
+            &[&tenant, &key, &lease_json(holder, expires_at)?],
+        )
+        .await
+        .map_err(connection_storage_error)?;
+        tx.commit().await.map_err(connection_storage_error)?;
+        Ok(true)
+    }
+    async fn release_connection_lease(&self, tenant: &str, id: &str, holder: &str) -> Result<()> {
+        let mut client = self.client().await?;
+        let tx = client
+            .transaction()
+            .await
+            .map_err(connection_storage_error)?;
+        tx.query_one(
+            "SELECT pg_advisory_xact_lock(hashtextextended($1,0))",
+            &[&connection_key(id)],
+        )
+        .await
+        .map_err(connection_storage_error)?;
+        let key = lease_key(id);
+        let old: Option<String> = tx
+            .query_opt(sql::SELECT_SETTING, &[&tenant, &key])
+            .await
+            .map_err(connection_storage_error)?
+            .map(|r| r.get(0));
+        if let Some(old) = old {
+            if decode_lease(&old)?.holder == holder {
+                tx.execute(
+                    "UPDATE settings SET json=$3 WHERE tenant=$1 AND key=$2 AND json=$4",
+                    &[&tenant, &key, &lease_json(holder, 0)?, &old],
+                )
+                .await
+                .map_err(connection_storage_error)?;
+            }
+        }
+        tx.commit().await.map_err(connection_storage_error)?;
+        Ok(())
+    }
+    async fn create_owned_tenant(&self, tenant: &Tenant, user_id: &str) -> Result<Membership> {
+        ever_async_core::validate_slug(&tenant.slug)?;
+        let membership = Membership {
+            tenant: tenant.id.clone(),
+            tenant_name: tenant.display_name.clone(),
+            roles: vec![ever_async_core::Role::Board],
+        };
+        let roles = map::encode_json("roles", &membership.roles)?;
+        let mut client = self.client().await?;
+        let tx = client
+            .transaction()
+            .await
+            .map_err(connection_storage_error)?;
+        tx.execute(
+            sql::INSERT_TENANT,
+            &[
+                &tenant.id,
+                &tenant.slug,
+                &tenant.display_name,
+                &tenant.created_at.timestamp_millis(),
+            ],
+        )
+        .await
+        .map_err(connection_storage_error)?;
+        tx.execute(
+            sql::UPSERT_MEMBERSHIP,
+            &[&user_id, &tenant.id, &tenant.display_name, &roles],
+        )
+        .await
+        .map_err(connection_storage_error)?;
+        tx.commit().await.map_err(connection_storage_error)?;
+        Ok(membership)
+    }
+    async fn get_connection(&self, tenant: &str, id: &str) -> Result<Option<TenantConnection>> {
+        let row = self
+            .client()
+            .await?
+            .query_opt(sql::SELECT_SETTING, &[&tenant, &connection_key(id)])
+            .await
+            .map_err(connection_storage_error)?;
+        row.map(|r| decode_connection(tenant, r.get(0))).transpose()
+    }
+    async fn list_connections(&self, tenant: &str) -> Result<Vec<TenantConnection>> {
+        self.client().await?.query("SELECT json FROM settings WHERE tenant=$1 AND key LIKE 'connection:%' ORDER BY key",&[&tenant]).await.map_err(connection_storage_error)?
+            .iter().map(|row| decode_connection(tenant,row.get(0))).collect()
+    }
+    async fn load_connections(&self) -> Result<Vec<TenantConnection>> {
+        self.client().await?.query("SELECT tenant,json FROM settings WHERE key LIKE 'connection:%' ORDER BY tenant,key",&[]).await.map_err(connection_storage_error)?
+            .iter().map(|row| decode_connection(row.get(0),row.get(1))).collect()
+    }
+    async fn find_connection(&self, id: &str) -> Result<Option<TenantConnection>> {
+        let rows = self
+            .client()
+            .await?
+            .query(
+                "SELECT tenant,json FROM settings WHERE key=$1 LIMIT 2",
+                &[&connection_key(id)],
+            )
+            .await
+            .map_err(connection_storage_error)?;
+        if rows.len() > 1 {
+            return Err(AsyncError::Storage("ambiguous connection identity".into()));
+        }
+        rows.first()
+            .map(|r| decode_connection(r.get(0), r.get(1)))
+            .transpose()
+    }
+    async fn save_connection(
+        &self,
+        tenant: &str,
+        record: &TenantConnection,
+        expected: Option<u64>,
+        binding: Option<&WorkspaceBinding>,
+    ) -> Result<bool> {
+        validate_connection_write(tenant, record, expected, binding)?;
+        let key = connection_key(&record.id);
+        let json = encode_connection(record)?;
+        let mut client = self.client().await?;
+        let tx = client
+            .transaction()
+            .await
+            .map_err(connection_storage_error)?;
+        // Serialize both absent-row creates and updates for this opaque identity.
+        tx.query_one(
+            "SELECT pg_advisory_xact_lock(hashtextextended($1,0))",
+            &[&key],
+        )
+        .await
+        .map_err(connection_storage_error)?;
+        let old: Option<String> = tx
+            .query_opt(sql::SELECT_SETTING, &[&tenant, &key])
+            .await
+            .map_err(connection_storage_error)?
+            .map(|r| r.get(0));
+        if old
+            .as_deref()
+            .map(|j| decode_connection(tenant, j).map(|c| c.revision))
+            .transpose()?
+            != expected
+        {
+            return Ok(false);
+        }
+        if tx
+            .query_opt(
+                "SELECT 1 FROM settings WHERE key=$1 AND tenant<>$2 LIMIT 1",
+                &[&key, &tenant],
+            )
+            .await
+            .map_err(connection_storage_error)?
+            .is_some()
+        {
+            return Ok(false);
+        }
+        let affected = if let Some(old) = old {
+            tx.execute(
+                "UPDATE settings SET json=$3 WHERE tenant=$1 AND key=$2 AND json=$4",
+                &[&tenant, &key, &json, &old],
+            )
+            .await
+            .map_err(connection_storage_error)?
+        } else {
+            tx.execute("INSERT INTO settings (tenant,key,json) VALUES ($1,$2,$3) ON CONFLICT(tenant,key) DO NOTHING",&[&tenant,&key,&json]).await.map_err(connection_storage_error)?
+        };
+        if affected != 1 {
+            return Ok(false);
+        }
+        if let Some(b) = binding {
+            let count = tx
+                .execute(
+                    sql::UPSERT_BINDING,
+                    &[
+                        &b.channel,
+                        &b.workspace,
+                        &b.tenant,
+                        &b.label,
+                        &b.installed_at.timestamp_millis(),
+                    ],
+                )
+                .await
+                .map_err(connection_storage_error)?;
+            if count != 1 {
+                return Ok(false);
+            }
+        }
+        tx.commit().await.map_err(connection_storage_error)?;
+        Ok(true)
+    }
     async fn record_event(&self, tenant: &str, event: &InboundEvent) -> Result<()> {
         // The `tenant` argument wins over `event.tenant`: the caller resolved it
         // from a binding or a principal, the event carries whatever a webhook
@@ -307,7 +552,7 @@ impl Storage for PostgresStorage {
             sql::INSERT_EVENT,
             &[
                 &tenant,
-                &event.channel,
+                &event.scope_channel(),
                 &event.conversation,
                 &event.message_id,
                 &event.thread_root,
@@ -611,18 +856,24 @@ impl Storage for PostgresStorage {
     }
 
     async fn bind_workspace(&self, binding: &WorkspaceBinding) -> Result<()> {
-        self.execute(
-            "bind workspace",
-            sql::UPSERT_BINDING,
-            &[
-                &binding.channel,
-                &binding.workspace,
-                &binding.tenant,
-                &binding.label,
-                &binding.installed_at.timestamp_millis(),
-            ],
-        )
-        .await?;
+        let count = self
+            .execute(
+                "bind workspace",
+                sql::UPSERT_BINDING,
+                &[
+                    &binding.channel,
+                    &binding.workspace,
+                    &binding.tenant,
+                    &binding.label,
+                    &binding.installed_at.timestamp_millis(),
+                ],
+            )
+            .await?;
+        if count != 1 {
+            return Err(AsyncError::Storage(
+                "workspace belongs to another tenant".into(),
+            ));
+        }
         Ok(())
     }
 

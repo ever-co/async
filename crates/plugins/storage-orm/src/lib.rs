@@ -91,10 +91,17 @@ mod map;
 pub mod migration;
 
 use chrono::{DateTime, Utc};
+use ever_async_core::connections::{decode_lease, lease_json, lease_key, validate_lease};
 use ever_async_core::{
     async_trait, section_int, section_secret_opt, section_str, AsyncError, ChannelPolicy, Charter,
     DigestCounters, InboundEvent, Membership, PendingNudge, PluginSection, Result, Storage, Tenant,
     WorkspaceBinding,
+};
+use ever_async_core::{
+    connections::{
+        connection_key, decode_connection, encode_connection, validate_connection_write,
+    },
+    TenantConnection,
 };
 use sea_orm::sea_query::{Alias, Expr, Func, OnConflict};
 use sea_orm::{
@@ -103,6 +110,10 @@ use sea_orm::{
     TransactionTrait,
 };
 use std::time::Duration;
+
+fn connection_storage_error(_: DbErr) -> AsyncError {
+    AsyncError::Storage("connection storage operation failed".into())
+}
 
 use crate::entity::{
     contexts, events, memberships, nudges, pending_nudges, policies, seen_events, settings,
@@ -447,13 +458,266 @@ fn password_of(url: &str) -> Option<String> {
 
 #[async_trait]
 impl Storage for OrmStorage {
+    async fn try_acquire_connection_lease(
+        &self,
+        tenant: &str,
+        id: &str,
+        holder: &str,
+        now: i64,
+        expires_at: i64,
+    ) -> Result<bool> {
+        validate_lease(holder, now, expires_at)?;
+        let tx = self.db.begin().await.map_err(connection_storage_error)?;
+        let record = settings::Entity::find_by_id((tenant.to_string(), connection_key(id)))
+            .lock_exclusive()
+            .one(&tx)
+            .await
+            .map_err(connection_storage_error)?;
+        if !record
+            .map(|r| decode_connection(tenant, &r.json).map(|c| c.enabled))
+            .transpose()?
+            .unwrap_or(false)
+        {
+            return Ok(false);
+        }
+        let key = lease_key(id);
+        let old = settings::Entity::find_by_id((tenant.to_string(), key.clone()))
+            .one(&tx)
+            .await
+            .map_err(connection_storage_error)?;
+        if old
+            .as_ref()
+            .map(|r| decode_lease(&r.json))
+            .transpose()?
+            .is_some_and(|lease| !lease.permits(holder, now))
+        {
+            return Ok(false);
+        }
+        let json = lease_json(holder, expires_at)?;
+        let affected = if let Some(old) = old {
+            settings::Entity::update_many()
+                .col_expr(settings::Column::Json, Expr::value(json))
+                .filter(settings::Column::Tenant.eq(tenant))
+                .filter(settings::Column::Key.eq(&key))
+                .filter(settings::Column::Json.eq(old.json))
+                .exec(&tx)
+                .await
+                .map_err(connection_storage_error)?
+                .rows_affected
+        } else {
+            settings::Entity::insert(settings::ActiveModel {
+                tenant: Set(tenant.to_string()),
+                key: Set(key),
+                json: Set(json),
+            })
+            .on_conflict(
+                OnConflict::columns([settings::Column::Tenant, settings::Column::Key])
+                    .do_nothing()
+                    .to_owned(),
+            )
+            .exec_without_returning(&tx)
+            .await
+            .map_err(connection_storage_error)?
+        };
+        if affected != 1 {
+            return Ok(false);
+        }
+        tx.commit().await.map_err(connection_storage_error)?;
+        Ok(true)
+    }
+    async fn release_connection_lease(&self, tenant: &str, id: &str, holder: &str) -> Result<()> {
+        let key = lease_key(id);
+        let old = settings::Entity::find_by_id((tenant.to_string(), key.clone()))
+            .one(&self.db)
+            .await
+            .map_err(connection_storage_error)?;
+        if let Some(old) = old {
+            if decode_lease(&old.json)?.holder == holder {
+                settings::Entity::update_many()
+                    .col_expr(settings::Column::Json, Expr::value(lease_json(holder, 0)?))
+                    .filter(settings::Column::Tenant.eq(tenant))
+                    .filter(settings::Column::Key.eq(key))
+                    .filter(settings::Column::Json.eq(old.json))
+                    .exec(&self.db)
+                    .await
+                    .map_err(connection_storage_error)?;
+            }
+        }
+        Ok(())
+    }
+    async fn create_owned_tenant(&self, tenant: &Tenant, user_id: &str) -> Result<Membership> {
+        ever_async_core::validate_slug(&tenant.slug)?;
+        let membership = Membership {
+            tenant: tenant.id.clone(),
+            tenant_name: tenant.display_name.clone(),
+            roles: vec![ever_async_core::Role::Board],
+        };
+        let tx = self.db.begin().await.map_err(connection_storage_error)?;
+        tenants::Entity::insert(tenants::ActiveModel {
+            id: Set(tenant.id.clone()),
+            slug: Set(tenant.slug.clone()),
+            display_name: Set(tenant.display_name.clone()),
+            created_at_ms: Set(tenant.created_at.timestamp_millis()),
+        })
+        .exec_without_returning(&tx)
+        .await
+        .map_err(connection_storage_error)?;
+        memberships::Entity::insert(memberships::ActiveModel {
+            user_id: Set(user_id.to_string()),
+            tenant: Set(tenant.id.clone()),
+            tenant_name: Set(tenant.display_name.clone()),
+            roles: Set(map::encode_json("roles", &membership.roles)?),
+        })
+        .exec_without_returning(&tx)
+        .await
+        .map_err(connection_storage_error)?;
+        tx.commit().await.map_err(connection_storage_error)?;
+        Ok(membership)
+    }
+    async fn get_connection(&self, tenant: &str, id: &str) -> Result<Option<TenantConnection>> {
+        settings::Entity::find_by_id((tenant.to_string(), connection_key(id)))
+            .one(&self.db)
+            .await
+            .map_err(connection_storage_error)?
+            .map(|r| decode_connection(tenant, &r.json))
+            .transpose()
+    }
+    async fn list_connections(&self, tenant: &str) -> Result<Vec<TenantConnection>> {
+        settings::Entity::find()
+            .filter(settings::Column::Tenant.eq(tenant))
+            .filter(settings::Column::Key.starts_with("connection:"))
+            .order_by_asc(settings::Column::Key)
+            .all(&self.db)
+            .await
+            .map_err(connection_storage_error)?
+            .iter()
+            .map(|r| decode_connection(tenant, &r.json))
+            .collect()
+    }
+    async fn load_connections(&self) -> Result<Vec<TenantConnection>> {
+        settings::Entity::find()
+            .filter(settings::Column::Key.starts_with("connection:"))
+            .all(&self.db)
+            .await
+            .map_err(connection_storage_error)?
+            .iter()
+            .map(|r| decode_connection(&r.tenant, &r.json))
+            .collect()
+    }
+    async fn find_connection(&self, id: &str) -> Result<Option<TenantConnection>> {
+        let rows = settings::Entity::find()
+            .filter(settings::Column::Key.eq(connection_key(id)))
+            .limit(2)
+            .all(&self.db)
+            .await
+            .map_err(connection_storage_error)?;
+        if rows.len() > 1 {
+            return Err(AsyncError::Storage("ambiguous connection identity".into()));
+        }
+        rows.first()
+            .map(|r| decode_connection(&r.tenant, &r.json))
+            .transpose()
+    }
+    async fn save_connection(
+        &self,
+        tenant: &str,
+        record: &TenantConnection,
+        expected: Option<u64>,
+        binding: Option<&WorkspaceBinding>,
+    ) -> Result<bool> {
+        validate_connection_write(tenant, record, expected, binding)?;
+        let key = connection_key(&record.id);
+        let json = encode_connection(record)?;
+        let tx = self.db.begin().await.map_err(connection_storage_error)?;
+        let old = settings::Entity::find_by_id((tenant.to_string(), key.clone()))
+            .one(&tx)
+            .await
+            .map_err(connection_storage_error)?;
+        if old
+            .as_ref()
+            .map(|r| decode_connection(tenant, &r.json).map(|c| c.revision))
+            .transpose()?
+            != expected
+        {
+            return Ok(false);
+        }
+        if settings::Entity::find()
+            .filter(settings::Column::Key.eq(&key))
+            .filter(settings::Column::Tenant.ne(tenant))
+            .one(&tx)
+            .await
+            .map_err(connection_storage_error)?
+            .is_some()
+        {
+            return Ok(false);
+        }
+        // The equality predicate is the CAS, even when another transaction read the same revision.
+        let affected = if let Some(old) = old {
+            settings::Entity::update_many()
+                .col_expr(settings::Column::Json, Expr::value(json))
+                .filter(settings::Column::Tenant.eq(tenant))
+                .filter(settings::Column::Key.eq(&key))
+                .filter(settings::Column::Json.eq(old.json))
+                .exec(&tx)
+                .await
+                .map_err(connection_storage_error)?
+                .rows_affected
+        } else {
+            settings::Entity::insert(settings::ActiveModel {
+                tenant: Set(tenant.to_string()),
+                key: Set(key),
+                json: Set(json),
+            })
+            .on_conflict(
+                OnConflict::columns([settings::Column::Tenant, settings::Column::Key])
+                    .do_nothing()
+                    .to_owned(),
+            )
+            .exec_without_returning(&tx)
+            .await
+            .map_err(connection_storage_error)?
+        };
+        if affected != 1 {
+            return Ok(false);
+        }
+        if let Some(b) = binding {
+            workspace_bindings::Entity::insert(workspace_bindings::ActiveModel {
+                channel: Set(b.channel.clone()),
+                workspace: Set(b.workspace.clone()),
+                tenant: Set(b.tenant.clone()),
+                label: Set(b.label.clone()),
+                installed_at_ms: Set(b.installed_at.timestamp_millis()),
+            })
+            .on_conflict(
+                OnConflict::columns([
+                    workspace_bindings::Column::Channel,
+                    workspace_bindings::Column::Workspace,
+                ])
+                .do_nothing()
+                .to_owned(),
+            )
+            .exec_without_returning(&tx)
+            .await
+            .map_err(connection_storage_error)?;
+            let owner =
+                workspace_bindings::Entity::find_by_id((b.channel.clone(), b.workspace.clone()))
+                    .one(&tx)
+                    .await
+                    .map_err(connection_storage_error)?;
+            if owner.is_none_or(|old| old.tenant != tenant) {
+                return Ok(false);
+            }
+        }
+        tx.commit().await.map_err(connection_storage_error)?;
+        Ok(true)
+    }
     async fn record_event(&self, tenant: &str, event: &InboundEvent) -> Result<()> {
         // The `tenant` argument wins over `event.tenant`: the caller resolved it
         // from a binding or a principal, the event carries whatever a webhook
         // produced.
         events::Entity::insert(events::ActiveModel {
             tenant: Set(tenant.to_string()),
-            channel: Set(event.channel.clone()),
+            channel: Set(event.scope_channel().to_string()),
             conversation: Set(event.conversation.clone()),
             message_id: Set(event.message_id.clone()),
             thread_root: Set(event.thread_root.clone()),
@@ -854,16 +1118,36 @@ impl Storage for OrmStorage {
                 workspace_bindings::Column::Channel,
                 workspace_bindings::Column::Workspace,
             ])
-            .update_columns([
-                workspace_bindings::Column::Tenant,
-                workspace_bindings::Column::Label,
-                workspace_bindings::Column::InstalledAtMs,
-            ])
+            .do_nothing()
             .to_owned(),
         )
         .exec_without_returning(&self.db)
         .await
         .map_err(db_error("bind workspace"))?;
+        if self
+            .workspace_binding(&binding.channel, &binding.workspace)
+            .await?
+            .is_none_or(|old| old.tenant != binding.tenant)
+        {
+            return Err(AsyncError::Storage(
+                "workspace belongs to another tenant".into(),
+            ));
+        }
+        workspace_bindings::Entity::update_many()
+            .col_expr(
+                workspace_bindings::Column::Label,
+                Expr::value(binding.label.clone()),
+            )
+            .col_expr(
+                workspace_bindings::Column::InstalledAtMs,
+                Expr::value(binding.installed_at.timestamp_millis()),
+            )
+            .filter(workspace_bindings::Column::Channel.eq(&binding.channel))
+            .filter(workspace_bindings::Column::Workspace.eq(&binding.workspace))
+            .filter(workspace_bindings::Column::Tenant.eq(&binding.tenant))
+            .exec(&self.db)
+            .await
+            .map_err(connection_storage_error)?;
         Ok(())
     }
 

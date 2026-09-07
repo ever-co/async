@@ -335,6 +335,8 @@ pub(crate) async fn mode(State(state): State<AppState>) -> Response {
     Json(json!({
         "mode": effective_mode(&state).wire_str(),
         "supports_login": supports_login,
+        "connections_enabled": state.connections.is_some(),
+        "supports_tenant_creation": state.oauth.is_some() && effective_mode(&state).requires_authentication(),
         "provider": id,
         "sso_providers": crate::oauth::sso_providers(state.oauth.as_deref()),
     }))

@@ -1141,6 +1141,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "url",
 ]
 
 [[package]]
@@ -1194,11 +1195,13 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "base64",
  "bytes",
  "chrono",
  "dashmap",
  "futures",
  "regex",
+ "ring",
  "rusqlite",
  "serde",
  "serde_json",
@@ -1206,6 +1209,7 @@ dependencies = [
  "tokio",
  "toml",
  "tracing",
+ "url",
  "uuid",
 ]
 
@@ -1328,7 +1332,9 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "bytes",
+ "ed25519-dalek",
  "ever-async-auth-oauth",
+ "ever-async-channel-discord",
  "ever-async-channel-slack",
  "ever-async-connector-github",
  "ever-async-core",
@@ -1342,6 +1348,7 @@ dependencies = [
  "tower-http",
  "tracing",
  "urlencoding",
+ "uuid",
 ]
 
 [[package]]
