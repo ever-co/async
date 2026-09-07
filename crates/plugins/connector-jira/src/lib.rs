@@ -912,6 +912,9 @@ mod tests {
     async fn links_on_other_hosts_resolve_to_nothing_without_a_request() {
         let connector = test_connector("JIRA_TEST_TOKEN_3D8E");
         let query = ResolveQuery {
+            tenant: "default".into(),
+            channel: "slack".into(),
+            workspace: "T1".into(),
             author: UserRef {
                 id: "U_UNMAPPED".into(),
                 display_name: String::new(),
@@ -934,6 +937,9 @@ mod tests {
     async fn a_vague_ref_from_an_unmapped_author_resolves_to_nothing() {
         let connector = test_connector("JIRA_TEST_TOKEN_4E9F");
         let query = ResolveQuery {
+            tenant: "default".into(),
+            channel: "slack".into(),
+            workspace: "T1".into(),
             author: UserRef {
                 id: "U_UNMAPPED".into(),
                 display_name: String::new(),

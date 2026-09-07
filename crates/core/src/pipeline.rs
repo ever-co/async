@@ -437,6 +437,9 @@ impl Pipeline {
         let mut context_items = Vec::new();
         if !refs.is_empty() {
             let query = ResolveQuery {
+                tenant: event.tenant.clone(),
+                channel: event.channel.clone(),
+                workspace: event.workspace.clone(),
                 author: event.author.clone(),
                 text: event.text.clone(),
                 refs,
@@ -1215,6 +1218,61 @@ mod tests {
 
         assert!(!p.policy_for("acme", "slack", "C1").await.enabled);
         assert!(p.policy_for("globex", "slack", "C1").await.enabled);
+    }
+
+    #[tokio::test]
+    async fn connector_query_uses_the_trusted_workspace_binding() {
+        struct CaptureQuery(Arc<std::sync::Mutex<Vec<serde_json::Value>>>);
+
+        #[async_trait::async_trait]
+        impl crate::plugin::ConnectorPlugin for CaptureQuery {
+            fn info(&self) -> PluginInfo {
+                PluginInfo::new("capture", "Capture query", "test", PluginKind::Connector)
+            }
+
+            async fn resolve(&self, query: &ResolveQuery) -> Result<Vec<ContextItem>> {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push(serde_json::to_value(query).unwrap());
+                Ok(vec![])
+            }
+        }
+
+        let storage = Arc::new(MemoryStorage::new());
+        storage
+            .bind_workspace(&WorkspaceBinding {
+                channel: "slack".into(),
+                workspace: "T-acme".into(),
+                tenant: "acme".into(),
+                label: "Acme".into(),
+                installed_at: Utc::now(),
+            })
+            .await
+            .unwrap();
+        let captured = Arc::new(std::sync::Mutex::new(vec![]));
+        let registry = PluginRegistry::new();
+        registry.register_connector(Arc::new(CaptureQuery(Arc::clone(&captured))));
+        let p = Pipeline::new(
+            Arc::new(registry),
+            storage,
+            ChannelPolicy::default(),
+            Charter::default(),
+        );
+        for (workspace, message_id) in [("T-acme", "1.1"), ("T-unbound", "2.1")] {
+            let mut inbound = event(workspace, message_id);
+            inbound.text = "Here is the linked task".into();
+            inbound.links =
+                vec!["https://app.gauzy.co/#/pages/tasks/dashboard?taskId=task-1".into()];
+            Arc::clone(&p).process_event(inbound).await.unwrap();
+        }
+        let queries = captured.lock().unwrap();
+        assert_eq!(queries.len(), 2);
+        assert_eq!(queries[0]["tenant"], "acme");
+        assert_eq!(queries[0]["channel"], "slack");
+        assert_eq!(queries[0]["workspace"], "T-acme");
+        assert_eq!(queries[1]["tenant"], DEFAULT_TENANT);
+        assert_eq!(queries[1]["workspace"], "T-unbound");
     }
 
     /// The same platform message id in two workspaces is two messages. If the

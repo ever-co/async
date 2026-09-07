@@ -2,12 +2,11 @@
 //! Gauzy links a message already carries, into links + status from the
 //! author's Gauzy workspace.
 //!
-//! MVP per `docs/integrations/gauzy.md`: auth is a hand-issued personal API
-//! token (`Authorization: Bearer …` + `Tenant-Id` header) and the chat-user →
-//! employee mapping is a static `[connectors.gauzy.user_map]` table. The
-//! Gauzy-side `integration-ever-async` plugin will replace both with
-//! integration-scoped credentials and a managed mapping. Like every plugin,
-//! this crate depends only on `ever-async-core`.
+//! Integration mode uses scoped credentials and Gauzy-managed mappings and
+//! project selection, paired to one Async tenant/channel/workspace. Legacy
+//! personal-token + static `user_map` installations remain supported. See
+//! `docs/connectors/ever-gauzy.md`. Like every plugin, this crate depends only
+//! on `ever-async-core`.
 
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -16,6 +15,7 @@ use ever_async_core::{
     async_trait, section_secret, section_str, ArtifactKind, AsyncError, ConnectorPlugin,
     ContextItem, ExtractedRef, PluginInfo, PluginKind, PluginSection, ResolveQuery, Result,
 };
+use reqwest::header::HeaderValue;
 use serde::Deserialize;
 use url::Url;
 
@@ -23,9 +23,8 @@ use url::Url;
 const DEFAULT_API_BASE: &str = "https://api.gauzy.co";
 /// Gauzy cloud web app used when the section has no `app_base_url`.
 const DEFAULT_APP_BASE: &str = "https://app.gauzy.co";
-/// Hard ceiling on confidence: user_map and the task filter are hand-mapped
-/// approximations until the Gauzy-side integration exists, so this connector
-/// can never be certain it found what the author meant.
+/// Hard ceiling on inferred matches: an authoritative mapping still cannot
+/// establish which of the author's tasks a vague message meant.
 const CONFIDENCE_CAP: f32 = 0.8;
 /// Confidence for a task named by a URL the author posted. Higher than any
 /// inferred match — the id is exact — but below the 0.99 the GitHub and Jira
@@ -46,7 +45,21 @@ const MAX_TASK_ID_LEN: usize = 64;
 
 /// [`ConnectorPlugin`] backed by the Ever Gauzy REST API.
 ///
-/// Configured from a `[connectors.gauzy]` section:
+/// Integration mode pairs to one Async workspace and uses mappings in Gauzy:
+///
+/// ```toml
+/// [connectors.gauzy]
+/// integration_id = "gauzy-integration-tenant-uuid"
+/// api_key_env = "GAUZY_ASYNC_API_KEY"
+/// api_secret_env = "GAUZY_ASYNC_API_SECRET"
+/// tenant_id = "gauzy-tenant-uuid"
+/// organization_id = "gauzy-organization-uuid"
+/// async_tenant_id = "default"
+/// channel = "slack"
+/// workspace = "T0123WORKSPACE"
+/// ```
+///
+/// Legacy mode remains available for dedicated installations:
 ///
 /// ```toml
 /// [connectors.gauzy]
@@ -65,7 +78,8 @@ const MAX_TASK_ID_LEN: usize = 64;
 pub struct GauzyConnector {
     client: reqwest::Client,
     base_url: String,
-    token: String,
+    auth: GauzyAuth,
+    scope: Option<WorkspaceScope>,
     tenant_id: String,
     organization_id: String,
     app_base_url: String,
@@ -74,7 +88,42 @@ pub struct GauzyConnector {
     user_map: HashMap<String, String>,
 }
 
-// Manual impl: never expose `token`, even in debug output.
+enum GauzyAuth {
+    Legacy {
+        token: String,
+    },
+    Integration {
+        id: String,
+        api_key: HeaderValue,
+        api_secret: HeaderValue,
+    },
+}
+
+#[derive(Debug)]
+struct WorkspaceScope {
+    async_tenant_id: String,
+    channel: String,
+    workspace: String,
+}
+
+impl WorkspaceScope {
+    fn allows(&self, query: &ResolveQuery) -> bool {
+        self.async_tenant_id == query.tenant
+            && self.channel == query.channel
+            && self.workspace == query.workspace
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct IntegrationStatus {
+    integration_tenant_id: String,
+    tenant_id: String,
+    organization_id: String,
+    is_enabled: bool,
+}
+
+// Manual impl: never expose any credential, even in debug output.
 impl std::fmt::Debug for GauzyConnector {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GauzyConnector")
@@ -84,7 +133,8 @@ impl std::fmt::Debug for GauzyConnector {
             .field("app_base_url", &self.app_base_url)
             .field("link_host", &self.link_host)
             .field("user_map_len", &self.user_map.len())
-            .field("token", &"<redacted>")
+            .field("scope", &self.scope)
+            .field("credentials", &"<redacted>")
             .finish()
     }
 }
@@ -97,8 +147,25 @@ struct GauzyTask {
     title: String,
     #[serde(default)]
     status: Option<String>,
-    #[serde(rename = "taskNumber", default)]
+    #[serde(rename = "taskNumber", default, deserialize_with = "task_number")]
     task_number: Option<String>,
+}
+
+fn task_number<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum NumberOrString {
+        Number(serde_json::Number),
+        Text(String),
+    }
+    Ok(
+        Option::<NumberOrString>::deserialize(deserializer)?.map(|number| match number {
+            NumberOrString::Number(number) => number.to_string(),
+            NumberOrString::Text(text) => text,
+        }),
+    )
 }
 
 impl GauzyTask {
@@ -126,43 +193,63 @@ impl GauzyTask {
 
 impl GauzyConnector {
     /// Build a connector from its plugin section. Fails with
-    /// [`AsyncError::Config`] when the token secret cannot be resolved or a
-    /// required id is missing.
+    /// [`AsyncError::Config`] when a credential cannot be resolved, a URL is
+    /// unsuitable, or the required integration/workspace pairing is missing.
     pub fn from_config(section: &PluginSection) -> Result<Self> {
-        let token = section_secret(section, "token")?;
-        let base_url = section_str(section, "base_url")
-            .unwrap_or_else(|| DEFAULT_API_BASE.to_string())
-            .trim_end_matches('/')
-            .to_string();
-        let tenant_id = section_str(section, "tenant_id")
-            .ok_or_else(|| AsyncError::Config("connectors.gauzy: missing `tenant_id`".into()))?;
-        let organization_id = section_str(section, "organization_id").ok_or_else(|| {
-            AsyncError::Config("connectors.gauzy: missing `organization_id`".into())
-        })?;
-        let app_base_url = section_str(section, "app_base_url")
-            .unwrap_or_else(|| DEFAULT_APP_BASE.to_string())
-            .trim_end_matches('/')
-            .to_string();
-        // An unparseable app_base_url breaks every link we would emit, not
-        // just the ones we claim.
-        let link_host = Url::parse(&app_base_url)
-            .ok()
-            .as_ref()
-            .and_then(url_authority)
-            .ok_or_else(|| {
-                AsyncError::Config(
-                    "connectors.gauzy: `app_base_url` is not a URL with a host".into(),
-                )
-            })?;
-        let user_map = parse_user_map(section)?;
+        // A partial integration configuration must fail closed, even when an
+        // old token and map remain in the file during migration.
+        let integration = ["integration_id", "api_key_env", "api_secret_env"]
+            .iter()
+            .any(|key| section.contains_key(*key));
+        let scope = if integration
+            || ["async_tenant_id", "channel", "workspace"]
+                .iter()
+                .any(|key| section.contains_key(*key))
+        {
+            Some(WorkspaceScope {
+                async_tenant_id: required_string(section, "async_tenant_id")?,
+                channel: required_string(section, "channel")?,
+                workspace: required_string(section, "workspace")?,
+            })
+        } else {
+            None
+        };
+        let auth = if integration {
+            GauzyAuth::Integration {
+                id: required_string(section, "integration_id")?,
+                api_key: secret_header(section, "api_key")?,
+                api_secret: secret_header(section, "api_secret")?,
+            }
+        } else {
+            GauzyAuth::Legacy {
+                token: section_secret(section, "token")?,
+            }
+        };
+        let base_url = config_url(section, "base_url", DEFAULT_API_BASE)?;
+        let tenant_id = required_string(section, "tenant_id")?;
+        let organization_id = required_string(section, "organization_id")?;
+        let app_base_url = config_url(section, "app_base_url", DEFAULT_APP_BASE)?;
+        let link_host = url_authority(&Url::parse(&app_base_url).expect("validated URL"))
+            .expect("validated host");
+        // Gauzy owns the current mapping in integration mode; a stale local
+        // table cannot influence or block an integration lookup.
+        let user_map = if integration {
+            HashMap::new()
+        } else {
+            parse_user_map(section)?
+        };
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
+            // reqwest only strips a few standard sensitive headers during
+            // redirects; the custom integration headers must never travel.
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| AsyncError::Config(format!("gauzy: http client: {e}")))?;
         Ok(Self {
             client,
             base_url,
-            token,
+            auth,
+            scope,
             tenant_id,
             organization_id,
             app_base_url,
@@ -171,20 +258,86 @@ impl GauzyConnector {
         })
     }
 
+    fn get(&self, url: &str) -> reqwest::RequestBuilder {
+        let request = self.client.get(url);
+        match &self.auth {
+            GauzyAuth::Legacy { token } => request
+                .bearer_auth(token)
+                .header("Tenant-Id", &self.tenant_id),
+            GauzyAuth::Integration {
+                id,
+                api_key,
+                api_secret,
+            } => request
+                .header("X-APP-ID", api_key.clone())
+                .header("X-API-KEY", api_secret.clone())
+                .header("X-INTEGRATION-ID", id),
+        }
+    }
+
+    /// Revalidate on every resolve and doctor call: disabled, rotated, or
+    /// mismatched integrations may never authorize subsequent task lookups.
+    async fn verify_integration(&self) -> Result<()> {
+        let GauzyAuth::Integration { id, .. } = &self.auth else {
+            return Ok(());
+        };
+        let response = self
+            .get(&format!(
+                "{}/api/integration/ever-async/connector/status",
+                self.base_url
+            ))
+            .send()
+            .await
+            .map_err(|e| AsyncError::Http(format!("gauzy: integration status failed: {e}")))?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(AsyncError::Connector(format!(
+                "gauzy: integration status returned {status}"
+            )));
+        }
+        let pairing: IntegrationStatus = response.json().await.map_err(|_| {
+            AsyncError::Connector("gauzy: invalid integration status response".into())
+        })?;
+        if !pairing.is_enabled
+            || pairing.integration_tenant_id != *id
+            || pairing.tenant_id != self.tenant_id
+            || pairing.organization_id != self.organization_id
+        {
+            return Err(AsyncError::Connector("gauzy: integration is disabled or does not match configured tenant, organization and integration".into()));
+        }
+        Ok(())
+    }
+
+    async fn fetch_integration_tasks(&self, key: &str, value: &str) -> Result<Vec<GauzyTask>> {
+        let response = self
+            .get(&format!(
+                "{}/api/integration/ever-async/connector/tasks",
+                self.base_url
+            ))
+            .query(&[(key, value)])
+            .send()
+            .await
+            .map_err(|e| AsyncError::Http(format!("gauzy: integration tasks failed: {e}")))?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(AsyncError::Connector(format!(
+                "gauzy: integration tasks returned {status}"
+            )));
+        }
+        let body = response.text().await.map_err(|e| {
+            AsyncError::Http(format!("gauzy: reading integration tasks failed: {e}"))
+        })?;
+        parse_tasks(&body)
+    }
+
     /// Fetch the employee's recent tasks from Gauzy.
     ///
-    /// The endpoint + filter shape live in this ONE function on purpose: the
-    /// exact pagination/filter params (`where[members][id]`, status filter,
-    /// ordering) must be tuned against the live Gauzy API, and the Gauzy-side
-    /// `integration-ever-async` plugin will replace this hand-built query
-    /// with integration-scoped endpoints. Fix it here and nothing else moves.
+    /// Legacy mode only: integration mode delegates filtering to Gauzy's
+    /// scoped endpoint and does not read the static employee map.
     async fn fetch_tasks(&self, employee_id: &str) -> Result<Vec<GauzyTask>> {
         let url = format!("{}/api/tasks/pagination", self.base_url);
         let response = self
-            .client
             .get(&url)
-            .bearer_auth(&self.token)
-            .header("Tenant-Id", &self.tenant_id)
             .query(&[
                 ("take", PAGE_SIZE),
                 ("where[organizationId]", self.organization_id.as_str()),
@@ -213,14 +366,7 @@ impl GauzyConnector {
     /// 403/404) must cost the message nothing but this one item.
     async fn fetch_task(&self, task_id: &str) -> Option<GauzyTask> {
         let url = format!("{}/api/tasks/{task_id}", self.base_url);
-        let response = match self
-            .client
-            .get(&url)
-            .bearer_auth(&self.token)
-            .header("Tenant-Id", &self.tenant_id)
-            .send()
-            .await
-        {
+        let response = match self.get(&url).send().await {
             Ok(response) => response,
             Err(e) => {
                 tracing::debug!(error = %e, "gauzy: link lookup failed, skipping");
@@ -250,7 +396,10 @@ impl GauzyConnector {
 
     /// Enrich every Gauzy link in the query. Returns the items plus the task
     /// ids they resolved, so the inference pass does not repeat them.
-    async fn resolve_links(&self, query: &ResolveQuery) -> (Vec<ContextItem>, HashSet<String>) {
+    async fn resolve_links(
+        &self,
+        query: &ResolveQuery,
+    ) -> Result<(Vec<ContextItem>, HashSet<String>)> {
         let mut items = Vec::new();
         let mut resolved: HashSet<String> = HashSet::new();
         let mut attempted: HashSet<String> = HashSet::new();
@@ -262,7 +411,15 @@ impl GauzyConnector {
             if !attempted.insert(task_id.clone()) {
                 continue;
             }
-            if let Some(task) = self.fetch_task(&task_id).await {
+            let task = match &self.auth {
+                GauzyAuth::Integration { .. } => self
+                    .fetch_integration_tasks("taskId", &task_id)
+                    .await?
+                    .into_iter()
+                    .find(|task| task.id == task_id),
+                GauzyAuth::Legacy { .. } => self.fetch_task(&task_id).await,
+            };
+            if let Some(task) = task {
                 // A linked task is shown whatever its status: "completed" is
                 // exactly the answer the reader of the link needs.
                 resolved.insert(task.id.clone());
@@ -279,7 +436,7 @@ impl GauzyConnector {
                 });
             }
         }
-        (items, resolved)
+        Ok((items, resolved))
     }
 
     /// Turn fetched tasks into scored [`ContextItem`]s, best-first. Closed
@@ -291,9 +448,8 @@ impl GauzyConnector {
         query_text: &str,
         already_linked: &HashSet<String>,
     ) -> Vec<ContextItem> {
-        // Deep-linking to a single task needs the Gauzy-side integration
-        // (routes vary by workspace layout); until then every item points at
-        // the tasks dashboard.
+        // Routes vary by workspace layout; inferred items retain the known
+        // dashboard destination until a canonical task URL is supplied.
         let url = format!("{}/#/pages/tasks/dashboard", self.app_base_url);
         let mut items: Vec<ContextItem> = tasks
             .iter()
@@ -313,6 +469,47 @@ impl GauzyConnector {
         items.sort_by(|a, b| b.confidence.total_cmp(&a.confidence));
         items
     }
+}
+
+fn required_string(section: &PluginSection, key: &str) -> Result<String> {
+    section_str(section, key)
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| AsyncError::Config(format!("connectors.gauzy: missing or blank `{key}`")))
+}
+
+fn secret_header(section: &PluginSection, key: &str) -> Result<HeaderValue> {
+    let value = section_secret(section, key)?;
+    if value.trim().is_empty() {
+        return Err(AsyncError::Config(format!(
+            "connectors.gauzy: empty `{key}` credential"
+        )));
+    }
+    let mut header = HeaderValue::from_str(&value)
+        .map_err(|_| AsyncError::Config(format!("connectors.gauzy: invalid `{key}` credential")))?;
+    header.set_sensitive(true);
+    Ok(header)
+}
+
+fn config_url(section: &PluginSection, key: &str, default: &str) -> Result<String> {
+    let raw = if section.contains_key(key) {
+        required_string(section, key)?
+    } else {
+        default.into()
+    };
+    let invalid = || {
+        AsyncError::Config(format!("connectors.gauzy: `{key}` must be an HTTP(S) URL with a host and no credentials, query or fragment"))
+    };
+    let url = Url::parse(&raw).map_err(|_| invalid())?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(invalid());
+    }
+    Ok(raw.trim_end_matches('/').into())
 }
 
 /// Parse the `user_map` sub-table (chat user id → Gauzy employee id).
@@ -543,9 +740,37 @@ impl ConnectorPlugin for GauzyConnector {
     }
 
     async fn resolve(&self, query: &ResolveQuery) -> Result<Vec<ContextItem>> {
+        // This gate precedes ALL HTTP, including direct links and the status
+        // handshake. Author ids can overlap between platform workspaces.
+        if self
+            .scope
+            .as_ref()
+            .is_some_and(|scope| !scope.allows(query))
+        {
+            return Ok(Vec::new());
+        }
+        if matches!(self.auth, GauzyAuth::Integration { .. }) {
+            let has_link = query
+                .refs
+                .iter()
+                .filter_map(|r| r.url.as_deref())
+                .any(|raw| match_url(&self.link_host, raw).is_some());
+            if !has_link && !wants_tasks(&query.refs) {
+                return Ok(Vec::new());
+            }
+            self.verify_integration().await?;
+            let (mut items, linked) = self.resolve_links(query).await?;
+            if wants_tasks(&query.refs) {
+                let tasks = self
+                    .fetch_integration_tasks("chatUserId", &query.author.id)
+                    .await?;
+                items.extend(self.to_context_items(&tasks, &query.text, &linked));
+            }
+            return Ok(dedupe_by_url(items));
+        }
         // Links first: they are exact, need no user_map, and the ids they
         // resolve keep the inference pass from repeating the same task.
-        let (mut items, linked) = self.resolve_links(query).await;
+        let (mut items, linked) = self.resolve_links(query).await?;
 
         if wants_tasks(&query.refs) {
             // No mapping means "not our user" — a normal empty answer, not an
@@ -571,12 +796,12 @@ impl ConnectorPlugin for GauzyConnector {
     }
 
     async fn health(&self) -> Result<()> {
+        if matches!(self.auth, GauzyAuth::Integration { .. }) {
+            return self.verify_integration().await;
+        }
         let url = format!("{}/api/tasks/pagination", self.base_url);
         let response = self
-            .client
             .get(&url)
-            .bearer_auth(&self.token)
-            .header("Tenant-Id", &self.tenant_id)
             .query(&[("take", "1")])
             .send()
             .await
@@ -591,6 +816,9 @@ impl ConnectorPlugin for GauzyConnector {
         }
     }
 }
+
+#[cfg(test)]
+mod integration_tests;
 
 #[cfg(test)]
 mod tests {
@@ -640,6 +868,9 @@ mod tests {
 
     fn task_query(author_id: &str, text: &str) -> ResolveQuery {
         ResolveQuery {
+            tenant: "default".into(),
+            channel: "slack".into(),
+            workspace: "T1".into(),
             author: UserRef {
                 id: author_id.to_string(),
                 display_name: String::new(),

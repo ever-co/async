@@ -39,6 +39,18 @@ pub struct ContextItem {
 /// What the pipeline hands a connector when asking it to resolve references.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResolveQuery {
+    /// Async tenant resolved by the pipeline from the trusted workspace
+    /// binding, never from the webhook's tenant field. An absent scope stays
+    /// empty so older serialized queries cannot authorize a scoped connector.
+    #[serde(default)]
+    pub tenant: String,
+    /// Registry id of the verified channel plugin (for example `slack`).
+    #[serde(default)]
+    pub channel: String,
+    /// Platform workspace id from the verified inbound event. A default
+    /// tenant alone does not distinguish unbound self-hosted workspaces.
+    #[serde(default)]
+    pub workspace: String,
     /// The message author — connectors bias toward artifacts the author
     /// touched recently (their open PRs, their assigned tasks).
     pub author: UserRef,
