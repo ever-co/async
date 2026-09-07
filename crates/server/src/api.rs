@@ -148,12 +148,16 @@ pub(crate) async fn send_digest(State(state): State<AppState>, caller: Caller) -
 
 /// `GET /api/v1/policies/{channel}/{conversation}` — the stored policy, or
 /// JSON `null` when none is stored (the client falls back to defaults).
+/// In managed mode, `channel` is a saved chat connection ID owned by the caller.
 pub(crate) async fn get_policy(
     State(state): State<AppState>,
     caller: Caller,
     Path((channel, conversation)): Path<(String, String)>,
 ) -> Response {
     if let Some(refusal) = caller.deny(Role::Viewer, "policy.read") {
+        return refusal;
+    }
+    if let Some(refusal) = policy_connection_refusal(&state, caller.tenant(), &channel).await {
         return refusal;
     }
     match state
@@ -189,6 +193,9 @@ pub(crate) async fn put_policy(
         Ok(body) => body,
         Err(rejection) => return malformed_policy(&rejection),
     };
+    if let Some(refusal) = policy_connection_refusal(&state, caller.tenant(), &channel).await {
+        return refusal;
+    }
     match state
         .pipeline
         .storage()
@@ -197,6 +204,30 @@ pub(crate) async fn put_policy(
     {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => error_response(e),
+    }
+}
+
+/// Disabled connections remain configurable before activation. Credentials and
+/// enabled state are checked by the runtime when a policy is actually applied.
+/// Static installations retain their provider-name policy keys.
+async fn policy_connection_refusal(state: &AppState, tenant: &str, id: &str) -> Option<Response> {
+    state.connections.as_ref()?;
+    match state.pipeline.storage().get_connection(tenant, id).await {
+        Ok(Some(record))
+            if record.tenant == tenant
+                && record.id == id
+                && matches!(record.provider.as_str(), "slack" | "discord") =>
+        {
+            None
+        }
+        Ok(_) => Some(
+            (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "chat connection not found" })),
+            )
+                .into_response(),
+        ),
+        Err(error) => Some(error_response(error)),
     }
 }
 

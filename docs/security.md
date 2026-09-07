@@ -787,8 +787,42 @@ the two-prompt failure mode.
 **8. Then do the boring thing.** Put it back on a private network anyway. Auth
 is a boundary, not a reason to publish an internal tool.
 
+## Build dependencies and remaining image parser advisories
+
+The application image runs the Rust server and serves the built dashboard.
+The documentation image serves static files through nginx. Neither final
+image includes the Node.js build tools or their `node_modules`. The Docker
+builders and CI install the reviewed `pnpm-lock.yaml` with a frozen lockfile.
+
+The build graph pins `fast-uri` 3.1.6, `nanoid` 3.3.18, and `qs` 6.16.0 to
+their patched releases. These packages enter through Docusaurus's webpack
+tooling or Vite/PostCSS, rather than the Rust API's URL handling, authentication,
+or chat ingress. Dependency scanners may call Docusaurus dependencies
+"runtime" because they are regular package dependencies; the deployed image's
+contents and the calling code determine the actual exposure.
+
+**As checked on 7 September 2026, two image-size advisories remain open:**
+[JXL/HEIF parsing][image-size-jxl] and [ICNS parsing][image-size-icns]. The
+published latest release is still 2.0.2, and neither advisory lists a patched
+release. Upgrading Docusaurus alone does not resolve them.
+
+Docusaurus's [Markdown image transform][docusaurus-image-transform] calls
+`imageSizeFromFile` on local documentation images during a build. A specially
+crafted image can cause an infinite loop in that builder. Repository images
+are therefore trusted build inputs that need review, including images supplied
+in a contribution. An untrusted contribution could stall its documentation
+build; a visitor's HTTP request or chat attachment does not invoke this parser
+in either shipped image. This limits exposure but does not fix the package or
+justify dismissing its alerts. Keep the advisories visible and adopt a reviewed
+upstream repair when one is published.
+
+[image-size-jxl]: https://github.com/advisories/GHSA-5p2g-fcmc-qvqq
+[image-size-icns]: https://github.com/advisories/GHSA-w3rx-r6r6-pgpr
+[docusaurus-image-transform]: https://github.com/facebook/docusaurus/blob/v3.9.2/packages/docusaurus-mdx-loader/src/remark/transformImage/index.ts
+
 ## Reporting a vulnerability
 
-Email **security@ever.co**. Do not open a public GitHub issue — see
+Email **security@ever.co** with the affected component, reproduction steps,
+and impact. Do not open a public GitHub issue. Contributors with access can see
 [`SECURITY.md`](https://github.com/ever-co/ever-async/blob/main/SECURITY.md) for
 the disclosure process and what is in scope.

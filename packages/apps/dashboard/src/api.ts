@@ -73,6 +73,10 @@ export interface AuthModeInfo {
   /** SSO providers to offer as buttons. Empty on a server that predates them —
    *  the credential field then stands alone, exactly as it did before. */
   sso_providers: SsoProvider[];
+  /** Whether this deployment can store tenant-owned tool connections. */
+  connections_enabled: boolean;
+  /** Whether this session provider can create a tenant and reissue its session. */
+  supports_tenant_creation: boolean;
 }
 
 /** One person's standing in one tenant — `Membership` in the core. */
@@ -93,8 +97,7 @@ export interface Principal {
   tenant: string;
   /** Roles held in the active tenant. */
   roles: Role[];
-  /** Every tenant this principal may switch to. Fewer than two means the
-   *  dashboard shows no tenancy chrome at all. */
+  /** Every tenant this principal may switch to. */
   memberships: Membership[];
   /** Empty means every workspace, the core's wildcard convention. */
   workspaces: string[];
@@ -177,6 +180,8 @@ export function normalizeAuthMode(data: unknown): AuthModeInfo {
     supports_login: raw.supports_login === true,
     provider: typeof raw.provider === "string" && raw.provider !== "" ? raw.provider : null,
     sso_providers: ssoList(raw.sso_providers),
+    connections_enabled: raw.connections_enabled === true,
+    supports_tenant_creation: raw.supports_tenant_creation === true,
   };
 }
 
@@ -321,8 +326,11 @@ async function request(
     // will not say whether a user exists or what role a route wants. Turn them
     // into something a person can act on without inventing detail it withheld.
     if (res.status === 401) {
-      clearToken();
-      if (options.bounce !== false) {
+      // A request started in the previous tenant must not erase the new
+      // tenant's reissued session when its late response arrives.
+      const currentSession = token === storedToken();
+      if (currentSession) clearToken();
+      if (options.bounce !== false && currentSession) {
         for (const listener of sessionListeners) listener();
         throw new ApiError(401, "your session is no longer valid — sign in again");
       }
@@ -431,14 +439,115 @@ export async function fetchMe(token?: string): Promise<Principal> {
  *  carry a tenant: they are scoped from the principal the server verified, so a
  *  caller cannot reach someone else's rows just by asking. */
 export async function switchTenant(tenant: string): Promise<Principal> {
+  const originalToken = storedToken();
   const res = await request("/api/v1/auth/switch-tenant", {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ tenant }),
   });
   const session = normalizeSession(await res.json());
+  if (storedToken() !== originalToken) {
+    throw new ApiError(409, "the session changed while switching tenants; try again");
+  }
   storeToken(session.token);
   return session.principal;
+}
+
+/** Creation adopts the newly issued session, just like an explicit switch. */
+export async function createTenant(slug: string, displayName: string, signal?: AbortSignal): Promise<Principal> {
+  const originalToken = storedToken();
+  const res = await request("/api/v1/tenants", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ slug, display_name: displayName }),
+    signal,
+  });
+  const session = normalizeSession(await res.json());
+  if (signal?.aborted || storedToken() !== originalToken) {
+    throw new ApiError(409, "the session changed while creating the tenant; sign in again to reload your memberships");
+  }
+  storeToken(session.token);
+  return session.principal;
+}
+
+export type ConnectionProvider = "slack" | "discord" | "gauzy";
+
+/** Credentials are write-only. A saved record carries presence flags only. */
+export interface ConnectionView {
+  id: string;
+  provider: ConnectionProvider;
+  label: string;
+  enabled: boolean;
+  settings: Record<string, unknown>;
+  workspace: string | null;
+  revision: number;
+  credentials_configured: boolean;
+  secret_fields: string[];
+  ingress_path: string | null;
+}
+
+export interface NewConnection {
+  provider: ConnectionProvider;
+  label: string;
+  enabled: boolean;
+  settings: Record<string, unknown>;
+  secrets: Record<string, string>;
+}
+
+export interface ConnectionUpdate {
+  revision: number;
+  label?: string;
+  enabled?: boolean;
+  settings?: Record<string, unknown>;
+  secrets?: Record<string, string>;
+}
+
+export interface ConnectionTestResult {
+  ok: true;
+  workspace: string | null;
+  message: string;
+}
+
+function connectionUrl(id: string): string {
+  return `/api/v1/connections/${encodeURIComponent(id)}`;
+}
+
+export async function fetchConnections(signal?: AbortSignal): Promise<ConnectionView[]> {
+  const res = await request("/api/v1/connections", { signal });
+  return unwrap(await res.json(), "connections");
+}
+
+export async function addConnection(
+  connection: NewConnection,
+  signal?: AbortSignal,
+): Promise<ConnectionView> {
+  const res = await request("/api/v1/connections", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(connection),
+    signal,
+  });
+  return res.json() as Promise<ConnectionView>;
+}
+
+export async function updateConnection(
+  id: string,
+  update: ConnectionUpdate,
+  signal?: AbortSignal,
+): Promise<ConnectionView> {
+  const res = await request(connectionUrl(id), {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(update),
+    signal,
+  });
+  return res.json() as Promise<ConnectionView>;
+}
+
+/** Verifies the saved identity and credentials without sending chat messages. */
+export async function testConnection(id: string, signal?: AbortSignal): Promise<ConnectionTestResult> {
+  const res = await request(`${connectionUrl(id)}/test`, { method: "POST", signal });
+  return res.json() as Promise<ConnectionTestResult>;
 }
 
 /** Collect a session an OAuth callback handed back in the URL, once.
@@ -536,8 +645,9 @@ function policyUrl(channel: string, conversation: string): string {
 export async function loadPolicy(
   channel: string,
   conversation: string,
+  signal?: AbortSignal,
 ): Promise<ChannelPolicy | null> {
-  const res = await request(policyUrl(channel, conversation));
+  const res = await request(policyUrl(channel, conversation), { signal });
   return (await res.json()) as ChannelPolicy | null;
 }
 
@@ -545,11 +655,13 @@ export async function savePolicy(
   channel: string,
   conversation: string,
   policy: ChannelPolicy,
+  signal?: AbortSignal,
 ): Promise<void> {
   await request(policyUrl(channel, conversation), {
     method: "PUT",
     headers: { "content-type": "application/json" },
     body: JSON.stringify(policy),
+    signal,
   });
 }
 

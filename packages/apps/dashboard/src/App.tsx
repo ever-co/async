@@ -5,6 +5,7 @@ import {
   For,
   Match,
   onCleanup,
+  onMount,
   Show,
   Switch,
   type Component,
@@ -35,16 +36,18 @@ import Providers from "./views/Providers";
 import Policies from "./views/Policies";
 import Digest from "./views/Digest";
 import Charter from "./views/Charter";
+import Connections, { type ConnectionsProps } from "./views/Connections";
 
 interface NavEntry {
   id: string;
   label: string;
   icon: IconName;
-  component: Component;
+  component: Component<ConnectionsProps>;
 }
 
 const NAV: NavEntry[] = [
   { id: "status", label: "Status", icon: "status", component: Status },
+  { id: "connections", label: "Connections", icon: "connections", component: Connections },
   { id: "providers", label: "AI Providers", icon: "providers", component: Providers },
   { id: "policies", label: "Policies", icon: "policies", component: Policies },
   { id: "digest", label: "Digest", icon: "digest", component: Digest },
@@ -108,7 +111,13 @@ async function boot(): Promise<Boot> {
 }
 
 export default function App() {
-  const [viewId, setViewId] = createSignal(NAV[0].id);
+  const fromHash = () => NAV.find((entry) => `#${entry.id}` === window.location.hash)?.id ?? NAV[0].id;
+  const [viewId, setViewId] = createSignal(fromHash());
+  onMount(() => {
+    const changed = () => setViewId(fromHash());
+    window.addEventListener("hashchange", changed);
+    onCleanup(() => window.removeEventListener("hashchange", changed));
+  });
   const [collapsed, setCollapsed] = createSignal(loadCollapsed());
   const [healthy] = createResource(fetchHealth);
   const [session, { refetch: retryBoot }] = createResource(boot);
@@ -215,7 +224,7 @@ export default function App() {
                 EA
               </span>
               <span class="brand-name">
-                Ever <span>Async</span>
+                ever <span>async</span>
               </span>
             </div>
             <nav aria-label="Views">
@@ -226,7 +235,7 @@ export default function App() {
                     type="button"
                     aria-current={viewId() === entry.id ? "page" : undefined}
                     title={entry.label}
-                    onClick={() => setViewId(entry.id)}
+                    onClick={() => { setViewId(entry.id); window.location.hash = entry.id; }}
                   >
                     <Icon name={entry.icon} />
                     <span>{entry.label}</span>
@@ -268,7 +277,8 @@ export default function App() {
               <Show when={principal()}>
                 {(who) => (
                   <>
-                    <TenantSwitcher principal={who()} onSwitched={onSwitched} />
+                    <TenantSwitcher principal={who()} onSwitched={onSwitched}
+                      canCreate={safe(session)?.auth.supports_tenant_creation} />
                     <span
                       class="pill user"
                       title={`Signed in as ${who().user_id} · role ${highestRole(who().roles)}${
@@ -309,7 +319,8 @@ export default function App() {
                     view and its resources rather than leaving the previous
                     tenant's rows on screen under a new name. */}
                 <Show when={epoch()} keyed>
-                  {(_generation: number) => <Dynamic component={active().component} />}
+                  {(_generation: number) => <Dynamic component={active().component}
+                    principal={principal()} connectionsEnabled={safe(session)?.auth.connections_enabled ?? false} />}
                 </Show>
               </div>
             </main>

@@ -200,8 +200,11 @@ impl DiscordChannel {
                     .await?;
             }
             ChannelAction::Replace { response_url, text } => {
-                self.edit_original(response_url, json!({ "content": content(text) }))
-                    .await?;
+                self.edit_original(
+                    response_url,
+                    json!({ "content": content(text), "components": [] }),
+                )
+                .await?;
             }
         }
         Ok(())

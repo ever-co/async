@@ -6,6 +6,7 @@ import { For, Show } from "solid-js";
 
 const PATHS = {
   status: ["M22 12h-4l-3 9L9 3l-3 9H2"],
+  connections: ["M10 13a5 5 0 0 0 7 0l3-3a5 5 0 0 0-7-7l-2 2", "M14 11a5 5 0 0 0-7 0l-3 3a5 5 0 0 0 7 7l2-2"],
   providers: [
     "M5 7a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2z",
     "M9 9h6v6H9z",

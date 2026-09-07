@@ -27,65 +27,35 @@
 //! global command named `async`. Discord validates the URL by posting a signed
 //! `PING` before it will save it — see [`ChannelPlugin::ingest`] below.
 //!
-//! ## 🛑 Gateway messages are OUT OF SCOPE, and that is a real limitation
+//! ## Managed ordinary-message receiver
 //!
-//! **Discord does not deliver ordinary channel messages by webhook.** The
-//! Interactions endpoint only ever receives things a user aimed at this bot:
-//! slash commands, button presses, modal submits. Everything else — the
-//! ordinary conversation Ever Async exists to watch and classify — arrives
-//! **only over a Gateway WebSocket connection**.
+//! Enabled dashboard connections with Message Content Intent enabled run a
+//! guild-scoped Gateway receiver. Twilight handles heartbeat acknowledgments,
+//! reconnect and session resume; the core renews a database lease every ten
+//! seconds so replicas do not run the same connection concurrently. Connection
+//! disable, credential rotation and lost leases stop the current receiver.
 //!
-//! So on Discord today: `/async` works, buttons work, the bot posts and DMs.
-//! **Message classification and nudging do not run at all**, because no
-//! message ever reaches [`ChannelPlugin::ingest`]. On Slack they do.
+//! Discord's developer portal must enable the privileged Message Content Intent.
+//! Verified applications in 100 or more servers require Discord's approval for
+//! that intent. Save or enable the connection again after changing the portal
+//! setting so verification refreshes its capability. Interactions remain usable
+//! when ordinary-message intake is unavailable. Static TOML installations only
+//! configure interactions; use a dashboard connection for Gateway intake.
 //!
-//! Closing that gap needs a Gateway client, which is a genuinely different
-//! shape of software and is deliberately NOT half-built here:
+//! All replicas coordinate IDENTIFY using the verified application ID, with a
+//! conservative six-second database permit and an in-process queue. Hosts must
+//! have synchronized clocks. The receiver checks Discord's current session-start
+//! budget before every IDENTIFY and reserves five starts for recovery. Bot
+//! removal and fatal token or intent rejection stop intake; bounded retries use
+//! backoff. No credential or raw Gateway frame is included in logs.
 //!
-//! - **The privileged MESSAGE CONTENT intent.** Without it Discord delivers
-//!   message events with `content` blanked out — useless to a classifier. It
-//!   is switched on per-application in the developer portal, and once a bot is
-//!   in **100 or more servers it must be verified and the intent explicitly
-//!   approved by Discord**, with a written justification. A self-hosted
-//!   install under that threshold can just enable it.
-//! - **A persistent, stateful connection.** Identify, heartbeat, resume after
-//!   a disconnect, and shard past 2500 guilds. That fits badly with a
-//!   stateless HTTP ingress path and worse with more than one replica: every
-//!   replica would open its own connection and classify every message N times,
-//!   so it needs a single-holder election or a dedicated gateway process.
-//!
-//! ### The seam
-//!
-//! A Gateway client belongs behind this same plugin id, as a background task
-//! that turns `MESSAGE_CREATE`/`MESSAGE_UPDATE` frames into
-//! [`ever_async_core::InboundEvent`]s and hands them to the pipeline — the
-//! same normalized shape the `events` module already produces for
-//! interactions. Nothing above the plugin boundary changes, and nothing in
-//! this crate needs restructuring to accept it. Egress (the `api` module) is
-//! already complete and would be reused as-is.
-//!
-//! ## Two wiring seams above this plugin
-//!
-//! Both are outside a `ChannelPlugin`'s reach and are listed here so they are
-//! not rediscovered as bugs:
-//!
-//! 1. **PONG content type.** [`ChannelPlugin::ingest`] returns the exact body
-//!    Discord requires, but the server sends an [`IngressOutcome::Challenge`]
-//!    as `text/plain` (right for Slack's echo). Discord's endpoint check reads
-//!    the body; if it ever insists on `application/json`, that is one line in
-//!    `crates/server/src/ingress.rs`, not a change here.
-//! 2. **Interaction acknowledgement.** Discord expects a callback within 3
-//!    seconds of a button press (`POST /interactions/{id}/{token}/callback`),
-//!    and the pipeline instead answers the webhook with a bare 200 and does
-//!    its work asynchronously. Until something sends that callback, a button
-//!    press shows "This interaction failed" in the client and the follow-up
-//!    [`ChannelAction::Replace`] has no acknowledged response to edit. The fix
-//!    is an ack at ingest time (`{"type":6}`, DEFERRED_UPDATE_MESSAGE), which
-//!    needs the interaction *id* that [`IngressOutcome::Interaction`] has
-//!    nowhere to carry.
+//! The pipeline returns JSON PONG, private command responses, and deferred
+//! button acknowledgements. Managed ingress additionally checks the saved
+//! application and guild identity before dispatching any work.
 
 mod api;
 mod events;
+pub mod gateway;
 mod verify;
 
 use std::time::Duration;
@@ -105,6 +75,7 @@ const DEFAULT_API_BASE: &str = "https://discord.com/api/v10";
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Discord implementation of [`ChannelPlugin`].
+#[derive(Clone)]
 pub struct DiscordChannel {
     /// The application's Ed25519 public key, decoded once at startup so a
     /// typo fails the boot instead of every interaction.
@@ -146,22 +117,63 @@ impl DiscordChannel {
                 ))
             }
         };
-        let public_key = verify::parse_public_key(&public_key)?;
         let bot_token = section_secret(section, "bot_token")?;
-        let api_base = section_str(section, "api_base")
-            .unwrap_or_else(|| DEFAULT_API_BASE.to_string())
+        Self::from_credentials(
+            &public_key,
+            &bot_token,
+            section_str(section, "api_base").as_deref(),
+        )
+    }
+
+    /// Build one stored connection without mutating process environment.
+    pub fn from_credentials(
+        public_key: &str,
+        bot_token: &str,
+        api_base: Option<&str>,
+    ) -> Result<Self> {
+        let public_key = verify::parse_public_key(public_key)?;
+        if bot_token.trim().is_empty() {
+            return Err(AsyncError::Config("discord: bot token is required".into()));
+        }
+        let api_base = api_base
+            .unwrap_or(DEFAULT_API_BASE)
             .trim_end_matches('/')
             .to_string();
         let http = reqwest::Client::builder()
             .timeout(HTTP_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| AsyncError::Config(format!("discord: build HTTP client: {e}")))?;
         Ok(Self {
             public_key,
-            bot_token,
+            bot_token: bot_token.to_string(),
             api_base,
             http,
         })
+    }
+
+    /// Verify both the token's application and its access to the chosen guild.
+    pub async fn connection_identity(&self, guild_id: &str) -> Result<serde_json::Value> {
+        if guild_id.is_empty()
+            || guild_id.len() > 30
+            || !guild_id.bytes().all(|c| c.is_ascii_digit())
+        {
+            return Err(AsyncError::Config(
+                "discord: guild_id must be a numeric Discord server ID".into(),
+            ));
+        }
+        let application = self
+            .call(reqwest::Method::GET, "/oauth2/applications/@me", None)
+            .await?;
+        let guild = self
+            .call(reqwest::Method::GET, &format!("/guilds/{guild_id}"), None)
+            .await?;
+        if guild.get("id").and_then(|v| v.as_str()) != Some(guild_id) {
+            return Err(AsyncError::Verification(
+                "discord: returned guild does not match".into(),
+            ));
+        }
+        Ok(application)
     }
 
     /// Signature gate applied to every interaction delivery.

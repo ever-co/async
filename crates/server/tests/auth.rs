@@ -201,6 +201,8 @@ async fn defaults_leave_the_api_wide_open() {
             // Present and empty, never absent: no SSO configured means no
             // buttons, and the sign-in screen is the credential field alone.
             "sso_providers": [],
+            "connections_enabled": false,
+            "supports_tenant_creation": false,
         }),
         "with nothing configured the dashboard must be told not to ask for a login"
     );
@@ -523,6 +525,8 @@ async fn no_login_route_when_the_provider_issues_no_sessions() {
             "supports_login": false,
             "provider": "stub",
             "sso_providers": [],
+            "connections_enabled": false,
+            "supports_tenant_creation": false,
         }),
         "the dashboard must ask for a token, not render a login form"
     );

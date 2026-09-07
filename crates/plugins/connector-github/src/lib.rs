@@ -1013,6 +1013,10 @@ mod tests {
 
     fn query_with(refs: Vec<ExtractedRef>) -> ResolveQuery {
         ResolveQuery {
+            connection_id: None,
+            tenant: "default".into(),
+            channel: "slack".into(),
+            workspace: "T1".into(),
             author: UserRef {
                 id: "U999".into(),
                 display_name: String::new(),

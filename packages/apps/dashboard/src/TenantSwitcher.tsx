@@ -1,7 +1,5 @@
-// Header chrome that exists only for someone who belongs to more than one
-// tenant. Fewer than two memberships — every self-hosted install, and most SaaS
-// users — renders nothing at all: tenancy is invisible at a tenant count of one,
-// and a single-tenant user must never be shown machinery they cannot use.
+// Tenant navigation appears for multiple memberships or when the server offers
+// self-service tenant creation. Each switch adopts the newly issued session.
 //
 // Switching does not tag later requests with a tenant. It asks the server to
 // re-issue the session bound to the new tenant and then replaces the stored
@@ -12,15 +10,18 @@
 import { createEffect, createSignal, For, onCleanup, Show } from "solid-js";
 import { errorText, highestRole, switchTenant, type Membership, type Principal } from "./api";
 import { Icon } from "./icons";
+import CreateTenantDialog from "./CreateTenantDialog";
 import { toast } from "./ui";
 
 export default function TenantSwitcher(props: {
   principal: Principal;
+  canCreate?: boolean;
   /** Handed the re-issued principal; the shell reloads every view from it. */
   onSwitched: (principal: Principal) => void;
 }) {
   const [open, setOpen] = createSignal(false);
   const [busy, setBusy] = createSignal(false);
+  const [creating, setCreating] = createSignal(false);
   let root: HTMLDivElement | undefined;
 
   const memberships = (): Membership[] => props.principal.memberships;
@@ -65,7 +66,7 @@ export default function TenantSwitcher(props: {
   }
 
   return (
-    <Show when={memberships().length >= 2}>
+    <Show when={memberships().length >= 2 || props.canCreate}>
       <div class="tenant" ref={root}>
         <button
           class="btn tenant-current"
@@ -100,7 +101,19 @@ export default function TenantSwitcher(props: {
                 </button>
               )}
             </For>
+            <Show when={props.canCreate}>
+              <button class="menu-item" type="button" role="menuitem" onClick={() => { setOpen(false); setCreating(true); }}>
+                <Icon name="plus" size={14} /> Create tenant
+              </button>
+            </Show>
           </div>
+        </Show>
+        <Show when={creating()}>
+          <CreateTenantDialog onClose={() => setCreating(false)} onCreated={(next) => {
+            setCreating(false);
+            props.onSwitched(next);
+            toast("success", "Tenant created. You are now working in your new tenant.");
+          }} />
         </Show>
       </div>
     </Show>

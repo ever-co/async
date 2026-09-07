@@ -20,21 +20,91 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 use crate::charter::Charter;
+use crate::connections::{
+    connection_key, decode_connection, encode_connection, validate_connection_write,
+};
+use crate::connections::{
+    decode_discord_identify_deadline, discord_identify_permit, DISCORD_IDENTIFY_TENANT,
+};
+use crate::connections::{decode_lease, lease_json, lease_key, validate_lease, ConnectionLease};
 use crate::digest::DigestCounters;
 use crate::error::{AsyncError, Result};
 use crate::event::InboundEvent;
 use crate::policy::ChannelPolicy;
 use crate::tenant::{validate_slug, Membership, Tenant, WorkspaceBinding, DEFAULT_TENANT};
+use crate::{StoredNudgeAction, TenantConnection};
 
 /// Serde default for the tenant of a row written before tenancy existed.
 fn default_tenant() -> String {
     DEFAULT_TENANT.to_string()
 }
 
+/// Internal settings key; callback routes must resolve the tenant first.
+pub fn nudge_action_key(id: &str) -> Result<String> {
+    if !uuid::Uuid::parse_str(id).is_ok_and(|uuid| !uuid.is_nil() && uuid.to_string() == id) {
+        return Err(AsyncError::Storage("invalid nudge action ID".into()));
+    }
+    Ok(format!("nudge-action:{id}"))
+}
+
+fn validate_nudge_action(tenant: &str, action: &StoredNudgeAction) -> Result<()> {
+    nudge_action_key(&action.id)?;
+    nudge_action_key(&action.connection_id)?;
+    if tenant.is_empty()
+        || tenant != action.tenant
+        || action.connection_revision == 0
+        || action.expires_at <= 0
+        || action.rewrite.is_empty()
+        || [
+            &action.tenant,
+            &action.application_id,
+            &action.workspace,
+            &action.conversation,
+            &action.message_id,
+            &action.author_id,
+        ]
+        .iter()
+        .any(|value| value.is_empty() || value.len() > 200)
+    {
+        return Err(AsyncError::Storage("invalid nudge action context".into()));
+    }
+    Ok(())
+}
+
+pub fn encode_nudge_action(tenant: &str, action: &StoredNudgeAction) -> Result<String> {
+    validate_nudge_action(tenant, action)?;
+    let json = serde_json::to_string(action)
+        .map_err(|_| AsyncError::Storage("nudge action encode failed".into()))?;
+    if json.len() > 65_536 {
+        return Err(AsyncError::Storage(
+            "nudge action context is too large".into(),
+        ));
+    }
+    Ok(json)
+}
+
+pub fn decode_nudge_action(tenant: &str, id: &str, json: &str) -> Result<StoredNudgeAction> {
+    nudge_action_key(id)?;
+    if json.len() > 65_536 {
+        return Err(AsyncError::Storage(
+            "nudge action context is too large".into(),
+        ));
+    }
+    let action: StoredNudgeAction = serde_json::from_str(json)
+        .map_err(|_| AsyncError::Storage("nudge action decode failed".into()))?;
+    validate_nudge_action(tenant, &action)?;
+    if action.id != id {
+        return Err(AsyncError::Storage("nudge action ID mismatch".into()));
+    }
+    Ok(action)
+}
+
 /// A nudge waiting out its grace period, persisted so a restart does not
 /// silently drop every pending nudge.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PendingNudge {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_id: Option<String>,
     /// Tenant the nudge belongs to. Defaulted on decode so a row written by a
     /// pre-tenancy build restores into the implicit single tenant.
     #[serde(default = "default_tenant")]
@@ -60,6 +130,7 @@ impl PendingNudge {
     /// Rebuild the minimal event the LLM needs to suggest a rewrite.
     pub fn to_event(&self) -> InboundEvent {
         InboundEvent {
+            connection_id: self.connection_id.clone(),
             tenant: self.tenant.clone(),
             channel: self.channel.clone(),
             workspace: self.workspace.clone(),
@@ -88,6 +159,99 @@ impl PendingNudge {
 /// workspace binding rather than from a request parameter.
 #[async_trait]
 pub trait Storage: Send + Sync {
+    /// Immutable, tenant-scoped context behind an opaque Discord nudge button.
+    async fn save_nudge_action(&self, _tenant: &str, _action: &StoredNudgeAction) -> Result<()> {
+        Err(AsyncError::Storage(
+            "nudge action storage is not supported".into(),
+        ))
+    }
+    async fn get_nudge_action(
+        &self,
+        _tenant: &str,
+        _id: &str,
+    ) -> Result<Option<StoredNudgeAction>> {
+        Err(AsyncError::Storage(
+            "nudge action storage is not supported".into(),
+        ))
+    }
+    /// Internal gateway IDENTIFY pacing, shared by every connection using one
+    /// provider-verified application ID. `now` is trusted Unix seconds. There
+    /// is no release: a failed or abandoned IDENTIFY still consumes its slot.
+    async fn claim_discord_identify(&self, _application_id: &str, _now: i64) -> Result<bool> {
+        Err(AsyncError::Storage(
+            "Discord IDENTIFY permits are not supported".into(),
+        ))
+    }
+    async fn try_acquire_connection_lease(
+        &self,
+        _tenant: &str,
+        _id: &str,
+        _holder: &str,
+        _now: i64,
+        _expires_at: i64,
+    ) -> Result<bool> {
+        Err(AsyncError::Storage(
+            "connection leases are not supported".into(),
+        ))
+    }
+    async fn release_connection_lease(
+        &self,
+        _tenant: &str,
+        _id: &str,
+        _holder: &str,
+    ) -> Result<()> {
+        Err(AsyncError::Storage(
+            "connection leases are not supported".into(),
+        ))
+    }
+    /// Atomically create a tenant and its initial Board membership.
+    async fn create_owned_tenant(&self, _tenant: &Tenant, _user_id: &str) -> Result<Membership> {
+        Err(AsyncError::Storage(
+            "tenant creation is not supported by this storage".into(),
+        ))
+    }
+    async fn list_connections(&self, _tenant: &str) -> Result<Vec<TenantConnection>> {
+        Err(AsyncError::Storage(
+            "connections are not supported by this storage".into(),
+        ))
+    }
+    async fn get_connection(&self, tenant: &str, id: &str) -> Result<Option<TenantConnection>> {
+        Ok(self
+            .list_connections(tenant)
+            .await?
+            .into_iter()
+            .find(|c| c.id == id))
+    }
+    /// Internal runtime startup/ingress lookup. Never exposed by a dashboard route.
+    async fn load_connections(&self) -> Result<Vec<TenantConnection>> {
+        Err(AsyncError::Storage(
+            "connections are not supported by this storage".into(),
+        ))
+    }
+    async fn find_connection(&self, id: &str) -> Result<Option<TenantConnection>> {
+        let mut matches = self
+            .load_connections()
+            .await?
+            .into_iter()
+            .filter(|c| c.id == id);
+        let found = matches.next();
+        if matches.next().is_some() {
+            return Err(AsyncError::Storage("ambiguous connection identity".into()));
+        }
+        Ok(found)
+    }
+    /// CAS and workspace ownership claim are one transaction. `false` means conflict.
+    async fn save_connection(
+        &self,
+        _tenant: &str,
+        _record: &TenantConnection,
+        _expected_revision: Option<u64>,
+        _binding: Option<&WorkspaceBinding>,
+    ) -> Result<bool> {
+        Err(AsyncError::Storage(
+            "connections are not supported by this storage".into(),
+        ))
+    }
     async fn record_event(&self, tenant: &str, event: &InboundEvent) -> Result<()>;
 
     /// Idempotency gate: `true` the first time a message key is seen,
@@ -214,6 +378,10 @@ struct ContextRecord {
 
 #[derive(Default)]
 struct MemoryInner {
+    nudge_actions: HashMap<(String, String), StoredNudgeAction>,
+    discord_identify_deadlines: HashMap<String, i64>,
+    connections: HashMap<(String, String), TenantConnection>,
+    connection_leases: HashMap<(String, String), ConnectionLease>,
     /// Events carry their own tenant, written from the argument rather than
     /// from the event, so the caller's resolved tenant is always authoritative.
     events: Vec<InboundEvent>,
@@ -248,6 +416,146 @@ impl MemoryStorage {
 
 #[async_trait]
 impl Storage for MemoryStorage {
+    async fn save_nudge_action(&self, tenant: &str, action: &StoredNudgeAction) -> Result<()> {
+        encode_nudge_action(tenant, action)?;
+        let mut inner = self.lock()?;
+        let key = (tenant.to_string(), action.id.clone());
+        if inner.nudge_actions.contains_key(&key) {
+            return Err(AsyncError::Storage("nudge action already exists".into()));
+        }
+        inner.nudge_actions.insert(key, action.clone());
+        Ok(())
+    }
+    async fn get_nudge_action(&self, tenant: &str, id: &str) -> Result<Option<StoredNudgeAction>> {
+        nudge_action_key(id)?;
+        Ok(self
+            .lock()?
+            .nudge_actions
+            .get(&(tenant.to_string(), id.to_string()))
+            .cloned())
+    }
+    async fn claim_discord_identify(&self, application_id: &str, now: i64) -> Result<bool> {
+        let (key, next) = discord_identify_permit(application_id, now)?;
+        let mut inner = self.lock()?;
+        if inner
+            .discord_identify_deadlines
+            .get(&key)
+            .is_some_and(|old| *old > now)
+        {
+            return Ok(false);
+        }
+        inner.discord_identify_deadlines.insert(key, next);
+        Ok(true)
+    }
+    async fn try_acquire_connection_lease(
+        &self,
+        tenant: &str,
+        id: &str,
+        holder: &str,
+        now: i64,
+        expires_at: i64,
+    ) -> Result<bool> {
+        validate_lease(holder, now, expires_at)?;
+        let mut inner = self.lock()?;
+        let key = (tenant.to_string(), id.to_string());
+        if !inner.connections.get(&key).is_some_and(|c| c.enabled) {
+            return Ok(false);
+        }
+        if inner
+            .connection_leases
+            .get(&key)
+            .is_some_and(|lease| !lease.permits(holder, now))
+        {
+            return Ok(false);
+        }
+        inner.connection_leases.insert(
+            key,
+            ConnectionLease {
+                holder: holder.to_string(),
+                expires_at,
+            },
+        );
+        Ok(true)
+    }
+    async fn release_connection_lease(&self, tenant: &str, id: &str, holder: &str) -> Result<()> {
+        if let Some(lease) = self
+            .lock()?
+            .connection_leases
+            .get_mut(&(tenant.to_string(), id.to_string()))
+        {
+            if lease.holder == holder {
+                lease.expires_at = 0;
+            }
+        }
+        Ok(())
+    }
+    async fn create_owned_tenant(&self, tenant: &Tenant, user_id: &str) -> Result<Membership> {
+        validate_slug(&tenant.slug)?;
+        let mut inner = self.lock()?;
+        if inner
+            .tenants
+            .values()
+            .any(|t| t.id == tenant.id || t.slug == tenant.slug)
+        {
+            return Err(AsyncError::Storage("tenant already exists".into()));
+        }
+        let membership = Membership {
+            tenant: tenant.id.clone(),
+            tenant_name: tenant.display_name.clone(),
+            roles: vec![crate::Role::Board],
+        };
+        inner.tenants.insert(tenant.id.clone(), tenant.clone());
+        inner
+            .memberships
+            .entry(user_id.to_string())
+            .or_default()
+            .push(membership.clone());
+        Ok(membership)
+    }
+    async fn list_connections(&self, tenant: &str) -> Result<Vec<TenantConnection>> {
+        Ok(self
+            .lock()?
+            .connections
+            .values()
+            .filter(|c| c.tenant == tenant)
+            .cloned()
+            .collect())
+    }
+    async fn load_connections(&self) -> Result<Vec<TenantConnection>> {
+        Ok(self.lock()?.connections.values().cloned().collect())
+    }
+    async fn save_connection(
+        &self,
+        tenant: &str,
+        record: &TenantConnection,
+        expected: Option<u64>,
+        binding: Option<&WorkspaceBinding>,
+    ) -> Result<bool> {
+        validate_connection_write(tenant, record, expected, binding)?;
+        let mut inner = self.lock()?;
+        let key = (tenant.to_string(), record.id.clone());
+        if inner.connections.get(&key).map(|c| c.revision) != expected
+            || inner
+                .connections
+                .values()
+                .any(|c| c.id == record.id && c.tenant != tenant)
+        {
+            return Ok(false);
+        }
+        if let Some(b) = binding {
+            let k = (b.channel.clone(), b.workspace.clone());
+            if inner
+                .bindings
+                .get(&k)
+                .is_some_and(|old| old.tenant != tenant)
+            {
+                return Ok(false);
+            }
+            inner.bindings.insert(k, b.clone());
+        }
+        inner.connections.insert(key, record.clone());
+        Ok(true)
+    }
     async fn record_event(&self, tenant: &str, event: &InboundEvent) -> Result<()> {
         let mut stored = event.clone();
         stored.tenant = tenant.to_string();
@@ -273,7 +581,7 @@ impl Storage for MemoryStorage {
     ) -> Result<bool> {
         Ok(self.lock()?.events.iter().any(|e| {
             e.tenant == tenant
-                && e.channel == channel
+                && e.scope_channel() == channel
                 && e.conversation == conversation
                 && e.author.id == author_id
                 && e.received_at > since
@@ -456,7 +764,17 @@ impl Storage for MemoryStorage {
     }
 
     async fn bind_workspace(&self, binding: &WorkspaceBinding) -> Result<()> {
-        self.lock()?.bindings.insert(
+        let mut inner = self.lock()?;
+        if inner
+            .bindings
+            .get(&(binding.channel.clone(), binding.workspace.clone()))
+            .is_some_and(|old| old.tenant != binding.tenant)
+        {
+            return Err(AsyncError::Storage(
+                "workspace belongs to another tenant".into(),
+            ));
+        }
+        inner.bindings.insert(
             (binding.channel.clone(), binding.workspace.clone()),
             binding.clone(),
         );
@@ -482,6 +800,10 @@ impl Storage for MemoryStorage {
 mod sqlite {
     use super::*;
     use rusqlite::Connection;
+
+    fn connection_storage_error(_: rusqlite::Error) -> AsyncError {
+        AsyncError::Storage("connection storage operation failed".into())
+    }
 
     /// One table that gained a `tenant` column when tenancy arrived.
     ///
@@ -728,6 +1050,291 @@ mod sqlite {
 
     #[async_trait]
     impl Storage for SqliteStorage {
+        async fn save_nudge_action(&self, tenant: &str, action: &StoredNudgeAction) -> Result<()> {
+            let json = encode_nudge_action(tenant, action)?;
+            self.lock()?
+                .execute(
+                    "INSERT INTO settings (tenant,key,json) VALUES (?1,?2,?3)",
+                    rusqlite::params![tenant, nudge_action_key(&action.id)?, json],
+                )
+                .map_err(connection_storage_error)?;
+            Ok(())
+        }
+        async fn get_nudge_action(
+            &self,
+            tenant: &str,
+            id: &str,
+        ) -> Result<Option<StoredNudgeAction>> {
+            use rusqlite::OptionalExtension;
+            let key = nudge_action_key(id)?;
+            let json: Option<String> = self
+                .lock()?
+                .query_row(
+                    "SELECT json FROM settings WHERE tenant=?1 AND key=?2",
+                    rusqlite::params![tenant, key],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(connection_storage_error)?;
+            json.as_deref()
+                .map(|json| decode_nudge_action(tenant, id, json))
+                .transpose()
+        }
+        async fn claim_discord_identify(&self, application_id: &str, now: i64) -> Result<bool> {
+            let (key, next) = discord_identify_permit(application_id, now)?;
+            use rusqlite::OptionalExtension;
+            let mut conn = self.lock()?;
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(connection_storage_error)?;
+            let old: Option<String> = tx
+                .query_row(
+                    "SELECT json FROM settings WHERE tenant=?1 AND key=?2",
+                    rusqlite::params![DISCORD_IDENTIFY_TENANT, key],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(connection_storage_error)?;
+            if old
+                .as_deref()
+                .map(decode_discord_identify_deadline)
+                .transpose()?
+                .is_some_and(|deadline| deadline > now)
+            {
+                return Ok(false);
+            }
+            tx.execute(
+                "INSERT INTO settings (tenant,key,json) VALUES (?1,?2,?3) ON CONFLICT(tenant,key) DO UPDATE SET json=excluded.json",
+                rusqlite::params![DISCORD_IDENTIFY_TENANT,key,next.to_string()],
+            ).map_err(connection_storage_error)?;
+            tx.commit().map_err(connection_storage_error)?;
+            Ok(true)
+        }
+        async fn try_acquire_connection_lease(
+            &self,
+            tenant: &str,
+            id: &str,
+            holder: &str,
+            now: i64,
+            expires_at: i64,
+        ) -> Result<bool> {
+            validate_lease(holder, now, expires_at)?;
+            use rusqlite::OptionalExtension;
+            let mut conn = self.lock()?;
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(connection_storage_error)?;
+            let record: Option<String> = tx
+                .query_row(
+                    "SELECT json FROM settings WHERE tenant=?1 AND key=?2",
+                    rusqlite::params![tenant, connection_key(id)],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(connection_storage_error)?;
+            if !record
+                .map(|j| decode_connection(tenant, &j).map(|c| c.enabled))
+                .transpose()?
+                .unwrap_or(false)
+            {
+                return Ok(false);
+            }
+            let key = lease_key(id);
+            let old: Option<String> = tx
+                .query_row(
+                    "SELECT json FROM settings WHERE tenant=?1 AND key=?2",
+                    rusqlite::params![tenant, key],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(connection_storage_error)?;
+            if old
+                .as_deref()
+                .map(decode_lease)
+                .transpose()?
+                .is_some_and(|lease| !lease.permits(holder, now))
+            {
+                return Ok(false);
+            }
+            tx.execute("INSERT INTO settings (tenant,key,json) VALUES (?1,?2,?3) ON CONFLICT(tenant,key) DO UPDATE SET json=excluded.json",rusqlite::params![tenant,key,lease_json(holder,expires_at)?]).map_err(connection_storage_error)?;
+            tx.commit().map_err(connection_storage_error)?;
+            Ok(true)
+        }
+        async fn release_connection_lease(
+            &self,
+            tenant: &str,
+            id: &str,
+            holder: &str,
+        ) -> Result<()> {
+            use rusqlite::OptionalExtension;
+            let mut conn = self.lock()?;
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(connection_storage_error)?;
+            let key = lease_key(id);
+            let old: Option<String> = tx
+                .query_row(
+                    "SELECT json FROM settings WHERE tenant=?1 AND key=?2",
+                    rusqlite::params![tenant, key],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(connection_storage_error)?;
+            if old
+                .as_deref()
+                .map(decode_lease)
+                .transpose()?
+                .is_some_and(|lease| lease.holder == holder)
+            {
+                tx.execute(
+                    "UPDATE settings SET json=?3 WHERE tenant=?1 AND key=?2",
+                    rusqlite::params![tenant, key, lease_json(holder, 0)?],
+                )
+                .map_err(connection_storage_error)?;
+            }
+            tx.commit().map_err(connection_storage_error)?;
+            Ok(())
+        }
+        async fn create_owned_tenant(&self, tenant: &Tenant, user_id: &str) -> Result<Membership> {
+            validate_slug(&tenant.slug)?;
+            let membership = Membership {
+                tenant: tenant.id.clone(),
+                tenant_name: tenant.display_name.clone(),
+                roles: vec![crate::Role::Board],
+            };
+            let roles = serde_json::to_string(&membership.roles)
+                .map_err(|_| AsyncError::Storage("membership encode failed".into()))?;
+            let mut conn = self.lock()?;
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(connection_storage_error)?;
+            tx.execute(
+                "INSERT INTO tenants (id,slug,display_name,created_at_ms) VALUES (?1,?2,?3,?4)",
+                rusqlite::params![
+                    tenant.id,
+                    tenant.slug,
+                    tenant.display_name,
+                    tenant.created_at.timestamp_millis()
+                ],
+            )
+            .map_err(connection_storage_error)?;
+            tx.execute(
+                "INSERT INTO memberships (user_id,tenant,tenant_name,roles) VALUES (?1,?2,?3,?4)",
+                rusqlite::params![user_id, tenant.id, tenant.display_name, roles],
+            )
+            .map_err(connection_storage_error)?;
+            tx.commit().map_err(connection_storage_error)?;
+            Ok(membership)
+        }
+        async fn get_connection(&self, tenant: &str, id: &str) -> Result<Option<TenantConnection>> {
+            let conn = self.lock()?;
+            use rusqlite::OptionalExtension;
+            let json: Option<String> = conn
+                .query_row(
+                    "SELECT json FROM settings WHERE tenant=?1 AND key=?2",
+                    rusqlite::params![tenant, connection_key(id)],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(connection_storage_error)?;
+            json.map(|j| decode_connection(tenant, &j)).transpose()
+        }
+        async fn list_connections(&self, tenant: &str) -> Result<Vec<TenantConnection>> {
+            let conn = self.lock()?;
+            let mut stmt = conn.prepare("SELECT json FROM settings WHERE tenant=?1 AND key LIKE 'connection:%' ORDER BY key").map_err(connection_storage_error)?;
+            let rows = stmt
+                .query_map([tenant], |row| row.get::<_, String>(0))
+                .map_err(connection_storage_error)?;
+            rows.map(|r| decode_connection(tenant, &r.map_err(connection_storage_error)?))
+                .collect()
+        }
+        async fn load_connections(&self) -> Result<Vec<TenantConnection>> {
+            let conn = self.lock()?;
+            let mut stmt = conn.prepare("SELECT tenant,json FROM settings WHERE key LIKE 'connection:%' ORDER BY tenant,key").map_err(connection_storage_error)?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(connection_storage_error)?;
+            rows.map(|r| {
+                let (tenant, json) = r.map_err(connection_storage_error)?;
+                decode_connection(&tenant, &json)
+            })
+            .collect()
+        }
+        async fn find_connection(&self, id: &str) -> Result<Option<TenantConnection>> {
+            let conn = self.lock()?;
+            let mut stmt = conn
+                .prepare("SELECT tenant,json FROM settings WHERE key=?1 LIMIT 2")
+                .map_err(connection_storage_error)?;
+            let rows = stmt
+                .query_map([connection_key(id)], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .map_err(connection_storage_error)?;
+            let records: Result<Vec<_>> = rows
+                .map(|r| {
+                    let (tenant, json) = r.map_err(connection_storage_error)?;
+                    decode_connection(&tenant, &json)
+                })
+                .collect();
+            let mut records = records?;
+            if records.len() > 1 {
+                return Err(AsyncError::Storage("ambiguous connection identity".into()));
+            }
+            Ok(records.pop())
+        }
+        async fn save_connection(
+            &self,
+            tenant: &str,
+            record: &TenantConnection,
+            expected: Option<u64>,
+            binding: Option<&WorkspaceBinding>,
+        ) -> Result<bool> {
+            validate_connection_write(tenant, record, expected, binding)?;
+            use rusqlite::OptionalExtension;
+            let key = connection_key(&record.id);
+            let json = encode_connection(record)?;
+            let mut conn = self.lock()?;
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(connection_storage_error)?;
+            let old: Option<String> = tx
+                .query_row(
+                    "SELECT json FROM settings WHERE tenant=?1 AND key=?2",
+                    rusqlite::params![tenant, key],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(connection_storage_error)?;
+            if old
+                .as_deref()
+                .map(|j| decode_connection(tenant, j).map(|c| c.revision))
+                .transpose()?
+                != expected
+            {
+                return Ok(false);
+            }
+            let other: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM settings WHERE key=?1 AND tenant<>?2)",
+                    rusqlite::params![key, tenant],
+                    |row| row.get(0),
+                )
+                .map_err(connection_storage_error)?;
+            if other {
+                return Ok(false);
+            }
+            if let Some(b) = binding {
+                let count = tx.execute("INSERT INTO workspace_bindings (channel,workspace,tenant,label,installed_at_ms) VALUES (?1,?2,?3,?4,?5) ON CONFLICT(channel,workspace) DO UPDATE SET label=excluded.label,installed_at_ms=excluded.installed_at_ms WHERE workspace_bindings.tenant=excluded.tenant",rusqlite::params![b.channel,b.workspace,b.tenant,b.label,b.installed_at.timestamp_millis()]).map_err(connection_storage_error)?;
+                if count != 1 {
+                    return Ok(false);
+                }
+            }
+            tx.execute("INSERT INTO settings (tenant,key,json) VALUES (?1,?2,?3) ON CONFLICT(tenant,key) DO UPDATE SET json=excluded.json",rusqlite::params![tenant,key,json]).map_err(connection_storage_error)?;
+            tx.commit().map_err(connection_storage_error)?;
+            Ok(true)
+        }
         async fn record_event(&self, tenant: &str, event: &InboundEvent) -> Result<()> {
             self.lock()?
                 .execute(
@@ -737,7 +1344,7 @@ mod sqlite {
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                     rusqlite::params![
                         tenant,
-                        event.channel,
+                        event.scope_channel(),
                         event.conversation,
                         event.message_id,
                         event.thread_root,
@@ -1096,15 +1703,16 @@ mod sqlite {
         }
 
         async fn bind_workspace(&self, binding: &WorkspaceBinding) -> Result<()> {
-            self.lock()?
+            let count = self
+                .lock()?
                 .execute(
                     "INSERT INTO workspace_bindings
                      (channel, workspace, tenant, label, installed_at_ms)
                      VALUES (?1, ?2, ?3, ?4, ?5)
                      ON CONFLICT (channel, workspace) DO UPDATE SET
-                        tenant = excluded.tenant,
                         label = excluded.label,
-                        installed_at_ms = excluded.installed_at_ms",
+                        installed_at_ms = excluded.installed_at_ms
+                     WHERE workspace_bindings.tenant = excluded.tenant",
                     rusqlite::params![
                         binding.channel,
                         binding.workspace,
@@ -1114,6 +1722,11 @@ mod sqlite {
                     ],
                 )
                 .map_err(|e| AsyncError::Storage(e.to_string()))?;
+            if count != 1 {
+                return Err(AsyncError::Storage(
+                    "workspace belongs to another tenant".into(),
+                ));
+            }
             Ok(())
         }
 
@@ -1173,6 +1786,7 @@ mod tests {
 
     fn nudge(tenant: &str, key: &str) -> PendingNudge {
         PendingNudge {
+            connection_id: None,
             tenant: tenant.into(),
             message_key: key.into(),
             channel: "slack".into(),
