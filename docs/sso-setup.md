@@ -6,6 +6,10 @@ description: Create the Slack, Discord, GitHub, Google and Ever Gauzy OAuth apps
 
 # Setting up SSO
 
+For a first deployment, start with
+[Register apps and enable signup](./community-setup.md). It walks through one
+recommended sign-in provider, then tenant-owned chat apps and Gauzy pairings.
+
 This is the page to have open while you create the OAuth applications. Every URI,
 scope and key below is read out of the code that will consume it
 (`crates/plugins/auth-oauth`, `crates/server/src/oauth.rs`), not from a provider's
@@ -309,12 +313,13 @@ The field is called **Authorization callback URL**:
 https://app-async.ever.co/api/v1/auth/oauth/github/callback
 ```
 
-:::warning One callback URL per OAuth App — so local dev needs a second app
-GitHub's OAuth Apps hold **exactly one** Authorization callback URL. You cannot
-add `http://localhost:8100/…` alongside the production one. Create a second,
-separate OAuth App for development (call it *Ever Async (dev)*), give it
-`http://localhost:8100/api/v1/auth/oauth/github/callback`, and use its Client ID
-and secret in your local `everasync.toml`.
+:::tip Keep environment credentials separate
+[GitHub's current registration guide](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/creating-an-oauth-app)
+supports up to ten callback URLs. Separate OAuth applications for dev, stage,
+and production still allow independent credential rotation and revocation.
+For a local application, register
+`http://localhost:8100/api/v1/auth/oauth/github/callback` and use that
+application's Client ID and secret in the local server configuration.
 :::
 
 ### 3. The scopes the code requests
@@ -325,7 +330,8 @@ and secret in your local `everasync.toml`.
 read:user user:email
 ```
 
-`read:user` for `GET /api/user`; `user:email` for `GET /api/user/emails`, which
+`read:user` for `GET https://api.github.com/user`; `user:email` for
+`GET https://api.github.com/user/emails`, which
 is the *only* place a verified address can be read. There is no scope picker on
 an OAuth App — GitHub takes them from the authorize URL and shows them on the
 consent screen.
@@ -348,7 +354,7 @@ export EVERASYNC_GITHUB_CLIENT_SECRET="…"
 ### 5. Traps
 
 **GitHub is the one provider where the profile's `email` is not the identity.**
-`GET /api/user` returns a *public profile* address, which may be a
+`GET https://api.github.com/user` returns a *public profile* address, which may be a
 `…@users.noreply.github.com` alias, may be `null`, and carries no verification
 flag at all. So the crate makes a second call to `/user/emails` and takes the one
 entry that is **both `primary` and `verified`** — strictly both:
@@ -366,8 +372,10 @@ primary address. There is nothing to change on your side.
 **The `user:email` scope is not optional cosmetics.** Drop it and `/user/emails`
 answers 403, the second call fails, and *every* GitHub login is refused.
 
-**No PKCE.** `supports_pkce()` is `false` — GitHub's OAuth Apps do not implement
-it, and some authorization servers reject parameters they do not know.
+**Current PKCE default.** Async's GitHub `supports_pkce()` is `false`.
+The implemented default uses a confidential client secret and single-use state;
+this describes the current Async configuration, not a claim about all GitHub
+OAuth capabilities.
 
 **GitHub reports a bad code with HTTP 200**, as `{"error": "bad_verification_code"}`.
 Authorization codes are single-use and short-lived; a refreshed callback URL is

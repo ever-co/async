@@ -8,6 +8,10 @@ description: Sign in, select your tenant, and connect Slack, Discord, and Ever G
 
 ## Use the hosted dashboard
 
+Running a new deployment or seeing no sign-in provider? Start with
+[Register apps and enable signup](./community-setup.md). The current hosted
+rollout still needs provider registration and a real first signup.
+
 1. Open the [Ever Async dashboard](https://app-async.ever.co) and sign in with an
    available provider. The first sign-in creates your initial tenant. Use the
    tenant menu to switch teams or **Create tenant** for a separate team.
