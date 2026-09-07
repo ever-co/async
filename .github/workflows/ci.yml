@@ -15,6 +15,18 @@ jobs:
     # The arc-runner-toolchain image ships clang/lld + libssl-dev/pkg-config for Rust
     # builds; rustup itself is installed by dtolnay/rust-toolchain when absent.
     runs-on: ${{ vars.RUNNER_LINUX_X64_8 || 'ubuntu-latest' }}
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: everasync
+          POSTGRES_PASSWORD: test-only-password
+          POSTGRES_DB: everasync_test
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U everasync -d everasync_test"
+          --health-interval 5s --health-timeout 5s --health-retries 12
     steps:
       - uses: actions/checkout@v4
 
@@ -35,6 +47,13 @@ jobs:
 
       - name: Test
         run: cargo test --workspace --all-features
+
+      - name: PostgreSQL storage contracts and concurrency
+        env:
+          EVERASYNC_TEST_PG_URL: postgresql://everasync:test-only-password@127.0.0.1:${{ job.services.postgres.ports[5432] }}/everasync_test
+        run: |
+          cargo test -p ever-async-storage-postgres --test connections --test live_postgres -- --ignored
+          cargo test -p ever-async-storage-orm --test connections --test live_postgres --test postgres_parity -- --ignored
 
   web:
     # _4 tier is enough for a dashboard typecheck + build.
