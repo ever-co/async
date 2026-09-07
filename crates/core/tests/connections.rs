@@ -36,3 +36,14 @@ async fn sqlite_connection_revision_cas() {
     let storage = Arc::new(SqliteStorage::open(":memory:").unwrap());
     support::shared_cas(storage.clone(), storage).await;
 }
+
+#[tokio::test]
+async fn memory_discord_identify_permit() {
+    let s = Arc::new(MemoryStorage::new());
+    support::identify_permits(s.clone(), s).await;
+}
+#[tokio::test]
+async fn sqlite_discord_identify_permit() {
+    let s = Arc::new(SqliteStorage::open(":memory:").unwrap());
+    support::identify_permits(s.clone(), s).await;
+}

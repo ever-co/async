@@ -91,6 +91,9 @@ mod map;
 pub mod migration;
 
 use chrono::{DateTime, Utc};
+use ever_async_core::connections::{
+    decode_discord_identify_deadline, discord_identify_permit, DISCORD_IDENTIFY_TENANT,
+};
 use ever_async_core::connections::{decode_lease, lease_json, lease_key, validate_lease};
 use ever_async_core::{
     async_trait, section_int, section_secret_opt, section_str, AsyncError, ChannelPolicy, Charter,
@@ -107,7 +110,7 @@ use sea_orm::sea_query::{Alias, Expr, Func, OnConflict};
 use sea_orm::{
     ColumnTrait, Condition, ConnectOptions, ConnectionTrait, Database, DatabaseConnection,
     DbBackend, DbErr, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set,
-    TransactionTrait,
+    TransactionSession, TransactionTrait,
 };
 use std::time::Duration;
 
@@ -120,6 +123,76 @@ use crate::entity::{
     tenants, workspace_bindings,
 };
 use crate::migration::{Migrator, MigratorTrait};
+
+fn connection_setting_insert(
+    tenant: &str,
+    key: String,
+    json: String,
+) -> sea_orm::Insert<settings::ActiveModel> {
+    settings::Entity::insert(settings::ActiveModel {
+        tenant: Set(tenant.to_string()),
+        key: Set(key),
+        json: Set(json),
+    })
+}
+
+fn connection_insert_result(inserted: std::result::Result<u64, DbErr>) -> Result<u64> {
+    match inserted {
+        Ok(affected) => Ok(affected),
+        Err(error)
+            if matches!(
+                error.sql_err(),
+                Some(sea_orm::SqlErr::UniqueConstraintViolation(_))
+            ) =>
+        {
+            Ok(0)
+        }
+        Err(error) => Err(connection_storage_error(error)),
+    }
+}
+
+fn workspace_claim_insert(
+    binding: &WorkspaceBinding,
+) -> sea_orm::Insert<workspace_bindings::ActiveModel> {
+    workspace_bindings::Entity::insert(workspace_bindings::ActiveModel {
+        channel: Set(binding.channel.clone()),
+        workspace: Set(binding.workspace.clone()),
+        tenant: Set(binding.tenant.clone()),
+        label: Set(binding.label.clone()),
+        installed_at_ms: Set(binding.installed_at.timestamp_millis()),
+    })
+}
+
+async fn claim_workspace<C: ConnectionTrait + TransactionTrait>(
+    db: &C,
+    binding: &WorkspaceBinding,
+) -> Result<bool> {
+    // On PostgreSQL a uniqueness error aborts its transaction. Roll back just
+    // this insert before checking the existing owner; the connection CAS stays
+    // in the outer transaction and rolls back too if the workspace is foreign.
+    let savepoint = db.begin().await.map_err(connection_storage_error)?;
+    let inserted = workspace_claim_insert(binding)
+        .exec_without_returning(&savepoint)
+        .await;
+    if inserted.is_ok() {
+        savepoint.commit().await.map_err(connection_storage_error)?;
+    } else {
+        savepoint
+            .rollback()
+            .await
+            .map_err(connection_storage_error)?;
+    }
+    connection_insert_result(inserted)?;
+    let owner = workspace_bindings::Entity::find_by_id((
+        binding.channel.clone(),
+        binding.workspace.clone(),
+    ))
+    .lock_exclusive()
+    .one(db)
+    .await
+    .map_err(connection_storage_error)?;
+    Ok(owner.is_some_and(|owner| owner.tenant == binding.tenant))
+}
 
 /// `settings.key` under which the per-tenant charter is stored.
 const CHARTER_KEY: &str = "charter";
@@ -458,6 +531,38 @@ fn password_of(url: &str) -> Option<String> {
 
 #[async_trait]
 impl Storage for OrmStorage {
+    async fn claim_discord_identify(&self, application_id: &str, now: i64) -> Result<bool> {
+        let (key, next) = discord_identify_permit(application_id, now)?;
+        let old = settings::Entity::find_by_id((DISCORD_IDENTIFY_TENANT.to_string(), key.clone()))
+            .one(&self.db)
+            .await
+            .map_err(connection_storage_error)?;
+        let json = next.to_string();
+        // CAS is the atomic decision, including when a hand-written adapter is
+        // accessing the same database. No long-lived transaction is needed.
+        let affected = if let Some(old) = old {
+            if decode_discord_identify_deadline(&old.json)? > now {
+                return Ok(false);
+            }
+            settings::Entity::update_many()
+                .col_expr(settings::Column::Json, Expr::value(json))
+                .filter(settings::Column::Tenant.eq(DISCORD_IDENTIFY_TENANT))
+                .filter(settings::Column::Key.eq(&key))
+                .filter(settings::Column::Json.eq(old.json))
+                .exec(&self.db)
+                .await
+                .map_err(connection_storage_error)?
+                .rows_affected
+        } else {
+            let inserted = connection_setting_insert(DISCORD_IDENTIFY_TENANT, key, json)
+                .exec_without_returning(&self.db)
+                .await;
+            // Plain INSERT avoids MySQL's no-op UPDATE affected-row semantics:
+            // only a real insertion wins, and a unique conflict is a denial.
+            connection_insert_result(inserted)?
+        };
+        Ok(affected == 1)
+    }
     async fn try_acquire_connection_lease(
         &self,
         tenant: &str,
@@ -505,19 +610,11 @@ impl Storage for OrmStorage {
                 .map_err(connection_storage_error)?
                 .rows_affected
         } else {
-            settings::Entity::insert(settings::ActiveModel {
-                tenant: Set(tenant.to_string()),
-                key: Set(key),
-                json: Set(json),
-            })
-            .on_conflict(
-                OnConflict::columns([settings::Column::Tenant, settings::Column::Key])
-                    .do_nothing()
-                    .to_owned(),
-            )
-            .exec_without_returning(&tx)
-            .await
-            .map_err(connection_storage_error)?
+            connection_insert_result(
+                connection_setting_insert(tenant, key, json)
+                    .exec_without_returning(&tx)
+                    .await,
+            )?
         };
         if affected != 1 {
             return Ok(false);
@@ -663,48 +760,17 @@ impl Storage for OrmStorage {
                 .map_err(connection_storage_error)?
                 .rows_affected
         } else {
-            settings::Entity::insert(settings::ActiveModel {
-                tenant: Set(tenant.to_string()),
-                key: Set(key),
-                json: Set(json),
-            })
-            .on_conflict(
-                OnConflict::columns([settings::Column::Tenant, settings::Column::Key])
-                    .do_nothing()
-                    .to_owned(),
-            )
-            .exec_without_returning(&tx)
-            .await
-            .map_err(connection_storage_error)?
+            connection_insert_result(
+                connection_setting_insert(tenant, key, json)
+                    .exec_without_returning(&tx)
+                    .await,
+            )?
         };
         if affected != 1 {
             return Ok(false);
         }
         if let Some(b) = binding {
-            workspace_bindings::Entity::insert(workspace_bindings::ActiveModel {
-                channel: Set(b.channel.clone()),
-                workspace: Set(b.workspace.clone()),
-                tenant: Set(b.tenant.clone()),
-                label: Set(b.label.clone()),
-                installed_at_ms: Set(b.installed_at.timestamp_millis()),
-            })
-            .on_conflict(
-                OnConflict::columns([
-                    workspace_bindings::Column::Channel,
-                    workspace_bindings::Column::Workspace,
-                ])
-                .do_nothing()
-                .to_owned(),
-            )
-            .exec_without_returning(&tx)
-            .await
-            .map_err(connection_storage_error)?;
-            let owner =
-                workspace_bindings::Entity::find_by_id((b.channel.clone(), b.workspace.clone()))
-                    .one(&tx)
-                    .await
-                    .map_err(connection_storage_error)?;
-            if owner.is_none_or(|old| old.tenant != tenant) {
+            if !claim_workspace(&tx, b).await? {
                 return Ok(false);
             }
         }
@@ -1106,29 +1172,7 @@ impl Storage for OrmStorage {
     }
 
     async fn bind_workspace(&self, binding: &WorkspaceBinding) -> Result<()> {
-        workspace_bindings::Entity::insert(workspace_bindings::ActiveModel {
-            channel: Set(binding.channel.clone()),
-            workspace: Set(binding.workspace.clone()),
-            tenant: Set(binding.tenant.clone()),
-            label: Set(binding.label.clone()),
-            installed_at_ms: Set(binding.installed_at.timestamp_millis()),
-        })
-        .on_conflict(
-            OnConflict::columns([
-                workspace_bindings::Column::Channel,
-                workspace_bindings::Column::Workspace,
-            ])
-            .do_nothing()
-            .to_owned(),
-        )
-        .exec_without_returning(&self.db)
-        .await
-        .map_err(db_error("bind workspace"))?;
-        if self
-            .workspace_binding(&binding.channel, &binding.workspace)
-            .await?
-            .is_none_or(|old| old.tenant != binding.tenant)
-        {
+        if !claim_workspace(&self.db, binding).await? {
             return Err(AsyncError::Storage(
                 "workspace belongs to another tenant".into(),
             ));
@@ -1169,6 +1213,34 @@ impl Storage for OrmStorage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sea_orm::QueryTrait;
+
+    #[test]
+    fn connection_claim_inserts_are_portable_mysql_sql() {
+        let setting =
+            connection_setting_insert("tenant", "key".into(), "{}".into()).build(DbBackend::MySql);
+        assert_eq!(
+            setting.sql,
+            "INSERT INTO `settings` (`tenant`, `key`, `json`) VALUES (?, ?, ?)"
+        );
+        let binding = WorkspaceBinding {
+            channel: "discord".into(),
+            workspace: "123".into(),
+            tenant: "tenant".into(),
+            label: "Guild".into(),
+            installed_at: Utc::now(),
+        };
+        let workspace = workspace_claim_insert(&binding).build(DbBackend::MySql);
+        assert_eq!(workspace.sql, "INSERT INTO `workspace_bindings` (`channel`, `workspace`, `tenant`, `label`, `installed_at_ms`) VALUES (?, ?, ?, ?, ?)");
+    }
+
+    #[test]
+    fn connection_insert_errors_are_not_treated_as_success() {
+        assert_eq!(connection_insert_result(Ok(1)).unwrap(), 1);
+        assert!(
+            connection_insert_result(Err(DbErr::Custom("database unavailable".into()))).is_err()
+        );
+    }
 
     #[test]
     fn the_scheme_picks_the_backend() {

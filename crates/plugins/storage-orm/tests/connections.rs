@@ -53,3 +53,23 @@ async fn postgres_adapters_share_revision_and_lease_cas() {
     );
     support::shared_cas(orm, hand).await;
 }
+
+#[tokio::test]
+async fn orm_sqlite_discord_identify_permit() {
+    let s = Arc::new(OrmStorage::connect("sqlite::memory:").await.unwrap());
+    support::identify_permits(s.clone(), s).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable EVERASYNC_TEST_PG_URL database"]
+async fn postgres_adapters_share_discord_identify_permit() {
+    let url = std::env::var("EVERASYNC_TEST_PG_URL")
+        .expect("set EVERASYNC_TEST_PG_URL to a disposable test database");
+    let orm = Arc::new(OrmStorage::connect(&url).await.unwrap());
+    let hand = Arc::new(
+        ever_async_storage_postgres::PostgresStorage::connect(&url)
+            .await
+            .unwrap(),
+    );
+    support::identify_permits(orm, hand).await;
+}

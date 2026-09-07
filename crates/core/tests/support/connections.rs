@@ -104,7 +104,7 @@ pub async fn contract(storage: Arc<dyn Storage>) {
         ..record.clone()
     };
     assert!(storage
-        .save_connection(&tenant, &next, Some(1), None)
+        .save_connection(&tenant, &next, Some(1), Some(&binding))
         .await
         .unwrap());
     let stale_binding = WorkspaceBinding {
@@ -357,4 +357,51 @@ pub async fn shared_cas(first: Arc<dyn Storage>, second: Arc<dyn Storage>) {
         }
     }
     assert_eq!(winners, 1, "all adapters must share one renewable lease");
+}
+
+pub async fn identify_permits(first: Arc<dyn Storage>, second: Arc<dyn Storage>) {
+    let id = (uuid::Uuid::new_v4().as_u128() as u64).to_string();
+    assert!(first.claim_discord_identify(&id, 100).await.unwrap());
+    assert!(!second.claim_discord_identify(&id, 100).await.unwrap());
+    assert!(!second.claim_discord_identify(&id, 105).await.unwrap());
+    assert!(second.claim_discord_identify(&id, 106).await.unwrap());
+    assert!(
+        !first.claim_discord_identify(&id, 104).await.unwrap(),
+        "backward clock must not reset pacing"
+    );
+    assert!(first.claim_discord_identify(&id, 112).await.unwrap());
+    let other = (uuid::Uuid::new_v4().as_u128() as u64).to_string();
+    assert!(
+        second.claim_discord_identify(&other, 100).await.unwrap(),
+        "independent bot applications must not throttle each other"
+    );
+    for invalid in ["", "0", "01", "-1", "1.0", "one", "18446744073709551616"] {
+        assert!(first.claim_discord_identify(invalid, 100).await.is_err());
+    }
+    assert!(first.claim_discord_identify(&id, -1).await.is_err());
+    assert!(first.claim_discord_identify(&id, i64::MAX).await.is_err());
+    let fresh = (uuid::Uuid::new_v4().as_u128() as u64).to_string();
+    for application_id in [id, fresh] {
+        let barrier = Arc::new(tokio::sync::Barrier::new(16));
+        let mut jobs = Vec::new();
+        for i in 0..16 {
+            let storage = if i % 2 == 0 {
+                first.clone()
+            } else {
+                second.clone()
+            };
+            let (barrier, id) = (barrier.clone(), application_id.clone());
+            jobs.push(tokio::spawn(async move {
+                barrier.wait().await;
+                storage.claim_discord_identify(&id, 200).await.unwrap()
+            }));
+        }
+        let mut winners = 0;
+        for job in jobs {
+            if job.await.unwrap() {
+                winners += 1;
+            }
+        }
+        assert_eq!(winners,1,"replicas must share one application-wide IDENTIFY permit for both absent and expired records");
+    }
 }

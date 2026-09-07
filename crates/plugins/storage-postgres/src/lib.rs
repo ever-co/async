@@ -87,6 +87,9 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use deadpool_postgres::{Manager, ManagerConfig, Object, Pool, RecyclingMethod};
+use ever_async_core::connections::{
+    decode_discord_identify_deadline, discord_identify_permit, DISCORD_IDENTIFY_TENANT,
+};
 use ever_async_core::connections::{decode_lease, lease_json, lease_key, validate_lease};
 use ever_async_core::{
     async_trait, section_int, section_secret, AsyncError, ChannelPolicy, Charter, DigestCounters,
@@ -309,6 +312,36 @@ impl PostgresStorage {
 
 #[async_trait]
 impl Storage for PostgresStorage {
+    async fn claim_discord_identify(&self, application_id: &str, now: i64) -> Result<bool> {
+        let (key, next) = discord_identify_permit(application_id, now)?;
+        let client = self.client().await?;
+        let old = client
+            .query_opt(sql::SELECT_SETTING, &[&DISCORD_IDENTIFY_TENANT, &key])
+            .await
+            .map_err(connection_storage_error)?;
+        let json = next.to_string();
+        // Compare-and-set also coordinates with ORM instances using this DB.
+        // A denied or raced claim never rewrites the deadline.
+        let affected = if let Some(row) = old {
+            let previous: String = row.get(0);
+            if decode_discord_identify_deadline(&previous)? > now {
+                return Ok(false);
+            }
+            client
+                .execute(
+                    "UPDATE settings SET json=$3 WHERE tenant=$1 AND key=$2 AND json=$4",
+                    &[&DISCORD_IDENTIFY_TENANT, &key, &json, &previous],
+                )
+                .await
+                .map_err(connection_storage_error)?
+        } else {
+            client.execute(
+                "INSERT INTO settings (tenant,key,json) VALUES ($1,$2,$3) ON CONFLICT (tenant,key) DO NOTHING",
+                &[&DISCORD_IDENTIFY_TENANT, &key, &json],
+            ).await.map_err(connection_storage_error)?
+        };
+        Ok(affected == 1)
+    }
     async fn try_acquire_connection_lease(
         &self,
         tenant: &str,

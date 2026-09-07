@@ -23,6 +23,9 @@ use crate::charter::Charter;
 use crate::connections::{
     connection_key, decode_connection, encode_connection, validate_connection_write,
 };
+use crate::connections::{
+    decode_discord_identify_deadline, discord_identify_permit, DISCORD_IDENTIFY_TENANT,
+};
 use crate::connections::{decode_lease, lease_json, lease_key, validate_lease, ConnectionLease};
 use crate::digest::DigestCounters;
 use crate::error::{AsyncError, Result};
@@ -96,6 +99,14 @@ impl PendingNudge {
 /// workspace binding rather than from a request parameter.
 #[async_trait]
 pub trait Storage: Send + Sync {
+    /// Internal gateway IDENTIFY pacing, shared by every connection using one
+    /// provider-verified application ID. `now` is trusted Unix seconds. There
+    /// is no release: a failed or abandoned IDENTIFY still consumes its slot.
+    async fn claim_discord_identify(&self, _application_id: &str, _now: i64) -> Result<bool> {
+        Err(AsyncError::Storage(
+            "Discord IDENTIFY permits are not supported".into(),
+        ))
+    }
     async fn try_acquire_connection_lease(
         &self,
         _tenant: &str,
@@ -292,6 +303,7 @@ struct ContextRecord {
 
 #[derive(Default)]
 struct MemoryInner {
+    discord_identify_deadlines: HashMap<String, i64>,
     connections: HashMap<(String, String), TenantConnection>,
     connection_leases: HashMap<(String, String), ConnectionLease>,
     /// Events carry their own tenant, written from the argument rather than
@@ -328,6 +340,19 @@ impl MemoryStorage {
 
 #[async_trait]
 impl Storage for MemoryStorage {
+    async fn claim_discord_identify(&self, application_id: &str, now: i64) -> Result<bool> {
+        let (key, next) = discord_identify_permit(application_id, now)?;
+        let mut inner = self.lock()?;
+        if inner
+            .discord_identify_deadlines
+            .get(&key)
+            .is_some_and(|old| *old > now)
+        {
+            return Ok(false);
+        }
+        inner.discord_identify_deadlines.insert(key, next);
+        Ok(true)
+    }
     async fn try_acquire_connection_lease(
         &self,
         tenant: &str,
@@ -931,6 +956,36 @@ mod sqlite {
 
     #[async_trait]
     impl Storage for SqliteStorage {
+        async fn claim_discord_identify(&self, application_id: &str, now: i64) -> Result<bool> {
+            let (key, next) = discord_identify_permit(application_id, now)?;
+            use rusqlite::OptionalExtension;
+            let mut conn = self.lock()?;
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(connection_storage_error)?;
+            let old: Option<String> = tx
+                .query_row(
+                    "SELECT json FROM settings WHERE tenant=?1 AND key=?2",
+                    rusqlite::params![DISCORD_IDENTIFY_TENANT, key],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(connection_storage_error)?;
+            if old
+                .as_deref()
+                .map(decode_discord_identify_deadline)
+                .transpose()?
+                .is_some_and(|deadline| deadline > now)
+            {
+                return Ok(false);
+            }
+            tx.execute(
+                "INSERT INTO settings (tenant,key,json) VALUES (?1,?2,?3) ON CONFLICT(tenant,key) DO UPDATE SET json=excluded.json",
+                rusqlite::params![DISCORD_IDENTIFY_TENANT,key,next.to_string()],
+            ).map_err(connection_storage_error)?;
+            tx.commit().map_err(connection_storage_error)?;
+            Ok(true)
+        }
         async fn try_acquire_connection_lease(
             &self,
             tenant: &str,

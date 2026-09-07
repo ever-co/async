@@ -175,6 +175,33 @@ fn crypto_error() -> AsyncError {
 pub fn connection_key(id: &str) -> String {
     format!("connection:{id}")
 }
+
+/// Internal, secret-free runtime state; this is not a customer tenant or a
+/// connection record, and no management route accepts this namespace.
+pub const DISCORD_IDENTIFY_TENANT: &str = "__everasync_runtime__";
+
+/// One shared key per provider-verified bot application, across all tenants.
+/// Six integer seconds leave at least five elapsed seconds between permits.
+pub fn discord_identify_permit(application_id: &str, now: i64) -> Result<(String, i64)> {
+    let id = application_id.parse::<u64>().ok();
+    if !id.is_some_and(|id| id != 0 && id.to_string() == application_id) || now < 0 {
+        return Err(AsyncError::Storage(
+            "invalid Discord IDENTIFY permit".into(),
+        ));
+    }
+    let next = now
+        .checked_add(6)
+        .ok_or_else(|| AsyncError::Storage("invalid Discord IDENTIFY permit".into()))?;
+    Ok((format!("discord-identify:{application_id}"), next))
+}
+
+pub fn decode_discord_identify_deadline(json: &str) -> Result<i64> {
+    serde_json::from_str::<i64>(json)
+        .ok()
+        .filter(|deadline| *deadline >= 6)
+        .ok_or_else(|| AsyncError::Storage("invalid stored Discord IDENTIFY permit".into()))
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ConnectionLease {
     pub holder: String,
@@ -252,6 +279,23 @@ pub fn validate_connection_write(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn invalid_identify_deadlines_fail_closed() {
+        for invalid in [
+            "",
+            "null",
+            "{}",
+            "\"100\"",
+            "-1",
+            "0",
+            "5",
+            "1.5",
+            "9223372036854775808",
+        ] {
+            assert!(decode_discord_identify_deadline(invalid).is_err());
+        }
+        assert_eq!(decode_discord_identify_deadline("106").unwrap(), 106);
+    }
     fn record(cipher: &ConnectionCipher) -> TenantConnection {
         let secrets =
             ConnectionSecrets::new(BTreeMap::from([("token".into(), "never-log-me".into())]));

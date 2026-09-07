@@ -442,16 +442,25 @@ async fn workspace_bindings_round_trip() {
         .unwrap()
         .is_none());
 
-    // Re-installing moves the workspace rather than failing.
+    // A second tenant cannot take over the first tenant's workspace.
     let moved = WorkspaceBinding {
         tenant: "t-globex".into(),
         label: "Globex".into(),
-        ..binding
+        ..binding.clone()
     };
-    s.bind_workspace(&moved).await.unwrap();
+    assert!(s.bind_workspace(&moved).await.is_err());
     assert_eq!(
         s.workspace_binding("slack", "T1").await.unwrap(),
-        Some(moved)
+        Some(binding.clone())
+    );
+    let refreshed = WorkspaceBinding {
+        label: "Acme renamed".into(),
+        ..binding
+    };
+    s.bind_workspace(&refreshed).await.unwrap();
+    assert_eq!(
+        s.workspace_binding("slack", "T1").await.unwrap(),
+        Some(refreshed)
     );
 }
 
