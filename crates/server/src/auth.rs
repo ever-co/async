@@ -140,6 +140,16 @@ pub(crate) async fn authenticate(
             next.run(request).await
         }
         Err(err) => {
+            if let Some(metrics) = metrics_provider(&state, &request, &credential) {
+                if metrics.authenticate(&credential).await.is_ok() {
+                    request.extensions_mut().insert(Principal::in_tenant(
+                        "metrics",
+                        "",
+                        vec![Role::Viewer],
+                    ));
+                    return next.run(request).await;
+                }
+            }
             // The real reason lives here and ONLY here. `AsyncError::Unauthorized`
             // keeps its detail out of `Display` for exactly this reason, so read
             // it out explicitly rather than letting it reach a response body.
@@ -151,6 +161,28 @@ pub(crate) async fn authenticate(
             unauthorized()
         }
     }
+}
+
+/// This additional verifier is reachable only on the exact read-only scrape
+/// route. Its configured roles, workspaces and default tenant are discarded:
+/// a machine scrape cannot acquire a tenant membership or mint a session.
+fn metrics_provider(
+    state: &AppState,
+    request: &Request,
+    credential: &Credential,
+) -> Option<Arc<dyn AuthProvider>> {
+    let path = request
+        .extensions()
+        .get::<OriginalUri>()
+        .map(|uri| uri.path())
+        .unwrap_or_else(|| request.uri().path());
+    if path != "/metrics"
+        || !matches!(*request.method(), Method::GET | Method::HEAD)
+        || !matches!(credential, Credential::Bearer(_))
+    {
+        return None;
+    }
+    state.pipeline.registry().metrics_auth()
 }
 
 /// The provider that must vet this request, or `None` when the deployment runs

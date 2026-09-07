@@ -1338,6 +1338,7 @@ dependencies = [
  "bytes",
  "ed25519-dalek",
  "ever-async-auth-oauth",
+ "ever-async-auth-token",
  "ever-async-channel-discord",
  "ever-async-channel-slack",
  "ever-async-connector-github",

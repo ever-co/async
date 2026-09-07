@@ -30,6 +30,7 @@ urlencoding = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+ever-async-auth-token = { workspace = true }
 # `ServiceExt::oneshot` for in-process router tests; the `util` feature is
 # already unified into the build by axum's own tower dependency.
 tower = { workspace = true }

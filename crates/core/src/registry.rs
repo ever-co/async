@@ -19,6 +19,9 @@ pub struct PluginRegistry {
     notifiers: DashMap<String, Arc<dyn NotifyProvider>>,
     /// At most one. `None` means the server runs in `local_trusted` mode.
     auth: RwLock<Option<Arc<dyn AuthProvider>>>,
+    /// An explicit, separate credential verifier for the HTTP metrics route.
+    /// Never part of the primary auth provider or tenant API authentication.
+    metrics_auth: RwLock<Option<Arc<dyn AuthProvider>>>,
 }
 
 impl PluginRegistry {
@@ -60,6 +63,20 @@ impl PluginRegistry {
 
     pub fn auth(&self) -> Option<Arc<dyn AuthProvider>> {
         self.auth.read().expect("auth lock poisoned").clone()
+    }
+
+    pub fn set_metrics_auth(&self, provider: Arc<dyn AuthProvider>) {
+        *self
+            .metrics_auth
+            .write()
+            .expect("metrics auth lock poisoned") = Some(provider);
+    }
+
+    pub fn metrics_auth(&self) -> Option<Arc<dyn AuthProvider>> {
+        self.metrics_auth
+            .read()
+            .expect("metrics auth lock poisoned")
+            .clone()
     }
 
     pub fn notifiers(&self) -> Vec<Arc<dyn NotifyProvider>> {

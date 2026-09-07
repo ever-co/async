@@ -239,6 +239,11 @@ pub struct AuthConfig {
     /// `mode = "authenticated"`.
     #[serde(default)]
     pub provider: Option<String>,
+    /// Optional environment variable holding `id:role:secret` static tokens
+    /// for Bearer GET/HEAD `/metrics` only. Requires authenticated mode and
+    /// never grants tenant API access. Roles in this list do not expand access.
+    #[serde(default)]
+    pub metrics_tokens_env: Option<String>,
     /// `[auth.providers.<id>]` sections.
     #[serde(default)]
     pub providers: HashMap<String, PluginSection>,
