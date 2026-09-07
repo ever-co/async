@@ -17,6 +17,16 @@ const RENEW: Duration = Duration::from_secs(10);
 const TTL_SECS: i64 = 30;
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
 
+fn gateway_scope(record: &TenantConnection) -> Option<(String, String)> {
+    let app = record
+        .settings
+        .get("application_id")?
+        .as_str()
+        .filter(|id| !id.is_empty())?;
+    let workspace = record.workspace.as_deref().filter(|id| !id.is_empty())?;
+    Some((app.to_owned(), workspace.to_owned()))
+}
+
 struct Worker {
     revision: u64,
     handle: JoinHandle<()>,
@@ -58,6 +68,18 @@ impl ConnectionRuntime {
                             continue;
                         }
                     };
+                // A duplicated saved app/guild also makes its shared callback
+                // ambiguous. Withhold all of those receivers, rather than send
+                // duplicate nudges under separate connection message keys.
+                let mut scopes = HashMap::new();
+                for record in records
+                    .iter()
+                    .filter(|r| r.enabled && r.provider == "discord")
+                {
+                    if let Some(scope) = gateway_scope(record) {
+                        *scopes.entry(scope).or_insert(0usize) += 1;
+                    }
+                }
                 let eligible: HashMap<_, _> = records
                     .into_iter()
                     .filter(|r| {
@@ -67,6 +89,7 @@ impl ConnectionRuntime {
                                 .get("gateway_message_content_enabled")
                                 .and_then(|v| v.as_bool())
                                 == Some(true)
+                            && gateway_scope(r).is_some_and(|scope| scopes.get(&scope) == Some(&1))
                     })
                     .map(|r| (r.id.clone(), r))
                     .collect();
@@ -280,7 +303,7 @@ mod tests {
             provider: "discord".into(),
             label: "test".into(),
             enabled: true,
-            settings: serde_json::json!({"gateway_message_content_enabled":true}),
+            settings: serde_json::json!({"gateway_message_content_enabled":true,"application_id":"456"}),
             workspace: Some("123".into()),
             revision: 1,
             encrypted_secrets: cipher
@@ -408,6 +431,48 @@ mod tests {
         assert_eq!(source.active.load(Ordering::SeqCst), 1);
         two.abort();
         let _ = two.await;
+        assert_eq!(source.active.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn supervisor_withholds_duplicate_application_guild_until_one_is_disabled() {
+        let (runtime, source, record) = fixture().await;
+        let mut duplicate = record.clone();
+        duplicate.id = uuid::Uuid::new_v4().to_string();
+        duplicate = save(&runtime, duplicate, None, "duplicate").await;
+        let pipeline = Pipeline::with_connections(
+            Arc::new(PluginRegistry::new()),
+            runtime.storage.clone(),
+            ChannelPolicy::default(),
+            Charter::default(),
+            Some(runtime.clone()),
+        );
+        let supervisor = runtime.start_sources(Arc::downgrade(&pipeline)).unwrap();
+        settle().await;
+        assert_eq!(
+            source.active.load(Ordering::SeqCst),
+            0,
+            "ambiguous saved installations cannot run duplicate receivers"
+        );
+        duplicate.settings["gateway_message_content_enabled"] = serde_json::json!(false);
+        duplicate.revision += 1;
+        duplicate = save(&runtime, duplicate, Some(1), "duplicate").await;
+        tokio::time::advance(RENEW).await;
+        settle().await;
+        assert_eq!(
+            source.active.load(Ordering::SeqCst),
+            0,
+            "an enabled interaction-only duplicate remains ambiguous"
+        );
+        duplicate.enabled = false;
+        duplicate.revision += 1;
+        save(&runtime, duplicate, Some(2), "duplicate").await;
+        tokio::time::advance(RENEW).await;
+        settle().await;
+        assert_eq!(source.active.load(Ordering::SeqCst), 1);
+        supervisor.abort();
+        let _ = supervisor.await;
+        settle().await;
         assert_eq!(source.active.load(Ordering::SeqCst), 0);
     }
 }

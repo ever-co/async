@@ -104,8 +104,18 @@ impl ConnectionFactory for TenantConnectionFactory {
                         return Err(config("Slack token belongs to a different workspace"));
                     }
                 }
+                let mut canonical = json!({"bot_user_id": user, "expected_workspace": workspace});
+                // auth.test does not promise app_id. Bind it when the provider
+                // returns one; never accept a dashboard-supplied app identity.
+                if let Some(application) = identity
+                    .get("app_id")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                {
+                    canonical["application_id"] = json!(application);
+                }
                 Ok(VerifiedConnection {
-                    settings: json!({"bot_user_id": user, "expected_workspace": workspace}),
+                    settings: canonical,
                     workspace: Some(workspace.into()),
                 })
             }

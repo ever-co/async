@@ -42,6 +42,28 @@ Connections form takes effect on subsequent requests without restarting Async.
 Disabling a connection also prevents pending reminders from using it after a
 restart. Provider login through SSO does not install a bot.
 
+Ordinary Discord messages use a Gateway receiver for each enabled managed
+connection. Enable **Message Content Intent** in Discord's developer portal,
+then save or enable the connection again to refresh its verified capability.
+Verified applications in 100 or more servers need Discord's approval for that
+privileged intent. The bot needs access to the intended channels and permission
+to send messages and replies; private nudges also require the recipient to
+allow bot DMs. The Interactions callback handles commands and buttons separately.
+
+A Discord application has one Interactions callback URL. Any saved connection
+for that application can provide the URL; verified requests route to the
+currently enabled connection for their server. Disabling the callback's own
+connection does not stop other enabled servers using that same application.
+Private nudge buttons retain their original author, server and message for
+24 hours across restarts, and a retry cannot post the rewrite twice. Rotation
+or disabling the original connection invalidates its saved buttons.
+
+A shared Slack application can likewise use one callback base for its installed
+workspaces. Async verifies both the callback connection's signature and the
+current target installation's signature, then uses the saved workspace binding
+to select the tenant. Multiple matching installations for one workspace are
+rejected; keep one enabled connection per application and workspace.
+
 For API clients, omitted `source_connection_ids` means all verified chat
 connections in the same Async tenant; an empty array means none; an explicit
 list permits only those same-tenant connection IDs. Every query uses an

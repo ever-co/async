@@ -45,6 +45,8 @@ use crate::runtime::ConnectionRuntime;
 use crate::scheduler::NudgeScheduler;
 use crate::storage::{PendingNudge, Storage};
 use crate::tenant::DEFAULT_TENANT;
+mod discord;
+mod slack;
 
 /// What the HTTP layer should answer an ingress request with.
 #[derive(Debug, Clone)]
@@ -378,7 +380,7 @@ impl Pipeline {
     }
 
     /// Opaque installation route. Signature verification precedes identity checks;
-    /// payload fields never select an installation, tenant or credential.
+    /// only signed provider/workspace fields can route a shared application callback.
     pub async fn handle_connection_ingress(
         self: Arc<Self>,
         id: &str,
@@ -389,23 +391,24 @@ impl Pipeline {
             .as_ref()
             .ok_or_else(|| AsyncError::NotFound("connections".into()))?;
         let source = runtime.ingress_channel(id).await?;
-        let raw = req.body.clone();
-        let mut outcome = source.plugin.ingest(req).await?;
-        if source.record.provider == "discord" {
-            let body: serde_json::Value = serde_json::from_slice(&raw)
-                .map_err(|_| AsyncError::Verification("invalid Discord payload".into()))?;
-            let expected = source
-                .record
-                .settings
-                .get("application_id")
-                .and_then(|v| v.as_str());
-            if expected.is_none() || body.get("application_id").and_then(|v| v.as_str()) != expected
-            {
-                return Err(AsyncError::Verification(
-                    "Discord application mismatch".into(),
-                ));
-            }
+        let supported = match source.record.provider.as_str() {
+            "slack" => matches!(req.path.as_str(), "/events" | "/commands" | "/interactions"),
+            "discord" => matches!(req.path.as_str(), "" | "/" | "/interactions"),
+            _ => false,
+        };
+        if !supported {
+            return Err(AsyncError::Verification(
+                "unsupported connection callback path".into(),
+            ));
         }
+        let outcome = source.plugin.ingest(req.clone()).await?;
+        let (source, mut outcome) = if source.record.provider == "discord" {
+            self.route_discord_callback(source, req, outcome).await?
+        } else if source.record.provider == "slack" {
+            self.route_slack_callback(source, req, outcome).await?
+        } else {
+            (source, outcome)
+        };
         validate_outcome_scope(
             &outcome,
             &source.record.provider,
@@ -414,7 +417,7 @@ impl Pipeline {
         if !source.record.enabled && !matches!(outcome, IngressOutcome::Challenge(_)) {
             return Err(AsyncError::Verification("connection is disabled".into()));
         }
-        stamp_connection(&mut outcome, Some(id));
+        stamp_connection(&mut outcome, Some(&source.record.id));
         self.dispatch_ingress(outcome, source.record.provider == "discord")
             .await
     }
@@ -774,7 +777,10 @@ impl Pipeline {
                     conversation: pending.conversation.clone(),
                     user: pending.author_id.clone(),
                     text,
-                    buttons: nudge_buttons(&pending.message_id, rw),
+                    buttons: match this.managed_nudge_buttons(&pending,rw).await {
+                        Ok(buttons)=>buttons,
+                        Err(error)=> {warn!(error=%error,"could not persist nudge action");return;}
+                    },
                 },
                 None => ChannelAction::Ephemeral {
                     conversation: pending.conversation.clone(),
@@ -869,8 +875,34 @@ impl Pipeline {
             "interaction received"
         );
 
+        let stored = if interaction.channel == "discord" && interaction.connection_id.is_some() {
+            let connection = self
+                .connections
+                .as_ref()
+                .ok_or_else(|| AsyncError::Verification("managed connections unavailable".into()))?
+                .channel(interaction.connection_id.as_deref().unwrap())
+                .await?
+                .record;
+            let stored = self.discord_action(&connection, &interaction).await?;
+            if !self
+                .storage
+                .claim_event(&tenant, &format!("nudge-action:{}", stored.id))
+                .await?
+            {
+                return Ok(());
+            }
+            Some(stored)
+        } else {
+            None
+        };
         let reply = if interaction.action_id == ACTION_POST_REWRITE {
-            match RewritePayload::decode(&interaction.value) {
+            let payload = stored
+                .map(|action| RewritePayload {
+                    thread_root: action.message_id,
+                    rewrite: action.rewrite,
+                })
+                .or_else(|| RewritePayload::decode(&interaction.value));
+            match payload {
                 Some(payload) => {
                     self.act(
                         &tenant,

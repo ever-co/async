@@ -28,6 +28,24 @@ struct Connector {
     id: String,
     resolved: Arc<Mutex<Vec<(String, ResolveQuery)>>>,
 }
+struct Rewriter;
+#[async_trait]
+impl LlmProvider for Rewriter {
+    fn info(&self) -> PluginInfo {
+        PluginInfo::new("rewrite", "Rewrite fixture", "test", PluginKind::Llm)
+    }
+    async fn classify(&self, event: &InboundEvent, _: &Charter) -> Result<Classification> {
+        Ok(heuristic_classify(event).classification)
+    }
+    async fn suggest_rewrite(
+        &self,
+        _: &InboundEvent,
+        _: &[ContextItem],
+        _: &Charter,
+    ) -> Result<String> {
+        Ok("Please review https://example.com/task and leave feedback by Friday. ".repeat(8))
+    }
+}
 #[async_trait]
 impl ConnectorPlugin for Connector {
     fn info(&self) -> PluginInfo {
@@ -105,6 +123,9 @@ async fn egress(
     ));
     Json(json!({"ok":true}))
 }
+async fn open_dm() -> Json<Value> {
+    Json(json!({"id":"DM"}))
+}
 impl Harness {
     async fn new() -> Self {
         let calls = Calls::default();
@@ -112,6 +133,8 @@ impl Harness {
             .route("/chat.postEphemeral", post(egress))
             .route("/chat.postMessage", post(egress))
             .route("/channels/C1/messages", post(egress))
+            .route("/channels/DM/messages", post(egress))
+            .route("/users/@me/channels", post(open_dm))
             .with_state(calls.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -145,8 +168,10 @@ impl Harness {
         }
     }
     fn pipeline(store: Arc<dyn Storage>, runtime: Arc<ConnectionRuntime>) -> Arc<Pipeline> {
+        let registry = Arc::new(PluginRegistry::new());
+        registry.set_llm(Arc::new(Rewriter));
         Pipeline::with_connections(
-            Arc::new(PluginRegistry::new()),
+            registry,
             store,
             ChannelPolicy {
                 nudge_delay_secs: 1,
@@ -237,6 +262,32 @@ impl Harness {
         })
         .await
         .unwrap();
+    }
+    async fn action(&self, tenant: &str, connection_id: &str) -> StoredNudgeAction {
+        let connection = self
+            .store
+            .get_connection(tenant, connection_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let action = StoredNudgeAction {
+            id: uuid::Uuid::new_v4().to_string(),
+            tenant: tenant.into(),
+            connection_id: connection_id.into(),
+            connection_revision: connection.revision,
+            application_id: connection.settings["application_id"]
+                .as_str()
+                .unwrap()
+                .into(),
+            workspace: connection.workspace.unwrap(),
+            conversation: "C1".into(),
+            message_id: "root".into(),
+            author_id: "U1".into(),
+            rewrite: "Here are the details".into(),
+            expires_at: chrono::Utc::now().timestamp() + 3600,
+        };
+        self.store.save_nudge_action(tenant, &action).await.unwrap();
+        action
     }
 }
 fn slack_request(id: &str, path: &str, body: &str, secret: &str) -> Request<Body> {
@@ -454,11 +505,8 @@ async fn discord_signed_ping_and_commands_require_verified_application_and_guild
         .await
         .unwrap()
         .is_none());
-    let payload = RewritePayload {
-        thread_root: "root".into(),
-        rewrite: "Here are the details".into(),
-    }
-    .encode();
+    let stored = h.action("beta", &id).await;
+    let payload = format!("{id}:{}", stored.id);
     let button = json!({"type":3,"application_id":"456","guild_id":"123","channel_id":"C1","member":{"user":{"id":"U1"}},"data":{"custom_id":format!("post_rewrite:{payload}")}});
     let response = h
         .router
@@ -534,4 +582,370 @@ async fn connector_selection_is_current_and_scoped_to_tenant_and_source_connecti
     query.tenant = "alpha".into();
     h.enable("alpha", &all, false).await;
     assert_eq!(h.runtime.connectors(&query).await.unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn one_discord_callback_routes_signed_guilds_with_disabled_base_and_rejects_collisions() {
+    let h = Harness::new().await;
+    let key = SigningKey::from_bytes(&[7; 32]);
+    let settings = |guild: &str| json!({"application_id":"456","guild_id":guild,"public_key":hex::encode(key.verifying_key().to_bytes())});
+    let base = h
+        .add("alpha", "discord", Some("123"), settings("123"), false)
+        .await;
+    let target = h
+        .add("beta", "discord", Some("789"), settings("789"), true)
+        .await;
+    let command = json!({"type":2,"application_id":"456","guild_id":"789","channel_id":"C1","member":{"user":{"id":"U1"}},"data":{"name":"async","options":[{"name":"off","type":1}]}});
+    let call = |body: Value| h.router.clone().oneshot(discord_request(&base, &key, body));
+    assert_eq!(
+        call(command.clone()).await.unwrap().status(),
+        StatusCode::OK
+    );
+    assert!(
+        !h.store
+            .get_policy("beta", &target, "C1")
+            .await
+            .unwrap()
+            .unwrap()
+            .enabled
+    );
+    assert!(h
+        .store
+        .get_policy("alpha", &base, "C1")
+        .await
+        .unwrap()
+        .is_none());
+    let mut other_app = command.clone();
+    other_app["application_id"] = json!("999");
+    assert_eq!(
+        call(other_app).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        h.router
+            .clone()
+            .oneshot(discord_request(
+                &base,
+                &SigningKey::from_bytes(&[8; 32]),
+                command.clone()
+            ))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    h.enable("beta", &target, false).await;
+    assert_eq!(
+        call(command.clone()).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    h.enable("beta", &target, true).await;
+    h.add("beta", "discord", Some("789"), settings("789"), true)
+        .await;
+    assert_eq!(
+        call(command).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED,
+        "ambiguous same-app guild ownership must not choose arbitrary credentials"
+    );
+}
+
+fn dm_button(action: &StoredNudgeAction, user: &str) -> Value {
+    json!({"type":3,"application_id":action.application_id,"channel_id":"DM","user":{"id":user},"data":{"custom_id":format!("post_rewrite:{}:{}",action.connection_id,action.id)}})
+}
+
+#[tokio::test]
+async fn shared_slack_callback_routes_only_current_signature_and_workspace_with_disabled_anchor() {
+    let h = Harness::new().await;
+    let base = h
+        .add(
+            "alpha",
+            "slack",
+            Some("T1"),
+            json!({"application_id":"A1"}),
+            false,
+        )
+        .await;
+    let target = h
+        .add(
+            "beta",
+            "slack",
+            Some("T2"),
+            json!({"application_id":"A1"}),
+            true,
+        )
+        .await;
+    async fn shared_secret(h: &Harness, id: &str, secret: &str) {
+        let mut record = h.store.get_connection("beta", id).await.unwrap().unwrap();
+        let old = record.revision;
+        record.revision += 1;
+        let secrets = ConnectionSecrets::new(BTreeMap::from([
+            ("signing_secret".into(), secret.into()),
+            ("bot_token".into(), format!("bot-{id}")),
+        ]));
+        record.encrypted_secrets = h.cipher.encrypt("beta", id, "slack", &secrets).unwrap();
+        assert!(h
+            .store
+            .save_connection("beta", &record, Some(old), None)
+            .await
+            .unwrap());
+    }
+    let body=json!({"type":"event_callback","api_app_id":"A1","team_id":"T2","event":{"type":"message","channel":"C1","user":"U1","ts":"1","text":"Hi team, can I get some help please?"}}).to_string();
+    let call = |body: &str, secret: &str| {
+        h.router
+            .clone()
+            .oneshot(slack_request(&base, "/events", body, secret))
+    };
+    assert_eq!(
+        call(&body, &format!("sign-{base}")).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED,
+        "anchor signature alone cannot choose another app's workspace credentials"
+    );
+    shared_secret(&h, &target, &format!("sign-{base}")).await;
+    assert_eq!(
+        call(&body, &format!("sign-{base}")).await.unwrap().status(),
+        StatusCode::OK
+    );
+    h.wait_calls(1).await;
+    assert_eq!(h.calls.lock().unwrap()[0].0, format!("Bearer bot-{target}"));
+    assert_eq!(h.pipeline.digest("alpha", 1).await.unwrap().events_seen, 0);
+    assert_eq!(h.pipeline.digest("beta", 1).await.unwrap().events_seen, 1);
+    let command = "team_id=T2&channel_id=C1&user_id=U1&text=off&api_app_id=A1";
+    assert_eq!(
+        h.router
+            .clone()
+            .oneshot(slack_request(
+                &base,
+                "/commands",
+                command,
+                &format!("sign-{base}")
+            ))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert!(
+        !h.store
+            .get_policy("beta", &target, "C1")
+            .await
+            .unwrap()
+            .unwrap()
+            .enabled
+    );
+    let payload = RewritePayload {
+        thread_root: "1".into(),
+        rewrite: "Here are the required details".into(),
+    }
+    .encode();
+    let block=json!({"type":"block_actions","api_app_id":"A1","team":{"id":"T2"},"channel":{"id":"C1"},"user":{"id":"U1"},"actions":[{"action_id":"post_rewrite","value":payload}]}).to_string();
+    let form = format!("payload={}", urlencoding::encode(&block));
+    assert_eq!(
+        h.router
+            .clone()
+            .oneshot(slack_request(
+                &base,
+                "/interactions",
+                &form,
+                &format!("sign-{base}")
+            ))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    h.wait_calls(2).await;
+    assert_eq!(h.calls.lock().unwrap()[1].0, format!("Bearer bot-{target}"));
+    let wrong_app = body.replace("A1", "OTHER");
+    assert_eq!(
+        call(&wrong_app, &format!("sign-{base}"))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        call(&body, "wrong").await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    h.enable("beta", &target, false).await;
+    assert_eq!(
+        call(&body, &format!("sign-{base}")).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    h.enable("beta", &target, true).await;
+    let duplicate = h
+        .add(
+            "beta",
+            "slack",
+            Some("T2"),
+            json!({"application_id":"A1"}),
+            true,
+        )
+        .await;
+    shared_secret(&h, &duplicate, &format!("sign-{base}")).await;
+    assert_eq!(
+        call(&body, &format!("sign-{base}")).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED,
+        "ambiguous matching installations must fail closed"
+    );
+}
+
+#[tokio::test]
+async fn private_discord_nudge_survives_restart_and_posts_once_to_original_guild_for_its_author() {
+    let h = Harness::new().await;
+    let key = SigningKey::from_bytes(&[7; 32]);
+    let settings = |guild: &str| json!({"application_id":"456","guild_id":guild,"public_key":hex::encode(key.verifying_key().to_bytes())});
+    let base = h
+        .add("alpha", "discord", Some("123"), settings("123"), false)
+        .await;
+    let target = h
+        .add("beta", "discord", Some("789"), settings("789"), true)
+        .await;
+    let event = InboundEvent {
+        connection_id: Some(target.clone()),
+        tenant: "forged".into(),
+        channel: "discord".into(),
+        workspace: "789".into(),
+        conversation: "C1".into(),
+        message_id: "root".into(),
+        thread_root: None,
+        author: UserRef {
+            id: "U1".into(),
+            display_name: "Author".into(),
+            is_bot: false,
+        },
+        text: "Hi team, can I get some help please?".into(),
+        links: vec![],
+        mentions: vec![],
+        is_edit: false,
+        received_at: chrono::Utc::now(),
+    };
+    h.pipeline.clone().process_event(event).await.unwrap();
+    h.wait_calls(1).await;
+    let sent = h.calls.lock().unwrap()[0].clone();
+    assert_eq!(sent.0, format!("Bot bot-{target}"));
+    let custom = sent.1["components"][0]["components"][0]["custom_id"]
+        .as_str()
+        .unwrap();
+    assert!(
+        custom.len() < 100,
+        "long rewrites must keep an actionable Discord button"
+    );
+    let action_id = custom.rsplit(':').next().unwrap();
+    let action = h
+        .store
+        .get_nudge_action("beta", action_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(action.rewrite.len() > 400);
+    let restarted = Harness::pipeline(h.store.clone(), h.runtime.clone());
+    let router =
+        ever_async_server::router(restarted, DigestConfig::default(), AuthConfig::default());
+    assert_eq!(
+        router
+            .clone()
+            .oneshot(discord_request(&base, &key, dm_button(&action, "attacker")))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let valid = dm_button(&action, "U1");
+    assert_eq!(
+        router
+            .clone()
+            .oneshot(discord_request(&base, &key, valid.clone()))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    h.wait_calls(2).await;
+    let posted = h.calls.lock().unwrap()[1].clone();
+    assert_eq!(posted.0, format!("Bot bot-{target}"));
+    assert_eq!(posted.1["message_reference"]["message_id"], "root");
+    assert!(posted.1["content"]
+        .as_str()
+        .unwrap()
+        .starts_with("<@U1> adds context:"));
+    assert_eq!(
+        router
+            .oneshot(discord_request(&base, &key, valid))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        h.calls.lock().unwrap().len(),
+        2,
+        "a retried callback must not repost the rewrite"
+    );
+}
+
+#[tokio::test]
+async fn private_discord_actions_reject_expiry_cross_tenant_substitution_disable_and_rotation() {
+    let h = Harness::new().await;
+    let key = SigningKey::from_bytes(&[7; 32]);
+    let settings = |guild: &str| json!({"application_id":"456","guild_id":guild,"public_key":hex::encode(key.verifying_key().to_bytes())});
+    let base = h
+        .add("alpha", "discord", Some("123"), settings("123"), false)
+        .await;
+    let target = h
+        .add("beta", "discord", Some("789"), settings("789"), true)
+        .await;
+    let action = h.action("beta", &target).await;
+    let call = |body: Value| h.router.clone().oneshot(discord_request(&base, &key, body));
+    let mut substituted = action.clone();
+    substituted.connection_id = base.clone();
+    assert_eq!(
+        call(dm_button(&substituted, "U1")).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let mut expired = action.clone();
+    expired.id = uuid::Uuid::new_v4().to_string();
+    expired.expires_at = chrono::Utc::now().timestamp() - 1;
+    h.store.save_nudge_action("beta", &expired).await.unwrap();
+    assert_eq!(
+        call(dm_button(&expired, "U1")).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    h.enable("beta", &target, false).await;
+    assert_eq!(
+        call(dm_button(&action, "U1")).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    h.enable("beta", &target, true).await;
+    assert_eq!(
+        call(dm_button(&action, "U1")).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED,
+        "previous revision must not authorize a new credential snapshot"
+    );
+    let rotated_action = h.action("beta", &target).await;
+    let mut record = h
+        .store
+        .get_connection("beta", &target)
+        .await
+        .unwrap()
+        .unwrap();
+    let revision = record.revision;
+    record.revision += 1;
+    record.settings["public_key"] = json!(hex::encode(
+        SigningKey::from_bytes(&[8; 32]).verifying_key().to_bytes()
+    ));
+    assert!(h
+        .store
+        .save_connection("beta", &record, Some(revision), None)
+        .await
+        .unwrap());
+    assert_eq!(
+        call(dm_button(&rotated_action, "U1"))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert!(h.calls.lock().unwrap().is_empty());
 }
