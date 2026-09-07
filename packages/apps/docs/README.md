@@ -50,6 +50,20 @@ The hyphen forms exist because Cloudflare Universal SSL and the zone's ACM packs
 cover `ever.co` and `*.ever.co` only — a third-level host such as
 `api.async.ever.co` has no certificate today and fails TLS.
 
+`EVER_ASYNC_DEPLOY_ENV` selects `dev`, `stage`, or `prod` (the default).
+The Docker build accepts the same argument, and CI selects it from the release
+branch. Dev uses `docs-async-dev.ever.co`, `async-dev.ever.co`,
+`app-async-dev.ever.co`, and `api-async-dev.ever.co`; stage uses `-stage` instead
+of `-dev`. Production keeps the addresses in the table above.
+
+Navigation links in Markdown use the selected environment during the build.
+Literal production configuration examples inside code remain unchanged, as do
+public Ever-family links. For a local stage build:
+
+```bash
+EVER_ASYNC_DEPLOY_ENV=stage pnpm --filter @ever-async/docs build
+```
+
 ## Theming
 
 - [`src/css/custom.css`](./src/css/custom.css) — the Ever Works docs stylesheet

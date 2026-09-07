@@ -28,6 +28,10 @@ FROM base AS builder
 WORKDIR /app
 
 ENV NODE_ENV=production
+ARG EVER_ASYNC_BASE_DOMAIN="ever.co"
+ARG EVER_ASYNC_DEPLOY_ENV="prod"
+ENV EVER_ASYNC_BASE_DOMAIN=$EVER_ASYNC_BASE_DOMAIN
+ENV EVER_ASYNC_DEPLOY_ENV=$EVER_ASYNC_DEPLOY_ENV
 
 # Dependencies first (lockfile + package.jsons only — better layer cache).
 # --prod=false: NODE_ENV=production would otherwise skip devDependencies, but

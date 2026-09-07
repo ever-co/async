@@ -1,5 +1,6 @@
 import type { Config } from '@docusaurus/types';
 import { themes as prismThemes } from 'prism-react-renderer';
+import { environmentLinks, resolveHosts } from './hosts';
 
 /* ============================================================================
  * Hosts — ONE place, on purpose.
@@ -17,16 +18,7 @@ import { themes as prismThemes } from 'prism-react-renderer';
  * ========================================================================== */
 const BASE_DOMAIN = process.env.EVER_ASYNC_BASE_DOMAIN || 'ever.co';
 
-const HOSTS = {
-	/** Marketing website — repo `ever-co/ever-async-website`. */
-	website: `async.${BASE_DOMAIN}`,
-	/** Dashboard (app) — same Rust binary as the API. */
-	app: `app-async.${BASE_DOMAIN}`,
-	/** API + webhook ingress — same Rust binary as the app. */
-	api: `api-async.${BASE_DOMAIN}`,
-	/** This site. */
-	docs: `docs-async.${BASE_DOMAIN}`
-} as const;
+const HOSTS = resolveHosts(BASE_DOMAIN, process.env.EVER_ASYNC_DEPLOY_ENV || 'prod');
 
 const GITHUB_REPO = 'https://github.com/ever-co/ever-async';
 
@@ -109,7 +101,9 @@ const config: Config = {
 					path: `${ROOT_DOCS_DIR}/`,
 					routeBasePath: '/',
 					editUrl: `${GITHUB_REPO}/tree/develop/`,
-					showLastUpdateTime: true
+					showLastUpdateTime: true,
+					// Explicit options invalidate the Markdown cache when the environment changes.
+					remarkPlugins: [[environmentLinks, HOSTS]]
 				},
 				theme: {
 					customCss: './src/css/custom.css'
