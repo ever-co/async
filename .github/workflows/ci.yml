@@ -80,9 +80,9 @@ jobs:
           verdaccio-registry: ${{ vars.VERDACCIO_REGISTRY }}
           expect-vip: ${{ vars.RUNNER_LINUX_X64_4 != '' }}
 
-      # Switch to --frozen-lockfile once pnpm-lock.yaml stabilizes.
+      # Validate the exact graph used by both production image builders.
       - name: Install
-        run: pnpm install --no-frozen-lockfile
+        run: pnpm install --frozen-lockfile
 
       - name: Typecheck
         run: pnpm --filter @ever-async/dashboard typecheck
