@@ -21,9 +21,17 @@ reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }
+tokio = { workspace = true }
+url = { workspace = true }
+# 0.16 declares MSRV 1.79; 0.17 raises it beyond this workspace's declared MSRV.
+# Heartbeat, ACK timeout, reconnect/resume and identify pacing belong to the
+# maintained Gateway implementation. Use the same rustls backend as HTTP.
+twilight-gateway = { version = "=0.16.0", default-features = false, features = ["rustls-ring", "rustls-webpki-roots"] }
+futures = { workspace = true }
 
 [dev-dependencies]
 # `#[tokio::test]` for the async ingest path. The signature tests build their
 # own key pair from a fixed seed (`ed25519_dalek::SigningKey`), so they need no
 # RNG and no network.
 tokio = { workspace = true }
+tokio-websockets = { version = "0.11", default-features = false, features = ["server", "fastrand", "sha1_smol"] }

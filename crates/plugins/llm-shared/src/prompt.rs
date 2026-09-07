@@ -101,6 +101,7 @@ mod tests {
 
     fn event(text: &str, links: Vec<String>, mentions: Vec<UserRef>) -> InboundEvent {
         InboundEvent {
+            connection_id: None,
             tenant: ever_async_core::DEFAULT_TENANT.into(),
             channel: "slack".into(),
             workspace: "w".into(),

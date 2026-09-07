@@ -27,8 +27,10 @@ tracing = { workspace = true }
 # Percent-encoding for the one value this crate puts in a URL itself: the
 # session token handed to the dashboard in a fragment.
 urlencoding = { workspace = true }
+uuid = { workspace = true }
 
 [dev-dependencies]
+ever-async-auth-token = { workspace = true }
 # `ServiceExt::oneshot` for in-process router tests; the `util` feature is
 # already unified into the build by axum's own tower dependency.
 tower = { workspace = true }
@@ -36,6 +38,8 @@ tower = { workspace = true }
 # in-process Slack/GitHub APIs, with hmac/sha2/hex signing the ingress
 # webhooks exactly like Slack does.
 ever-async-channel-slack = { workspace = true }
+ever-async-channel-discord = { workspace = true }
+ed25519-dalek = { workspace = true }
 ever-async-connector-github = { workspace = true }
 hmac = { workspace = true }
 sha2 = { workspace = true }

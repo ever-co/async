@@ -85,6 +85,7 @@ fn scratch_tenant(label: &str) -> String {
 
 fn event(conversation: &str, id: &str, author: &str) -> InboundEvent {
     InboundEvent {
+        connection_id: None,
         tenant: String::new(),
         channel: "slack".into(),
         workspace: "T1".into(),
@@ -512,16 +513,27 @@ async fn tenants_memberships_and_bindings_cross_read() {
         Some(binding.clone())
     );
 
-    // Re-installing through the other backend moves it rather than failing.
+    // Neither backend may transfer a workspace into another tenant.
     let moved = WorkspaceBinding {
         tenant: by_orm.id.clone(),
         label: "Acme, moved".into(),
-        ..binding
+        ..binding.clone()
     };
-    orm.bind_workspace(&moved).await.unwrap();
+    assert!(orm.bind_workspace(&moved).await.is_err());
+    assert!(hand.bind_workspace(&moved).await.is_err());
     assert_eq!(
         hand.workspace_binding("slack", &workspace).await.unwrap(),
-        Some(moved)
+        Some(binding.clone())
+    );
+    // Reinstall metadata can still be refreshed by the existing owner.
+    let refreshed = WorkspaceBinding {
+        label: "Acme, refreshed".into(),
+        ..binding
+    };
+    orm.bind_workspace(&refreshed).await.unwrap();
+    assert_eq!(
+        hand.workspace_binding("slack", &workspace).await.unwrap(),
+        Some(refreshed)
     );
     assert!(hand
         .workspace_binding("discord", &workspace)

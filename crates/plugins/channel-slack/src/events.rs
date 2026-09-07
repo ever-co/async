@@ -104,6 +104,7 @@ fn normalize_message(workspace: String, mut event: MessageEvent) -> Result<Ingre
         is_bot: false,
     };
     Ok(IngressOutcome::Events(vec![InboundEvent {
+        connection_id: None,
         // A webhook carries a Slack team id, not a customer: the pipeline
         // resolves the real tenant from the workspace binding and overwrites
         // this. Naming the default here keeps a self-hosted install correct
@@ -185,6 +186,7 @@ pub(crate) fn parse_command(body: &[u8]) -> Result<IngressOutcome> {
     }
     let get = |key: &str| fields.get(key).cloned().unwrap_or_default();
     Ok(IngressOutcome::Command(SlashCommand {
+        connection_id: None,
         channel: "slack".to_string(),
         workspace: get("team_id"),
         conversation: get("channel_id"),
@@ -297,6 +299,7 @@ pub(crate) fn parse_interaction(body: &[u8]) -> Result<IngressOutcome> {
     };
     let user = payload.user.unwrap_or_default();
     Ok(IngressOutcome::Interaction(Interaction {
+        connection_id: None,
         channel: "slack".to_string(),
         workspace: payload.team.unwrap_or_default().id,
         conversation: payload.channel.unwrap_or_default().id,
@@ -369,6 +372,7 @@ pub(crate) fn join_outcome(join: &MemberJoined, bot_user_id: Option<&str>) -> In
         return IngressOutcome::Ignored;
     }
     IngressOutcome::Joined(ChannelJoin {
+        connection_id: None,
         channel: "slack".to_string(),
         workspace: join.workspace.clone(),
         conversation: join.conversation.clone(),

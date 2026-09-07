@@ -55,6 +55,7 @@ pub fn charter_of(rule: &str) -> Charter {
 
 pub fn nudge(tenant: &str, key: &str) -> PendingNudge {
     PendingNudge {
+        connection_id: None,
         tenant: tenant.into(),
         message_key: key.into(),
         channel: "slack".into(),

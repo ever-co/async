@@ -52,6 +52,50 @@ async fn dispatch(
         // String responses carry `text/plain; charset=utf-8` — exactly what
         // Slack's URL-verification echo and slash-command replies expect.
         Ok(IngressReply::Body(text)) => text.into_response(),
+        Ok(IngressReply::Json(value)) => axum::Json(value).into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
+pub(crate) async fn connection_bare(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    dispatch_connection(state, id, String::new(), headers, body).await
+}
+
+pub(crate) async fn connection_with_path(
+    State(state): State<AppState>,
+    Path((id, rest)): Path<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    dispatch_connection(state, id, format!("/{rest}"), headers, body).await
+}
+
+async fn dispatch_connection(
+    state: AppState,
+    id: String,
+    path: String,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let req = IngressRequest {
+        path,
+        headers: header_map(&headers),
+        body,
+    };
+    match state
+        .pipeline
+        .clone()
+        .handle_connection_ingress(&id, req)
+        .await
+    {
+        Ok(IngressReply::Ok) => StatusCode::OK.into_response(),
+        Ok(IngressReply::Body(text)) => text.into_response(),
+        Ok(IngressReply::Json(value)) => axum::Json(value).into_response(),
         Err(e) => error_response(e),
     }
 }

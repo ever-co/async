@@ -32,6 +32,7 @@
   --color-info: #3b82f6;
   --color-brand-purple: #6209bb;
   --color-brand-indigo: #382686;
+  --color-brand-ink: #ffffff;
   --color-accent-indigo: #6763ee;
 
   /* the signature move: the primary button is monochrome-inverted, not blue */
@@ -201,7 +202,7 @@ a {
   height: var(--control-sm);
   border-radius: var(--radius-md);
   background: var(--color-brand-indigo);
-  color: var(--color-button-text);
+  color: var(--color-brand-ink);
   font-size: 13px;
   font-weight: 600;
 }
@@ -214,7 +215,8 @@ a {
 }
 
 .brand-name span {
-  color: var(--color-text-muted);
+  color: var(--color-text-secondary);
+  font-style: italic;
   font-weight: 500;
 }
 
@@ -381,6 +383,28 @@ a {
   flex-wrap: wrap;
   align-items: flex-end;
   gap: 12px;
+}
+
+/* Native selects size to their longest option unless the flex item can shrink. */
+.policies-view {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.policies-view .row > label {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.policies-view input:not([type="checkbox"]),
+.policies-view select {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.policies-view .hint {
+  overflow-wrap: anywhere;
 }
 
 .spread {
@@ -938,7 +962,7 @@ a.btn {
 
 /* ---------- tenant switcher ---------- */
 
-/* Only ever rendered for a principal with two or more memberships. */
+/* Also hosts tenant creation when the session provider supports it. */
 .tenant {
   position: relative;
 }
@@ -1045,7 +1069,7 @@ a.btn {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  max-width: 380px;
+  max-width: min(380px, calc(100vw - 32px));
 }
 
 .toast {
@@ -1072,7 +1096,74 @@ a.btn {
 
 /* ---------- responsive ---------- */
 
+/* Tenant-owned connections use the same restrained surfaces as the shell. */
+.connections-view { display: flex; flex-direction: column; gap: 20px; }
+.connections-intro { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 20px; }
+.connections-intro > div:first-child { max-width: 640px; }
+.connections-intro h2 { margin-bottom: 8px; font-size: 24px; font-weight: 600; letter-spacing: -0.025em; }
+.connections-intro p { color: var(--color-text-secondary); font-weight: 400; }
+.connection-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.connections-list-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 12px; }
+.connections-list-head h2 { font-size: 16px; }
+.connection-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; gap: 16px; }
+.connection-card { min-width: 0; }
+.connection-card .panel-head { align-items: flex-start; }
+.connection-heading { flex: 1; min-width: 0; }
+.connection-heading h3 { font-size: 15px; overflow-wrap: anywhere; }
+.connection-card .pill { flex-shrink: 0; }
+.field-help { display: block; color: var(--color-text-secondary); font-size: 12px; line-height: 1.6; font-weight: 400; overflow-wrap: anywhere; }
+.connection-copy { display: flex; align-items: flex-start; gap: 8px; margin-top: 4px; }
+.connection-copy code { flex: 1; min-width: 0; align-self: center; overflow-wrap: anywhere; }
+.connection-copy button { flex-shrink: 0; }
+.connection-details { display: grid; gap: 10px; margin: 0; }
+.connection-details dt { color: var(--color-text-secondary); font-size: 12px; }
+.connection-details dd { margin: 2px 0 0; font-size: 13px; overflow-wrap: anywhere; }
+.credential-status { display: flex; flex-wrap: wrap; gap: 6px 16px; list-style: none; padding: 0; color: var(--color-text-secondary); font-size: 12px; }
+.credential-status li { display: flex; align-items: center; gap: 6px; }
+.connection-setup { padding-top: 12px; border-top: 1px solid var(--color-border); font-size: 12px; color: var(--color-text-secondary); }
+.connection-setup summary { color: var(--color-text); cursor: pointer; padding: 4px 0; }
+.connection-setup p { margin-top: 8px; line-height: 1.7; }
+.connection-editor { border-color: var(--color-border-secondary); }
+.connection-editor .panel-head h2 { font-size: 16px; }
+.connection-editor .panel-body { gap: 20px; }
+.connection-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+.connection-fields > label { min-width: 0; }
+.connection-editor input, .tenant-dialog input { width: 100%; height: 40px; }
+.connection-editor fieldset { min-width: 0; margin: 0; padding: 16px; border: 1px solid var(--color-border); border-radius: var(--radius-md); }
+.connection-editor legend { padding: 0 6px; font-size: 13px; font-weight: 600; }
+.connection-credentials > p { margin-bottom: 12px; }
+.connection-editor label.check { height: auto; min-height: 36px; font-weight: 500; }
+.connection-editor input[type="radio"], .connection-editor input[type="checkbox"] { width: 16px; height: 16px; flex-shrink: 0; accent-color: var(--color-button); }
+.source-options { display: grid; gap: 8px; margin-top: 12px; }
+.source-option { display: flex; flex-direction: row; align-items: flex-start; gap: 10px; padding: 10px; background: var(--color-surface); border: 1px solid var(--color-border); border-radius: var(--radius-md); }
+.source-option input { margin-top: 3px; }
+.source-option strong { color: var(--color-text); overflow-wrap: anywhere; }
+.tenant-dialog { width: min(480px, calc(100vw - 32px)); max-height: calc(100dvh - 32px); padding: 24px; color: var(--color-text); background: var(--color-card); border: 1px solid var(--color-border-secondary); border-radius: var(--radius-lg); box-shadow: var(--shadow-popover); }
+.tenant-dialog::backdrop { background: color-mix(in srgb, var(--color-text) 30%, transparent); }
+.tenant-dialog h2 { font-size: 20px; }
+
+@media (max-width: 1100px) {
+  .connection-grid { grid-template-columns: minmax(0, 1fr); }
+  .topbar > .pill:not(.user) { display: none; }
+}
+
 @media (max-width: 720px) {
+  .topbar { display: grid; grid-template-columns: 32px minmax(0, 1fr) 32px 32px; height: auto; min-height: var(--header-height); gap: 8px; padding: 10px 12px; }
+  .topbar h1 { grid-column: 2 / -1; }
+  .topbar .tenant { grid-column: 1 / 3; min-width: 0; }
+  .topbar .tenant-current { width: 100%; max-width: 100%; }
+  .topbar > button[aria-label="Sign out"] { grid-column: 3; }
+  .topbar > button:last-child { grid-column: 4; }
+  .topbar .pill.user { display: none; }
+  .topbar .btn.icon-only { flex-shrink: 0; }
+  .tenant .menu { left: 0; right: auto; min-width: 0; width: min(280px, calc(100vw - 90px)); }
+  .connection-fields { grid-template-columns: minmax(0, 1fr); }
+  .connections-intro h2 { font-size: 22px; }
+  .connections-view .panel-head, .connections-view .panel-body { padding: 12px; }
+  .connection-card .panel-head { gap: 8px; flex-wrap: wrap; }
+  .connection-editor fieldset { padding: 12px; }
+  .connections-view .btn { min-height: 36px; height: auto; white-space: normal; }
+  .connections-view .btn.icon-only { height: 36px; }
   .shell {
     --sidebar-width: var(--sidebar-collapsed);
   }

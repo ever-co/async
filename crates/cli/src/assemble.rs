@@ -114,11 +114,35 @@ pub async fn assemble(config: &AppConfig) -> anyhow::Result<Assembled> {
     let chain = build_llm_chain(config)?;
     let llm_chain: Vec<PluginInfo> = chain.iter().map(|p| p.info()).collect();
 
-    let pipeline = Pipeline::new(
+    let connections = match std::env::var("EVERASYNC_CONNECTION_ENCRYPTION_KEY") {
+        Ok(key) => {
+            if !config.auth.mode.requires_authentication() || registry.auth().is_none() {
+                return Err(anyhow!(
+                    "tenant connections require authenticated dashboard access"
+                ));
+            }
+            let cipher = ever_async_core::ConnectionCipher::from_base64(&key)?;
+            let factory =
+                Arc::new(crate::connections::TenantConnectionFactory::from_environment()?);
+            Some(ever_async_core::ConnectionRuntime::new(
+                Arc::clone(&storage),
+                cipher,
+                factory,
+            ))
+        }
+        Err(std::env::VarError::NotPresent) => None,
+        Err(_) => {
+            return Err(anyhow!(
+                "invalid connection encryption key environment value"
+            ))
+        }
+    };
+    let pipeline = Pipeline::with_connections(
         Arc::clone(&registry),
         storage,
         config.policy.clone(),
         config.charter.clone(),
+        connections,
     );
 
     // The router counts per-provider outcomes into the pipeline's metrics, but
@@ -336,6 +360,11 @@ fn assemble_auth_inner(
     wiring: &mut AuthWiring,
 ) -> anyhow::Result<()> {
     if !config.auth.mode.requires_authentication() {
+        if config.auth.metrics_tokens_env.is_some() {
+            return Err(anyhow!(
+                "[auth] metrics_tokens_env requires authenticated mode"
+            ));
+        }
         if !bind_is_loopback(&config.server.bind) {
             tracing::warn!(
                 bind = %config.server.bind,
@@ -363,9 +392,39 @@ fn assemble_auth_inner(
     })?;
 
     let provider = build_auth_provider(id, section, wiring)?;
+    if let Some(name) = config.auth.metrics_tokens_env.as_deref() {
+        registry.set_metrics_auth(build_metrics_auth(name)?);
+    }
     tracing::info!(provider = %provider.info().id, "authentication is enforced");
     registry.set_auth(provider);
     Ok(())
+}
+
+fn build_metrics_auth(name: &str) -> anyhow::Result<Arc<dyn AuthProvider>> {
+    // Reject accidental inline secrets without including their value in errors.
+    if name.is_empty()
+        || !name
+            .bytes()
+            .enumerate()
+            .all(|(i, c)| c == b'_' || c.is_ascii_alphabetic() || (i > 0 && c.is_ascii_digit()))
+    {
+        return Err(anyhow!(
+            "[auth] metrics_tokens_env must name an environment variable"
+        ));
+    }
+    #[cfg(feature = "auth-token")]
+    {
+        let raw = std::env::var(name)
+            .map_err(|_| anyhow!("[auth] metrics_tokens_env variable is missing or not Unicode"))?;
+        Ok(Arc::new(
+            ever_async_auth_token::TokenAuthProvider::from_token_list(&raw)
+                .context("[auth] metrics_tokens_env")?,
+        ))
+    }
+    #[cfg(not(feature = "auth-token"))]
+    Err(anyhow!(
+        "[auth] metrics_tokens_env requires the auth-token feature"
+    ))
 }
 
 /// Construct the auth provider registered under `id`, recording anything the
@@ -553,6 +612,145 @@ mod tests {
     use super::*;
     #[cfg(feature = "auth-oauth")]
     use ever_async_core::{Credential, Principal, Role};
+
+    #[cfg(feature = "auth-token")]
+    #[test]
+    fn configured_metrics_tokens_fail_startup_when_the_secret_is_missing() {
+        std::env::set_var(
+            "EVERASYNC_TEST_METRICS_PRIMARY",
+            "primary:viewer:primary-secret",
+        );
+        std::env::remove_var("EVERASYNC_TEST_METRICS_MISSING");
+        let config: AppConfig = ever_async_core::toml::from_str(
+            r#"
+            [auth]
+            mode = "authenticated"
+            provider = "token"
+            metrics_tokens_env = "EVERASYNC_TEST_METRICS_MISSING"
+            [auth.providers.token]
+            tokens_env = "EVERASYNC_TEST_METRICS_PRIMARY"
+            "#,
+        )
+        .expect("valid config");
+        let registry = Arc::new(PluginRegistry::new());
+        assert!(
+            assemble_auth(&config, &registry).is_err(),
+            "an explicitly configured metrics credential must not be silently ignored"
+        );
+    }
+
+    #[test]
+    fn metrics_tokens_cannot_be_configured_in_local_trusted_mode() {
+        let config: AppConfig = ever_async_core::toml::from_str(
+            r#"
+            [auth]
+            mode = "local_trusted"
+            metrics_tokens_env = "EVERASYNC_TEST_UNUSED_METRICS"
+            "#,
+        )
+        .expect("valid config");
+        assert!(
+            assemble_auth(&config, &Arc::new(PluginRegistry::new())).is_err(),
+            "a metrics credential must not imply protection in trusted mode"
+        );
+    }
+
+    #[cfg(feature = "auth-token")]
+    #[test]
+    fn metrics_token_configuration_errors_do_not_disclose_secret_values() {
+        const VAR: &str = "EVERASYNC_TEST_METRICS_MALFORMED";
+        for raw in [
+            "",
+            "bare-secret-do-not-disclose",
+            "scraper:invalid-role-secret:secret",
+        ] {
+            std::env::set_var(VAR, raw);
+            let err = build_metrics_auth(VAR)
+                .err()
+                .expect("malformed list must fail");
+            let detail = format!("{err:#}");
+            if !raw.is_empty() {
+                assert!(!detail.contains(raw));
+            }
+            assert!(!detail.contains("invalid-role-secret"));
+        }
+        let err = build_metrics_auth("scraper:viewer:inline-secret")
+            .err()
+            .expect("inline secret is not an environment variable");
+        assert!(!format!("{err:#}").contains("inline-secret"));
+        std::env::remove_var(VAR);
+    }
+
+    #[cfg(all(feature = "auth-token", feature = "auth-oauth"))]
+    #[tokio::test]
+    async fn metrics_tokens_are_explicitly_separate_from_oauth_and_reload_revokes() {
+        const VAR: &str = "EVERASYNC_TEST_CLI_METRICS_OAUTH";
+        const SECRET: &str = "EVERASYNC_TEST_CLI_METRICS_OAUTH_CLIENT";
+        std::env::set_var(VAR, "scraper:viewer:old-metrics-secret");
+        std::env::set_var(SECRET, "fake-client-secret");
+        let config = config(&format!(
+            r#"
+            [auth]
+            mode = "authenticated"
+            provider = "oauth"
+            metrics_tokens_env = "{VAR}"
+            [auth.providers.oauth]
+            base_url = "https://async.example.test"
+            [auth.providers.oauth.google]
+            client_id = "fake-client"
+            client_secret_env = "{SECRET}"
+        "#
+        ));
+        let registry = Arc::new(PluginRegistry::new());
+        let wiring =
+            assemble_auth(&config, &registry).expect("OAuth and metrics configure together");
+        let credential = Credential::Bearer("old-metrics-secret".into());
+        assert!(registry
+            .auth()
+            .unwrap()
+            .authenticate(&credential)
+            .await
+            .is_err());
+        assert!(registry
+            .metrics_auth()
+            .unwrap()
+            .authenticate(&credential)
+            .await
+            .is_ok());
+        let session = wiring.sso.unwrap().mint_session(Principal::in_tenant(
+            "alice",
+            "acme",
+            vec![Role::Viewer],
+        ));
+        assert!(registry
+            .auth()
+            .unwrap()
+            .authenticate(&Credential::Bearer(session.token))
+            .await
+            .is_ok());
+        std::env::set_var(VAR, "scraper:viewer:new-metrics-secret");
+        let restarted = Arc::new(PluginRegistry::new());
+        assemble_auth(&config, &restarted).expect("rotated config reloads");
+        let metrics = restarted.metrics_auth().unwrap();
+        assert!(metrics.authenticate(&credential).await.is_err());
+        assert!(metrics
+            .authenticate(&Credential::Bearer("new-metrics-secret".into()))
+            .await
+            .is_ok());
+        let mut no_opt_in = config;
+        no_opt_in.auth.metrics_tokens_env = None;
+        let without_metrics = Arc::new(PluginRegistry::new());
+        assemble_auth(&no_opt_in, &without_metrics).unwrap();
+        assert!(without_metrics.metrics_auth().is_none());
+        std::env::remove_var(VAR);
+        std::env::remove_var(SECRET);
+    }
+
+    #[cfg(not(feature = "auth-token"))]
+    #[test]
+    fn metrics_tokens_require_the_compiled_verifier() {
+        assert!(build_metrics_auth("EVERASYNC_TEST_UNUSED_METRICS").is_err());
+    }
 
     #[test]
     fn loopback_binds_are_recognized() {

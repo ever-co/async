@@ -15,6 +15,34 @@ pub const ACTION_POST_REWRITE: &str = "post_rewrite";
 /// `action_id` of the "Dismiss" button on a nudge.
 pub const ACTION_DISMISS: &str = "dismiss";
 
+/// Durable private nudge context. Discord buttons carry only the connection and
+/// action IDs, so a DM click can recover its original guild after a restart.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct StoredNudgeAction {
+    pub id: String,
+    pub tenant: String,
+    pub connection_id: String,
+    pub connection_revision: u64,
+    pub application_id: String,
+    pub workspace: String,
+    pub conversation: String,
+    pub message_id: String,
+    pub author_id: String,
+    pub rewrite: String,
+    pub expires_at: i64,
+}
+
+impl std::fmt::Debug for StoredNudgeAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoredNudgeAction")
+            .field("id", &self.id)
+            .field("tenant", &self.tenant)
+            .field("connection_id", &self.connection_id)
+            .field("content", &"[REDACTED]")
+            .finish()
+    }
+}
+
 /// Visual weight of an interactive button.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
