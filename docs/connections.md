@@ -46,6 +46,12 @@ Repeat **Add Slack** for another workspace. Each record has its own credentials
 and verified identity. Copy the verified workspace ID when configuring Gauzy
 employee mappings; it is the Slack team ID, not a channel ID.
 
+For workspaces installed from the same Slack application, use one saved
+connection's callback URLs in that application. Signed callbacks route to the
+matching enabled workspace connection, which has its own bot token. Disabling
+the connection whose URLs you copied stops its workspace; the same URLs still
+serve other enabled workspaces from that application.
+
 ## Add a Discord server
 
 Choose **Add Discord**. Enter a name, the **Discord server ID**, the application's
@@ -56,9 +62,22 @@ Copy the card's **Interactions URL** into your Discord application's setup,
 then enable the connection. It ends in
 `/ingress/connections/<connection-id>/interactions`.
 
-Discord supports interactions at this stage. This connection does not read
-ordinary channel messages. The **Verified server ID** is the guild ID to use
-in a Gauzy mapping.
+For ordinary channel messages, enable **Message Content Intent** in the Discord
+Developer Portal. Verified applications in 100 or more servers require Discord's
+privileged-intent approval. Give the bot **View Channels**, **Send Messages**,
+**Send Messages in Threads**, and **Read Message History** permissions.
+
+Saving or enabling a connection verifies and stores the application's intent
+setting. The card shows **Message Content Intent configured** when available;
+enabling that connection starts its channel-message receiver automatically.
+Otherwise it shows **Interactions only**. After changing the setting in Discord,
+use **Edit → Save connection** or **Enable** to update the saved capabilities.
+**Verify connection** only tests the saved credentials and does not update them.
+Recipients must allow bot DMs to receive private nudges.
+
+One saved connection's interactions URL can serve the same Discord application's
+other saved servers. Signed callbacks route to the matching enabled server
+connection. The **Verified server ID** is the guild ID to use in a Gauzy mapping.
 
 ## Pair a Gauzy organization
 

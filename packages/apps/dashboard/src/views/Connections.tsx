@@ -172,14 +172,31 @@ export default function Connections(props: ConnectionsProps) {
                         {field.label}: {record.secret_fields.includes(field.key) ? "saved" : "missing"}</li>
                     )}</For>
                   </ul>
-                  <Show when={record.provider === "discord"}><p class="field-help">Interactions only. Ordinary channel messages are not read.</p></Show>
+                  <Show when={record.provider === "discord"}>
+                    <Show when={record.settings.gateway_message_content_enabled === true} fallback={
+                      <p class="field-help">Interactions only. Enable Message Content Intent in the Discord Developer Portal,
+                        then edit and save this connection or enable it to update its capabilities.</p>
+                    }>
+                      <p class="field-help">Message Content Intent configured. {record.enabled
+                        ? "The connection receives ordinary channel messages."
+                        : "Enable this connection to receive ordinary channel messages."}</p>
+                    </Show>
+                  </Show>
                   <For each={webhookUrls(record)}>{(url) => <div><p class="field-help">{url.label}</p>
                     <CopyValue label={`${record.label} ${url.label}`} value={url.value} /></div>}</For>
                   <Show when={record.provider !== "gauzy"}>
                     <details class="connection-setup"><summary>Finish {CONNECTION_PROVIDERS[record.provider].name} setup</summary>
                       <Show when={record.provider === "slack"} fallback={
-                        <p>Set this connection’s interactions URL in your Discord application. Install its bot in the chosen server, verify the connection here, then enable it.</p>
+                        <div class="stack"><p>Set an interactions URL from a saved connection in your Discord application for commands and buttons.
+                          One URL can serve the application’s other saved servers. Install its bot in each server.</p>
+                          <p>For ordinary channel messages, enable Message Content Intent in the Discord Developer Portal.
+                            Verified apps in 100 or more servers require Discord’s privileged-intent approval.
+                            Give the bot View Channels, Send Messages, Send Messages in Threads, and Read Message History permissions.</p>
+                          <p>Edit and save, or enable the connection, after changing the intent setting.
+                            Verify connection only tests saved credentials; it does not update capabilities.
+                            Recipients must allow bot DMs to receive private nudges.</p></div>
                       }><p>Set the Events URL in Event Subscriptions, the Commands URL for your Slack slash command, and the Interactivity URL in Interactivity &amp; Shortcuts.
+                        One saved connection’s URLs can serve the same Slack app’s other saved workspaces; each workspace needs its own bot token.
                         Install the app, subscribe to the message events you need, and invite the bot to those channels. Verify this connection, then enable it.</p></Show>
                     </details>
                   </Show>

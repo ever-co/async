@@ -125,8 +125,9 @@ export default function ConnectionEditor(props: {
         </Show>
 
         <Show when={props.provider === "discord"}>
-          <Note>Discord currently supports interactions. This connection does not read ordinary channel messages.
-            Install your bot in the server and copy the interactions URL after saving.</Note>
+          <Note>Install your bot in the server. Enable Message Content Intent in the Discord Developer Portal
+            to receive ordinary channel messages; saving checks this setting. Without it, the connection supports interactions only.
+            Copy the interactions URL after saving for commands and buttons.</Note>
           <div class="connection-fields">
             <label>Discord server ID
               <input required inputmode="numeric" pattern="[0-9]+" value={text("guild_id")}

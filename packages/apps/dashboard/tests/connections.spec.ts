@@ -21,6 +21,7 @@ async function dashboard(page: Page, role: Role = "board") {
     holdSwitch: false,
     heldSwitch: null as Route | null,
     connectionsEnabled: true,
+    discordMessageContent: false,
   };
   await page.addInitScript(() => {
     if (!localStorage.getItem("everasync.token")) localStorage.setItem("everasync.token", "fixture-alpha");
@@ -67,6 +68,7 @@ async function dashboard(page: Page, role: Role = "board") {
         workspace: body.provider === "gauzy" ? null : body.provider === "discord" ? body.settings.guild_id : `T${state.records[tenant].length + 1}`,
         ingress_path: body.provider === "gauzy" ? null : `/ingress/connections/${id}`,
       };
+      if (record.provider === "discord") record.settings.gateway_message_content_enabled = state.discordMessageContent;
       state.records[tenant].push(record);
       return route.fulfill({ status: 201, json: record });
     }
@@ -76,6 +78,9 @@ async function dashboard(page: Page, role: Role = "board") {
     if (record && method === "PUT") {
       if (body.revision !== record.revision) return route.fulfill({ status: 409, json: { error: "stale revision" } });
       Object.assign(record, { ...body, revision: record.revision + 1 });
+      if (record.provider === "discord" && (body.settings || body.enabled === true)) {
+        record.settings.gateway_message_content_enabled = state.discordMessageContent;
+      }
       delete (record as any).secrets;
       return route.fulfill({ json: record });
     }
@@ -168,6 +173,32 @@ test("Gauzy pairing selects explicit verified source connections and scopes", as
   await page.getByRole("button", { name: "Save connection" }).click();
   await expect(card).toContainText("All verified chat connections in this tenant");
   expect(state.calls.findLast((call) => call.method === "PUT")!.body.settings).not.toHaveProperty("source_connection_ids");
+});
+
+test("Discord intent changes are reflected only after a saved provider verification", async ({ page }) => {
+  const state = await dashboard(page);
+  state.records.alpha.push({
+    id: "discord-intent", provider: "discord", label: "Community", enabled: false,
+    settings: { guild_id: "123456789012345678", public_key: "a".repeat(64), gateway_message_content_enabled: false },
+    workspace: "123456789012345678", revision: 1, credentials_configured: true,
+    secret_fields: ["bot_token"], ingress_path: "/ingress/connections/discord-intent",
+  });
+  await page.reload();
+  const card = page.getByRole("article", { name: "Discord connection: Community" });
+  await expect(card).toContainText("Interactions only");
+  state.discordMessageContent = true; // Simulate enabling the intent in Discord.
+  await card.getByRole("button", { name: "Verify connection" }).click();
+  await expect(card.getByRole("status")).toContainText("No chat messages were sent");
+  await expect(card).toContainText("Interactions only");
+  await card.getByRole("button", { name: "Edit", exact: true }).click();
+  await expect(page.getByLabel(/^Bot token/)).toHaveValue("");
+  await page.getByRole("button", { name: "Save connection" }).click();
+  await expect(card).toContainText("Message Content Intent configured");
+  await expect(card).toContainText("Enable this connection to receive ordinary channel messages");
+  await card.getByRole("button", { name: "Enable", exact: true }).click();
+  await expect(card).toContainText("The connection receives ordinary channel messages");
+  await card.getByRole("button", { name: "Disable", exact: true }).click();
+  await expect(card).toContainText("Enable this connection to receive ordinary channel messages");
 });
 
 test("tenant switches discard secret drafts and a late old-session 401 cannot end the new session", async ({ page }) => {

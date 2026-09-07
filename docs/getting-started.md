@@ -16,8 +16,9 @@ description: Sign in, select your tenant, and connect Slack, Discord, and Ever G
    the identity and starts the connection disabled.
 3. Copy the saved connection's callback URLs into the chat application's setup,
    then enable it. You can connect several Slack workspaces and Discord servers
-   at the same time. Discord currently supports interactions, not ordinary
-   channel message classification.
+   at the same time. Discord channel messages require Message Content Intent
+   and the bot's channel permissions; without that intent it supports
+   interactions only. See the connection guide for setup and shared-app URLs.
 4. To bring in task context, create the Ever Async integration in your Gauzy
    organization, then use **Pair Gauzy** in Connections. Choose which verified
    chat connections may use that pairing.
