@@ -77,11 +77,11 @@ export default function Login(props: {
             </span>
             <div>
               <h1 class="brand-name">
-                Ever <span>Async</span>
+                ever <span>async</span>
               </h1>
               <p class="hint">
                 {sso().length > 0 || props.auth.supports_login
-                  ? "Sign in to manage policies, the charter and digests."
+                  ? "Sign in to connect your team’s tools and manage policies, the charter and digests."
                   : "This deployment authenticates with API tokens."}
               </p>
             </div>

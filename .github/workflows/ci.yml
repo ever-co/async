@@ -89,3 +89,18 @@ jobs:
 
       - name: Build
         run: pnpm --filter @ever-async/dashboard build
+
+      - name: Install browser
+        run: pnpm --filter @ever-async/dashboard exec playwright install --with-deps chromium
+
+      - name: Dashboard browser flows
+        run: pnpm --filter @ever-async/dashboard test:browser
+
+      - name: Browser evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dashboard-browser-evidence
+          path: packages/apps/dashboard/.cache/browser-results/
+          include-hidden-files: true
+          retention-days: 7
