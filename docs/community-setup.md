@@ -147,8 +147,30 @@ restart.
 
 The server selects one `[auth].provider`: `oauth`, `local`, or `token`.
 Configuring an additional token-provider section does not make service tokens
-work alongside OAuth. Use public `/healthz` for liveness; `/api/v1/health` and
-other protected diagnostics use the active authentication provider.
+work alongside OAuth for account or tenant APIs. Use public `/healthz` for
+liveness; `/api/v1/health` and other protected diagnostics use the active
+authentication provider.
+
+An operator can separately opt in to a **metrics-only** bearer credential for
+a monitoring scraper. Add this key to the existing `[auth]` table:
+
+```toml
+metrics_tokens_env = "EVERASYNC_METRICS_TOKENS"
+```
+
+Set that server-side environment variable to `scraper:viewer:<secret>`, replacing
+`<secret>` with a securely generated secret. The format is `id:role:secret`;
+the credential sent by the scraper is only the secret portion, as an
+`Authorization: Bearer` header. This opt-in requires authenticated mode and
+the `auth-token` build feature. A missing or malformed configured variable
+fails startup.
+
+This additional credential is accepted only for `GET` or `HEAD` on the exact
+`/metrics` path. It cannot sign in, access tenant APIs, or authenticate through
+a cookie or query parameter. Rotate it by updating the secret environment and
+restarting the server; revoke it by removing the configuration key and secret
+and restarting. Existing OAuth sessions and metrics credentials have separate
+revocation paths, although a server restart also ends its in-memory sessions.
 
 OAuth pending login state and sessions currently live in memory in each server
 process. A multi-replica deployment needs session affinity for the login start,
@@ -157,6 +179,10 @@ its sessions; shared database storage alone does not share them. Verify this
 behavior on the actual ingress before activating public signup. The existing
 [security guide](./security.md) explains the
 session-storage limitation.
+
+The current Ever-hosted app uses a single replica with SQLite and a Recreate
+deployment strategy. Restarting it logs users out; the static marketing and
+documentation sites' replica counts do not change this session behavior.
 
 ## 4. Complete the first signup
 
