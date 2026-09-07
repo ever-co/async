@@ -36,7 +36,7 @@ pub mod tenant;
 pub use action::{
     nudge_buttons, render_accepted_rewrite, render_charter_intro, render_context_card,
     render_nudge, ActionEnvelope, ButtonStyle, ChannelAction, MessageButton, RewritePayload,
-    ACTION_DISMISS, ACTION_POST_REWRITE,
+    StoredNudgeAction, ACTION_DISMISS, ACTION_POST_REWRITE,
 };
 pub use auth::{AuthMode, Credential, IssuedSession, Principal, Role};
 pub use charter::Charter;
