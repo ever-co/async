@@ -53,11 +53,38 @@ fn help_for(metric: &str) -> Option<&'static str> {
     }
 }
 
+/// Counters with no labels, exported at zero from the first scrape.
+///
+/// A series that first appears at 1 is invisible to `rate()`/`increase()`:
+/// the first increment has no earlier sample to be measured against. So a
+/// counter whose whole label set is known up front starts at zero. The
+/// labelled counters cannot: their label values (channel, provider, reason)
+/// only exist once something is counted.
+const UNLABELLED_COUNTERS: &[&str] = &[
+    names::NUDGES_CANCELLED_TOTAL,
+    names::NUDGES_CLAIM_LOST_TOTAL,
+    names::NUDGES_STALE_DROPPED_TOTAL,
+];
+
+/// The one gauge, rendered on every scrape and never stored in the registry.
+const BUILD_INFO: &str = "ever_async_build_info";
+
 /// Process-wide counters. Cheap to clone via `Arc`, safe to share.
-#[derive(Default)]
 pub struct Metrics {
     /// Keyed by `metric_name` + rendered label set.
     series: DashMap<(String, String), AtomicU64>,
+}
+
+impl Default for Metrics {
+    fn default() -> Self {
+        let metrics = Self {
+            series: DashMap::new(),
+        };
+        for metric in UNLABELLED_COUNTERS {
+            metrics.incr_by(metric, &[], 0);
+        }
+        metrics
+    }
 }
 
 impl Metrics {
@@ -93,6 +120,12 @@ impl Metrics {
 
     /// Render every series in Prometheus text exposition format. Series are
     /// sorted so scrapes and diffs are stable.
+    ///
+    /// Never an empty body: `ever_async_build_info` is always the first family.
+    /// Before it existed an idle deployment (no channel connected, nothing
+    /// counted) answered `200` with `content-length: 0`, which a scraper records
+    /// as `up == 1` with zero samples: healthy-looking, and indistinguishable
+    /// from an exporter that has stopped exporting.
     pub fn render_prometheus(&self) -> String {
         let mut rows: Vec<(String, String, u64)> = self
             .series
@@ -105,7 +138,12 @@ impl Metrics {
             .collect();
         rows.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
 
-        let mut out = String::new();
+        let mut out = format!(
+            "# HELP {BUILD_INFO} Build information; the value is always 1.\n\
+             # TYPE {BUILD_INFO} gauge\n\
+             {BUILD_INFO}{} 1\n",
+            render_labels(&[("version", env!("CARGO_PKG_VERSION"))])
+        );
         let mut current = String::new();
         for (metric, labels, value) in rows {
             if metric != current {
@@ -155,6 +193,65 @@ mod tests {
         assert!(text.contains("ever_async_events_total{channel=\"slack\"} 2"));
         assert!(text.contains("ever_async_nudges_total 1"));
         assert!(text.contains("# TYPE ever_async_events_total counter"));
+    }
+
+    #[test]
+    fn an_idle_registry_still_renders_samples() {
+        let text = Metrics::new().render_prometheus();
+        let samples = text
+            .lines()
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .count();
+        assert!(
+            samples > 0,
+            "an idle scrape must not be empty, got: {text:?}"
+        );
+        assert!(text.starts_with("# HELP ever_async_build_info "));
+        assert!(text.contains("# TYPE ever_async_build_info gauge\n"));
+        assert!(text.contains(&format!(
+            "ever_async_build_info{{version=\"{}\"}} 1\n",
+            env!("CARGO_PKG_VERSION")
+        )));
+    }
+
+    #[test]
+    fn unlabelled_counters_start_at_zero_and_count_from_there() {
+        let m = Metrics::new();
+        let text = m.render_prometheus();
+        for metric in UNLABELLED_COUNTERS {
+            assert!(
+                text.contains(&format!("\n{metric} 0\n")),
+                "{metric} must be exported at zero, got: {text}"
+            );
+            assert_eq!(m.get(metric, &[]), 0);
+        }
+
+        m.incr(names::NUDGES_CANCELLED_TOTAL);
+        let text = m.render_prometheus();
+        assert_eq!(
+            text.matches("\never_async_nudges_cancelled_total ").count(),
+            1,
+            "one series that moved from 0 to 1, not a zero and a one: {text}"
+        );
+        assert!(text.contains("\never_async_nudges_cancelled_total 1\n"));
+    }
+
+    #[test]
+    fn every_family_has_exactly_one_type_line() {
+        let m = Metrics::new();
+        m.incr_labeled(names::EVENTS_TOTAL, &[("channel", "slack")]);
+        m.incr_labeled(names::EVENTS_TOTAL, &[("channel", "discord")]);
+        m.incr(names::NUDGES_STALE_DROPPED_TOTAL);
+        let text = m.render_prometheus();
+        let types: Vec<&str> = text.lines().filter(|l| l.starts_with("# TYPE ")).collect();
+        let mut unique = types.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(
+            types.len(),
+            unique.len(),
+            "a repeated TYPE line makes the whole scrape unparseable: {text}"
+        );
     }
 
     #[test]

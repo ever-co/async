@@ -633,6 +633,27 @@ mod tests {
         );
     }
 
+    /// An idle deployment (no channel connected, nothing counted) must still
+    /// answer a scrape with samples. It used to answer `200` with an empty
+    /// body, which vmagent records as `up == 1` and zero samples.
+    #[tokio::test]
+    async fn metrics_is_never_an_empty_body() {
+        let res = test_router()
+            .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(res.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        assert!(
+            text.lines()
+                .any(|l| l.starts_with("ever_async_build_info{version=\"") && l.ends_with("} 1")),
+            "an idle scrape must carry the build-info sample, got: {text:?}"
+        );
+    }
+
     #[tokio::test]
     async fn charter_put_then_get_roundtrips() {
         let app = test_router();
