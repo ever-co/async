@@ -5,6 +5,16 @@
       "dependsOn": ["^build"],
       "outputs": ["dist/**", "build/**", ".docusaurus/**"]
     },
+    "@ever-async/docs#build": {
+      "dependsOn": ["^build"],
+      "outputs": ["dist/**", "build/**", ".docusaurus/**"],
+      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/docs/**"],
+      "env": [
+        "EVER_ASYNC_BASE_DOMAIN",
+        "EVER_ASYNC_DEPLOY_ENV",
+        "EVER_ASYNC_PUBLIC_SOURCE"
+      ]
+    },
     "dev": {
       "cache": false,
       "persistent": true

@@ -239,9 +239,9 @@ pub(crate) const UPSERT_BINDING: &str =
     "INSERT INTO workspace_bindings (channel, workspace, tenant, label, installed_at_ms)
     VALUES ($1, $2, $3, $4, $5)
     ON CONFLICT (channel, workspace) DO UPDATE SET
-        tenant = EXCLUDED.tenant,
         label = EXCLUDED.label,
-        installed_at_ms = EXCLUDED.installed_at_ms";
+        installed_at_ms = EXCLUDED.installed_at_ms
+    WHERE workspace_bindings.tenant = EXCLUDED.tenant";
 
 pub(crate) const SELECT_BINDING: &str = "SELECT channel, workspace, tenant, label, installed_at_ms
     FROM workspace_bindings WHERE channel = $1 AND workspace = $2";

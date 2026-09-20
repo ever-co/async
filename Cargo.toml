@@ -62,7 +62,7 @@ version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/ever-co/ever-async"
-homepage = "https://everasync.co"
+homepage = "https://async.ever.co"
 authors = ["Ever Co. LTD <ever@ever.co>"]
 rust-version = "1.85"
 

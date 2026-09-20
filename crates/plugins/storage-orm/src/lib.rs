@@ -91,24 +91,120 @@ mod map;
 pub mod migration;
 
 use chrono::{DateTime, Utc};
+use ever_async_core::connections::{
+    decode_discord_identify_deadline, discord_identify_permit, DISCORD_IDENTIFY_TENANT,
+};
+use ever_async_core::connections::{decode_lease, lease_json, lease_key, validate_lease};
+use ever_async_core::storage::{decode_nudge_action, encode_nudge_action, nudge_action_key};
 use ever_async_core::{
     async_trait, section_int, section_secret_opt, section_str, AsyncError, ChannelPolicy, Charter,
     DigestCounters, InboundEvent, Membership, PendingNudge, PluginSection, Result, Storage, Tenant,
     WorkspaceBinding,
 };
+use ever_async_core::{
+    connections::{
+        connection_key, decode_connection, encode_connection, validate_connection_write,
+    },
+    TenantConnection,
+};
 use sea_orm::sea_query::{Alias, Expr, Func, OnConflict};
 use sea_orm::{
     ColumnTrait, Condition, ConnectOptions, ConnectionTrait, Database, DatabaseConnection,
     DbBackend, DbErr, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set,
-    TransactionTrait,
+    TransactionSession, TransactionTrait,
 };
 use std::time::Duration;
+
+fn connection_storage_error(_: DbErr) -> AsyncError {
+    AsyncError::Storage("connection storage operation failed".into())
+}
 
 use crate::entity::{
     contexts, events, memberships, nudges, pending_nudges, policies, seen_events, settings,
     tenants, workspace_bindings,
 };
 use crate::migration::{Migrator, MigratorTrait};
+
+fn connection_setting_insert(
+    tenant: &str,
+    key: String,
+    json: String,
+) -> sea_orm::Insert<settings::ActiveModel> {
+    settings::Entity::insert(settings::ActiveModel {
+        tenant: Set(tenant.to_string()),
+        key: Set(key),
+        json: Set(json),
+    })
+}
+
+fn connection_insert_result(inserted: std::result::Result<u64, DbErr>) -> Result<u64> {
+    match inserted {
+        Ok(affected) => Ok(affected),
+        Err(error)
+            if matches!(
+                error.sql_err(),
+                Some(sea_orm::SqlErr::UniqueConstraintViolation(_))
+            ) =>
+        {
+            Ok(0)
+        }
+        Err(error) => Err(connection_storage_error(error)),
+    }
+}
+
+fn event_claim_insert(
+    tenant: &str,
+    message_key: &str,
+) -> sea_orm::Insert<seen_events::ActiveModel> {
+    seen_events::Entity::insert(seen_events::ActiveModel {
+        tenant: Set(tenant.to_string()),
+        message_key: Set(message_key.to_string()),
+        at_ms: Set(Utc::now().timestamp_millis()),
+    })
+}
+
+fn workspace_claim_insert(
+    binding: &WorkspaceBinding,
+) -> sea_orm::Insert<workspace_bindings::ActiveModel> {
+    workspace_bindings::Entity::insert(workspace_bindings::ActiveModel {
+        channel: Set(binding.channel.clone()),
+        workspace: Set(binding.workspace.clone()),
+        tenant: Set(binding.tenant.clone()),
+        label: Set(binding.label.clone()),
+        installed_at_ms: Set(binding.installed_at.timestamp_millis()),
+    })
+}
+
+async fn claim_workspace<C: ConnectionTrait + TransactionTrait>(
+    db: &C,
+    binding: &WorkspaceBinding,
+) -> Result<bool> {
+    // On PostgreSQL a uniqueness error aborts its transaction. Roll back just
+    // this insert before checking the existing owner; the connection CAS stays
+    // in the outer transaction and rolls back too if the workspace is foreign.
+    let savepoint = db.begin().await.map_err(connection_storage_error)?;
+    let inserted = workspace_claim_insert(binding)
+        .exec_without_returning(&savepoint)
+        .await;
+    if inserted.is_ok() {
+        savepoint.commit().await.map_err(connection_storage_error)?;
+    } else {
+        savepoint
+            .rollback()
+            .await
+            .map_err(connection_storage_error)?;
+    }
+    connection_insert_result(inserted)?;
+    let owner = workspace_bindings::Entity::find_by_id((
+        binding.channel.clone(),
+        binding.workspace.clone(),
+    ))
+    .lock_exclusive()
+    .one(db)
+    .await
+    .map_err(connection_storage_error)?;
+    Ok(owner.is_some_and(|owner| owner.tenant == binding.tenant))
+}
 
 /// `settings.key` under which the per-tenant charter is stored.
 const CHARTER_KEY: &str = "charter";
@@ -447,13 +543,283 @@ fn password_of(url: &str) -> Option<String> {
 
 #[async_trait]
 impl Storage for OrmStorage {
+    async fn save_nudge_action(
+        &self,
+        tenant: &str,
+        action: &ever_async_core::StoredNudgeAction,
+    ) -> Result<()> {
+        let json = encode_nudge_action(tenant, action)?;
+        connection_setting_insert(tenant, nudge_action_key(&action.id)?, json)
+            .exec_without_returning(&self.db)
+            .await
+            .map_err(connection_storage_error)?;
+        Ok(())
+    }
+    async fn get_nudge_action(
+        &self,
+        tenant: &str,
+        id: &str,
+    ) -> Result<Option<ever_async_core::StoredNudgeAction>> {
+        settings::Entity::find_by_id((tenant.to_string(), nudge_action_key(id)?))
+            .one(&self.db)
+            .await
+            .map_err(connection_storage_error)?
+            .map(|row| decode_nudge_action(tenant, id, &row.json))
+            .transpose()
+    }
+    async fn claim_discord_identify(&self, application_id: &str, now: i64) -> Result<bool> {
+        let (key, next) = discord_identify_permit(application_id, now)?;
+        let old = settings::Entity::find_by_id((DISCORD_IDENTIFY_TENANT.to_string(), key.clone()))
+            .one(&self.db)
+            .await
+            .map_err(connection_storage_error)?;
+        let json = next.to_string();
+        // CAS is the atomic decision, including when a hand-written adapter is
+        // accessing the same database. No long-lived transaction is needed.
+        let affected = if let Some(old) = old {
+            if decode_discord_identify_deadline(&old.json)? > now {
+                return Ok(false);
+            }
+            settings::Entity::update_many()
+                .col_expr(settings::Column::Json, Expr::value(json))
+                .filter(settings::Column::Tenant.eq(DISCORD_IDENTIFY_TENANT))
+                .filter(settings::Column::Key.eq(&key))
+                .filter(settings::Column::Json.eq(old.json))
+                .exec(&self.db)
+                .await
+                .map_err(connection_storage_error)?
+                .rows_affected
+        } else {
+            let inserted = connection_setting_insert(DISCORD_IDENTIFY_TENANT, key, json)
+                .exec_without_returning(&self.db)
+                .await;
+            // Plain INSERT avoids MySQL's no-op UPDATE affected-row semantics:
+            // only a real insertion wins, and a unique conflict is a denial.
+            connection_insert_result(inserted)?
+        };
+        Ok(affected == 1)
+    }
+    async fn try_acquire_connection_lease(
+        &self,
+        tenant: &str,
+        id: &str,
+        holder: &str,
+        now: i64,
+        expires_at: i64,
+    ) -> Result<bool> {
+        validate_lease(holder, now, expires_at)?;
+        let tx = self.db.begin().await.map_err(connection_storage_error)?;
+        let record = settings::Entity::find_by_id((tenant.to_string(), connection_key(id)))
+            .lock_exclusive()
+            .one(&tx)
+            .await
+            .map_err(connection_storage_error)?;
+        if !record
+            .map(|r| decode_connection(tenant, &r.json).map(|c| c.enabled))
+            .transpose()?
+            .unwrap_or(false)
+        {
+            return Ok(false);
+        }
+        let key = lease_key(id);
+        let old = settings::Entity::find_by_id((tenant.to_string(), key.clone()))
+            .one(&tx)
+            .await
+            .map_err(connection_storage_error)?;
+        if old
+            .as_ref()
+            .map(|r| decode_lease(&r.json))
+            .transpose()?
+            .is_some_and(|lease| !lease.permits(holder, now))
+        {
+            return Ok(false);
+        }
+        let json = lease_json(holder, expires_at)?;
+        let affected = if let Some(old) = old {
+            settings::Entity::update_many()
+                .col_expr(settings::Column::Json, Expr::value(json))
+                .filter(settings::Column::Tenant.eq(tenant))
+                .filter(settings::Column::Key.eq(&key))
+                .filter(settings::Column::Json.eq(old.json))
+                .exec(&tx)
+                .await
+                .map_err(connection_storage_error)?
+                .rows_affected
+        } else {
+            connection_insert_result(
+                connection_setting_insert(tenant, key, json)
+                    .exec_without_returning(&tx)
+                    .await,
+            )?
+        };
+        if affected != 1 {
+            return Ok(false);
+        }
+        tx.commit().await.map_err(connection_storage_error)?;
+        Ok(true)
+    }
+    async fn release_connection_lease(&self, tenant: &str, id: &str, holder: &str) -> Result<()> {
+        let key = lease_key(id);
+        let old = settings::Entity::find_by_id((tenant.to_string(), key.clone()))
+            .one(&self.db)
+            .await
+            .map_err(connection_storage_error)?;
+        if let Some(old) = old {
+            if decode_lease(&old.json)?.holder == holder {
+                settings::Entity::update_many()
+                    .col_expr(settings::Column::Json, Expr::value(lease_json(holder, 0)?))
+                    .filter(settings::Column::Tenant.eq(tenant))
+                    .filter(settings::Column::Key.eq(key))
+                    .filter(settings::Column::Json.eq(old.json))
+                    .exec(&self.db)
+                    .await
+                    .map_err(connection_storage_error)?;
+            }
+        }
+        Ok(())
+    }
+    async fn create_owned_tenant(&self, tenant: &Tenant, user_id: &str) -> Result<Membership> {
+        ever_async_core::validate_slug(&tenant.slug)?;
+        let membership = Membership {
+            tenant: tenant.id.clone(),
+            tenant_name: tenant.display_name.clone(),
+            roles: vec![ever_async_core::Role::Board],
+        };
+        let tx = self.db.begin().await.map_err(connection_storage_error)?;
+        tenants::Entity::insert(tenants::ActiveModel {
+            id: Set(tenant.id.clone()),
+            slug: Set(tenant.slug.clone()),
+            display_name: Set(tenant.display_name.clone()),
+            created_at_ms: Set(tenant.created_at.timestamp_millis()),
+        })
+        .exec_without_returning(&tx)
+        .await
+        .map_err(connection_storage_error)?;
+        memberships::Entity::insert(memberships::ActiveModel {
+            user_id: Set(user_id.to_string()),
+            tenant: Set(tenant.id.clone()),
+            tenant_name: Set(tenant.display_name.clone()),
+            roles: Set(map::encode_json("roles", &membership.roles)?),
+        })
+        .exec_without_returning(&tx)
+        .await
+        .map_err(connection_storage_error)?;
+        tx.commit().await.map_err(connection_storage_error)?;
+        Ok(membership)
+    }
+    async fn get_connection(&self, tenant: &str, id: &str) -> Result<Option<TenantConnection>> {
+        settings::Entity::find_by_id((tenant.to_string(), connection_key(id)))
+            .one(&self.db)
+            .await
+            .map_err(connection_storage_error)?
+            .map(|r| decode_connection(tenant, &r.json))
+            .transpose()
+    }
+    async fn list_connections(&self, tenant: &str) -> Result<Vec<TenantConnection>> {
+        settings::Entity::find()
+            .filter(settings::Column::Tenant.eq(tenant))
+            .filter(settings::Column::Key.starts_with("connection:"))
+            .order_by_asc(settings::Column::Key)
+            .all(&self.db)
+            .await
+            .map_err(connection_storage_error)?
+            .iter()
+            .map(|r| decode_connection(tenant, &r.json))
+            .collect()
+    }
+    async fn load_connections(&self) -> Result<Vec<TenantConnection>> {
+        settings::Entity::find()
+            .filter(settings::Column::Key.starts_with("connection:"))
+            .all(&self.db)
+            .await
+            .map_err(connection_storage_error)?
+            .iter()
+            .map(|r| decode_connection(&r.tenant, &r.json))
+            .collect()
+    }
+    async fn find_connection(&self, id: &str) -> Result<Option<TenantConnection>> {
+        let rows = settings::Entity::find()
+            .filter(settings::Column::Key.eq(connection_key(id)))
+            .limit(2)
+            .all(&self.db)
+            .await
+            .map_err(connection_storage_error)?;
+        if rows.len() > 1 {
+            return Err(AsyncError::Storage("ambiguous connection identity".into()));
+        }
+        rows.first()
+            .map(|r| decode_connection(&r.tenant, &r.json))
+            .transpose()
+    }
+    async fn save_connection(
+        &self,
+        tenant: &str,
+        record: &TenantConnection,
+        expected: Option<u64>,
+        binding: Option<&WorkspaceBinding>,
+    ) -> Result<bool> {
+        validate_connection_write(tenant, record, expected, binding)?;
+        let key = connection_key(&record.id);
+        let json = encode_connection(record)?;
+        let tx = self.db.begin().await.map_err(connection_storage_error)?;
+        let old = settings::Entity::find_by_id((tenant.to_string(), key.clone()))
+            .one(&tx)
+            .await
+            .map_err(connection_storage_error)?;
+        if old
+            .as_ref()
+            .map(|r| decode_connection(tenant, &r.json).map(|c| c.revision))
+            .transpose()?
+            != expected
+        {
+            return Ok(false);
+        }
+        if settings::Entity::find()
+            .filter(settings::Column::Key.eq(&key))
+            .filter(settings::Column::Tenant.ne(tenant))
+            .one(&tx)
+            .await
+            .map_err(connection_storage_error)?
+            .is_some()
+        {
+            return Ok(false);
+        }
+        // The equality predicate is the CAS, even when another transaction read the same revision.
+        let affected = if let Some(old) = old {
+            settings::Entity::update_many()
+                .col_expr(settings::Column::Json, Expr::value(json))
+                .filter(settings::Column::Tenant.eq(tenant))
+                .filter(settings::Column::Key.eq(&key))
+                .filter(settings::Column::Json.eq(old.json))
+                .exec(&tx)
+                .await
+                .map_err(connection_storage_error)?
+                .rows_affected
+        } else {
+            connection_insert_result(
+                connection_setting_insert(tenant, key, json)
+                    .exec_without_returning(&tx)
+                    .await,
+            )?
+        };
+        if affected != 1 {
+            return Ok(false);
+        }
+        if let Some(b) = binding {
+            if !claim_workspace(&tx, b).await? {
+                return Ok(false);
+            }
+        }
+        tx.commit().await.map_err(connection_storage_error)?;
+        Ok(true)
+    }
     async fn record_event(&self, tenant: &str, event: &InboundEvent) -> Result<()> {
         // The `tenant` argument wins over `event.tenant`: the caller resolved it
         // from a binding or a principal, the event carries whatever a webhook
         // produced.
         events::Entity::insert(events::ActiveModel {
             tenant: Set(tenant.to_string()),
-            channel: Set(event.channel.clone()),
+            channel: Set(event.scope_channel().to_string()),
             conversation: Set(event.conversation.clone()),
             message_id: Set(event.message_id.clone()),
             thread_root: Set(event.thread_root.clone()),
@@ -469,27 +835,19 @@ impl Storage for OrmStorage {
 
     /// The idempotency gate, decided by the database.
     ///
-    /// An insert against the `(tenant, message_key)` primary key with `ON
-    /// CONFLICT DO NOTHING` either creates the row or does not, atomically, so
+    /// An insert against the `(tenant, message_key)` primary key either creates
+    /// the row or returns a unique-key conflict, atomically, so
     /// exactly one caller anywhere in the fleet is told `true` for a given key.
     /// The row count **is** the answer. A `SELECT` followed by an `INSERT`
     /// would let two replicas handling the same Slack retry both conclude
     /// "unseen" and nudge the author twice — which is why this is the one place
     /// in the crate that must never become a read-then-write.
     async fn claim_event(&self, tenant: &str, message_key: &str) -> Result<bool> {
-        let inserted = seen_events::Entity::insert(seen_events::ActiveModel {
-            tenant: Set(tenant.to_string()),
-            message_key: Set(message_key.to_string()),
-            at_ms: Set(Utc::now().timestamp_millis()),
-        })
-        .on_conflict(
-            OnConflict::columns([seen_events::Column::Tenant, seen_events::Column::MessageKey])
-                .do_nothing()
-                .to_owned(),
-        )
-        .exec_without_returning(&self.db)
-        .await
-        .map_err(db_error("claim event"))?;
+        let inserted = connection_insert_result(
+            event_claim_insert(tenant, message_key)
+                .exec_without_returning(&self.db)
+                .await,
+        )?;
         Ok(inserted == 1)
     }
 
@@ -842,28 +1200,26 @@ impl Storage for OrmStorage {
     }
 
     async fn bind_workspace(&self, binding: &WorkspaceBinding) -> Result<()> {
-        workspace_bindings::Entity::insert(workspace_bindings::ActiveModel {
-            channel: Set(binding.channel.clone()),
-            workspace: Set(binding.workspace.clone()),
-            tenant: Set(binding.tenant.clone()),
-            label: Set(binding.label.clone()),
-            installed_at_ms: Set(binding.installed_at.timestamp_millis()),
-        })
-        .on_conflict(
-            OnConflict::columns([
-                workspace_bindings::Column::Channel,
-                workspace_bindings::Column::Workspace,
-            ])
-            .update_columns([
-                workspace_bindings::Column::Tenant,
+        if !claim_workspace(&self.db, binding).await? {
+            return Err(AsyncError::Storage(
+                "workspace belongs to another tenant".into(),
+            ));
+        }
+        workspace_bindings::Entity::update_many()
+            .col_expr(
                 workspace_bindings::Column::Label,
+                Expr::value(binding.label.clone()),
+            )
+            .col_expr(
                 workspace_bindings::Column::InstalledAtMs,
-            ])
-            .to_owned(),
-        )
-        .exec_without_returning(&self.db)
-        .await
-        .map_err(db_error("bind workspace"))?;
+                Expr::value(binding.installed_at.timestamp_millis()),
+            )
+            .filter(workspace_bindings::Column::Channel.eq(&binding.channel))
+            .filter(workspace_bindings::Column::Workspace.eq(&binding.workspace))
+            .filter(workspace_bindings::Column::Tenant.eq(&binding.tenant))
+            .exec(&self.db)
+            .await
+            .map_err(connection_storage_error)?;
         Ok(())
     }
 
@@ -885,6 +1241,39 @@ impl Storage for OrmStorage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sea_orm::QueryTrait;
+
+    #[test]
+    fn connection_claim_inserts_are_portable_mysql_sql() {
+        let setting =
+            connection_setting_insert("tenant", "key".into(), "{}".into()).build(DbBackend::MySql);
+        assert_eq!(
+            setting.sql,
+            "INSERT INTO `settings` (`tenant`, `key`, `json`) VALUES (?, ?, ?)"
+        );
+        let binding = WorkspaceBinding {
+            channel: "discord".into(),
+            workspace: "123".into(),
+            tenant: "tenant".into(),
+            label: "Guild".into(),
+            installed_at: Utc::now(),
+        };
+        let workspace = workspace_claim_insert(&binding).build(DbBackend::MySql);
+        assert_eq!(workspace.sql, "INSERT INTO `workspace_bindings` (`channel`, `workspace`, `tenant`, `label`, `installed_at_ms`) VALUES (?, ?, ?, ?, ?)");
+        let event = event_claim_insert("tenant", "nudge-action:uuid").build(DbBackend::MySql);
+        assert_eq!(
+            event.sql,
+            "INSERT INTO `seen_events` (`tenant`, `message_key`, `at_ms`) VALUES (?, ?, ?)"
+        );
+    }
+
+    #[test]
+    fn connection_insert_errors_are_not_treated_as_success() {
+        assert_eq!(connection_insert_result(Ok(1)).unwrap(), 1);
+        assert!(
+            connection_insert_result(Err(DbErr::Custom("database unavailable".into()))).is_err()
+        );
+    }
 
     #[test]
     fn the_scheme_picks_the_backend() {

@@ -148,5 +148,6 @@ is wrong. See [Security & authentication](./security.md).
 | Run it for more than one company | [Multi-tenancy](./architecture-multitenancy.md) |
 | Write a plugin | [Architecture](./architecture.md) |
 
-Ever Async is open source under the Apache License 2.0 —
+Ever Async uses the Apache License 2.0. Its source repository is
 [ever-co/ever-async](https://github.com/ever-co/ever-async).
+[Contact Ever Co.](https://ever.co/contacts) about repository access.

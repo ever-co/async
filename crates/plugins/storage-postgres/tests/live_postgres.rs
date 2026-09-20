@@ -62,6 +62,7 @@ fn scratch_tenant(label: &str) -> String {
 
 fn nudge(tenant: &str, key: &str) -> PendingNudge {
     PendingNudge {
+        connection_id: None,
         tenant: tenant.into(),
         message_key: key.into(),
         channel: "slack".into(),
@@ -78,6 +79,7 @@ fn nudge(tenant: &str, key: &str) -> PendingNudge {
 
 fn event(channel: &str, conversation: &str, id: &str, author: &str) -> InboundEvent {
     InboundEvent {
+        connection_id: None,
         tenant: String::new(),
         channel: channel.into(),
         workspace: "T1".into(),

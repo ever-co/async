@@ -76,7 +76,9 @@ client_secret_env = "EVERASYNC_SLACK_CLIENT_SECRET"
 
 Roles are ordinal — `viewer < operator < board`. A provider's access token is treated as **opaque**: it is presented back to the provider and whatever the provider answers is the identity. No signature check, no JWT decode, and no config key that accepts a signing key.
 
-The same binary runs single-tenant and multi-tenant. Self-hosting is a **tenant count of one**, not a special case: one implicit tenant, no login wall, nothing to configure. With SSO, a Slack team id or an Ever Gauzy `tenantId` maps a login to its tenant with no picker, and isolation is enforced in the storage layer — `tenant` leads every primary key. A tenant is never read from a request. Details: [docs/architecture-multitenancy.md](docs/architecture-multitenancy.md) · [docs/sso-setup.md](docs/sso-setup.md).
+The same binary supports a trusted private installation or authenticated tenant workspaces. With SSO, a new verified identity receives its own tenant unless an existing membership or verified workspace binding applies. Users can create another tenant and switch among their memberships. Tenant management checks the stored membership; supplying another tenant's ID does not grant access. Details: [docs/architecture-multitenancy.md](docs/architecture-multitenancy.md) · [docs/sso-setup.md](docs/sso-setup.md).
+
+With connection management enabled, each tenant saves its own Slack, Discord and Gauzy connections in the dashboard. Multiple chat installations can run together, and saved credentials are encrypted with the deployment's stable connection key. Operators register the sign-in application once per environment; tenants configure their own integrations afterward. Start with the [community registration walkthrough](docs/community-setup.md), then [manage connections](docs/connections.md).
 
 ### Pick your AI, or several
 
@@ -141,13 +143,13 @@ Adding a channel means one new crate implementing four methods. See [ARCHITECTUR
 
 ## Observability
 
-`GET /metrics` exposes Prometheus counters: messages observed, duplicate webhooks suppressed, nudges sent/cancelled, rewrites accepted, context cards attached, connector outcomes, and LLM calls by provider and outcome. It is **not** on the public allowlist — under `mode = "authenticated"` a scrape presents a `viewer` credential like any other caller.
+`GET /metrics` exposes Prometheus counters: messages observed, duplicate webhooks suppressed, nudges sent/cancelled, rewrites accepted, context cards attached, connector outcomes, and LLM calls by provider and outcome. It is **not** on the public allowlist. Under authenticated mode it accepts the active provider's viewer credential, or an explicitly configured metrics-only bearer token. The latter keeps monitoring working with OAuth without granting access to tenant APIs; see the [registration walkthrough](docs/community-setup.md#current-authentication-limits).
 
 ## Ever Gauzy integration
 
 Two independent halves, and it is worth not confusing them:
 
-- **As a context source** — Ever Async connects to [Ever Gauzy](https://github.com/ever-co/ever-gauzy) the same way it connects to Jira: `[connectors.gauzy]` resolves "my last task" into a task with a status. Gauzy users will configure it from *inside* Gauzy (Integrations → Ever Async). Contract: [docs/connectors/ever-gauzy.md](docs/connectors/ever-gauzy.md).
+- **As a context source** — Configure Integrations → Ever Async in your Gauzy organization, select projects and chat-user mappings, then save its one-time integration credentials in your Async tenant's Connections page. The connector resolves task context within that organization and project selection. Static `[connectors.gauzy]` configuration remains available for private installations. Contract: [docs/connectors/ever-gauzy.md](docs/connectors/ever-gauzy.md).
 - **As an identity provider** — `[auth.providers.oauth.gauzy]` lets someone signed in at `app.gauzy.co` sign in to the Ever Async dashboard through Gauzy's OAuth 2.0 authorization-code server, landing in the tenant their Gauzy `tenantId` is bound to. Contract: [docs/integrations/gauzy-sso.md](docs/integrations/gauzy-sso.md).
 
 ## License

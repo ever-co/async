@@ -79,6 +79,10 @@ jobs:
         with:
           context: .
           file: ${{ matrix.file }}
+          build-args: |
+            EVER_ASYNC_BASE_DOMAIN=${{ vars.ASYNC_BASE_DOMAIN || 'ever.co' }}
+            EVER_ASYNC_PUBLIC_SOURCE=${{ vars.ASYNC_PUBLIC_SOURCE || 'false' }}
+            EVER_ASYNC_DEPLOY_ENV=${{ github.ref_name == 'develop' && 'dev' || github.ref_name == 'stage' && 'stage' || 'prod' }}
           push: true
           tags: |
             ${{ matrix.image }}:${{ steps.t.outputs.tag }}
@@ -101,6 +105,10 @@ jobs:
         with:
           context: .
           file: ${{ matrix.file }}
+          build-args: |
+            EVER_ASYNC_BASE_DOMAIN=${{ vars.ASYNC_BASE_DOMAIN || 'ever.co' }}
+            EVER_ASYNC_PUBLIC_SOURCE=${{ vars.ASYNC_PUBLIC_SOURCE || 'false' }}
+            EVER_ASYNC_DEPLOY_ENV=${{ github.ref_name == 'develop' && 'dev' || github.ref_name == 'stage' && 'stage' || 'prod' }}
           push: true
           tags: |
             ${{ matrix.image }}:${{ steps.t.outputs.tag }}

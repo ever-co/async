@@ -28,6 +28,9 @@ pub struct UserRef {
 /// A normalized message event produced by a channel plugin.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InboundEvent {
+    /// Opaque installation id, stamped by verified managed ingress only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_id: Option<String>,
     /// The tenant this message belongs to.
     ///
     /// A channel plugin cannot know it — a webhook carries a workspace id, not
@@ -68,7 +71,17 @@ impl InboundEvent {
     /// Stable key identifying the message across the pipeline
     /// (dedupe, nudge scheduling, follow-up detection).
     pub fn message_key(&self) -> String {
-        format!("{}:{}:{}", self.channel, self.conversation, self.message_id)
+        format!(
+            "{}:{}:{}",
+            self.scope_channel(),
+            self.conversation,
+            self.message_id
+        )
+    }
+
+    /// Storage and policy namespace. Provider ids remain available for metrics.
+    pub fn scope_channel(&self) -> &str {
+        self.connection_id.as_deref().unwrap_or(&self.channel)
     }
 
     pub fn is_thread_reply(&self) -> bool {
@@ -79,6 +92,8 @@ impl InboundEvent {
 /// A slash-command invocation (`/async ...`) forwarded by a channel plugin.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SlashCommand {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_id: Option<String>,
     pub channel: String,
     pub workspace: String,
     pub conversation: String,
@@ -96,6 +111,8 @@ pub struct SlashCommand {
 /// homework — the product only works if the nudge *saves* the author time.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Interaction {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_id: Option<String>,
     pub channel: String,
     pub workspace: String,
     pub conversation: String,
@@ -115,6 +132,8 @@ pub struct Interaction {
 /// rules the bot will cite before it ever nudges anyone.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChannelJoin {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_id: Option<String>,
     pub channel: String,
     pub workspace: String,
     pub conversation: String,

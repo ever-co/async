@@ -456,7 +456,15 @@ async fn me_returns_the_tenant_and_every_membership() {
 /// really works as a credential.
 #[tokio::test]
 async fn switching_to_a_tenant_you_belong_to_re_issues_the_session() {
-    let (app, provider, _storage) = sso_server();
+    let (app, provider, storage) = sso_server();
+    storage
+        .upsert_membership("google:1", &Membership::new("acme", vec![Role::Board]))
+        .await
+        .unwrap();
+    storage
+        .upsert_membership("google:1", &Membership::new("globex", vec![Role::Viewer]))
+        .await
+        .unwrap();
     let session = provider.mint_session(
         Principal::in_tenant("google:1", "acme", vec![Role::Board]).with_memberships(vec![
             Membership::new("acme", vec![Role::Board]),

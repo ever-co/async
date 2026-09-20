@@ -177,13 +177,87 @@ pub(crate) struct SwitchTenantRequest {
     tenant: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CreateTenantRequest {
+    slug: String,
+    display_name: String,
+}
+
+/// An authenticated person may create an independent tenant and becomes its Board.
+pub(crate) async fn create_tenant(
+    State(state): State<AppState>,
+    caller: Caller,
+    body: std::result::Result<Json<CreateTenantRequest>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Some(oauth) = state
+        .oauth
+        .as_ref()
+        .filter(|_| crate::auth::effective_mode(&state).requires_authentication())
+    else {
+        return (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"error":"Tenant creation requires SSO"})),
+        )
+            .into_response();
+    };
+    let Ok(Json(input)) = body else {
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error":"Invalid tenant details"})),
+        )
+            .into_response();
+    };
+    if validate_slug(&input.slug).is_err()
+        || input.slug == ever_async_core::DEFAULT_TENANT
+        || input.display_name.trim().is_empty()
+        || input.display_name.chars().count() > 120
+    {
+        return (axum::http::StatusCode::BAD_REQUEST, Json(serde_json::json!({"error":"Use a unique 1-40 character lowercase slug and a name of 1-120 characters"}))).into_response();
+    }
+    let storage = state.pipeline.storage();
+    let tenant = Tenant {
+        id: uuid::Uuid::new_v4().to_string(),
+        slug: input.slug,
+        display_name: input.display_name.trim().to_string(),
+        created_at: Utc::now(),
+    };
+    match storage
+        .create_owned_tenant(&tenant, &caller.0.user_id)
+        .await
+    {
+        Ok(_) => {}
+        Err(_) => {
+            let conflict = storage
+                .get_tenant_by_slug(&tenant.slug)
+                .await
+                .ok()
+                .flatten()
+                .is_some();
+            let status = if conflict {
+                axum::http::StatusCode::CONFLICT
+            } else {
+                axum::http::StatusCode::SERVICE_UNAVAILABLE
+            };
+            return (status,Json(serde_json::json!({"error":if conflict {"Tenant slug is already taken"} else {"Tenant could not be created"}}))).into_response();
+        }
+    }
+    let Ok(memberships) = storage.list_tenants_for_user(&caller.0.user_id).await else {
+        return (axum::http::StatusCode::SERVICE_UNAVAILABLE,Json(serde_json::json!({"error":"Tenant was created; sign in again to refresh memberships"}))).into_response();
+    };
+    let principal = Principal::in_tenant(caller.0.user_id, tenant.id, vec![Role::Board])
+        .with_memberships(memberships);
+    (
+        axum::http::StatusCode::CREATED,
+        Json(oauth.mint_session(principal)),
+    )
+        .into_response()
+}
+
 /// `POST /api/v1/auth/switch-tenant` — **protected**.
 ///
-/// The one place a tenant id travels inbound, and therefore the one place that
-/// has to check it. [`Principal::may_act_in`] is that check: it consults the
-/// memberships on the session **this server minted**, so a caller naming a
-/// tenant they do not belong to gets a 403 and nothing else happens. Without
-/// it the endpoint would hand anyone any tenant's rows for the asking.
+/// Memberships and roles are refreshed from storage, so newly created tenants
+/// become available and an old session cannot restore a role changed since login.
 ///
 /// On success the session is re-issued bound to the new tenant, carrying the
 /// roles held *there* rather than the ones held before. The old token keeps
@@ -205,14 +279,30 @@ pub(crate) async fn switch_tenant(
     // ⚠ Never skip this. `roles_in` returning `Some` implies membership, but
     // the intent is stated separately so removing either half is a visibly
     // deliberate act rather than a refactor.
-    if !current.may_act_in(&request.tenant) {
+    let refreshed =
+        if crate::auth::effective_mode(&state) == ever_async_core::AuthMode::LocalTrusted {
+            Ok(vec![Membership::new(
+                ever_async_core::DEFAULT_TENANT,
+                vec![Role::Board],
+            )])
+        } else {
+            state
+                .pipeline
+                .storage()
+                .list_tenants_for_user(&current.user_id)
+                .await
+        };
+    let Ok(memberships) = refreshed else {
+        return forbidden();
+    };
+    if !memberships.iter().any(|m| m.tenant == request.tenant) {
         tracing::debug!(
             user = %current.user_id,
             "switch-tenant refused: the caller does not belong to the requested tenant"
         );
         return forbidden();
     }
-    let Some(roles) = current.roles_in(&request.tenant) else {
+    let Some(roles) = roles_in(&memberships, &request.tenant) else {
         tracing::debug!(user = %current.user_id, "switch-tenant refused: no roles in that tenant");
         return forbidden();
     };
@@ -220,7 +310,7 @@ pub(crate) async fn switch_tenant(
     let switched = Principal {
         workspaces: current.workspaces.clone(),
         ..Principal::in_tenant(current.user_id.clone(), request.tenant, roles)
-            .with_memberships(current.memberships.clone())
+            .with_memberships(memberships)
     };
     tracing::info!(user = %switched.user_id, tenant = %switched.tenant, "switched tenant");
     Json(oauth.mint_session(switched)).into_response()
@@ -273,6 +363,11 @@ async fn sign_in_principal(storage: &dyn Storage, identity: &OAuthIdentity) -> R
         // Fall back to the address: an invitation can only name an email,
         // because there is no provider subject to type before a first login.
         memberships = storage.list_tenants_for_user(&identity.email).await?;
+        // Persist verified invitations against the stable provider subject so
+        // later authorization can refresh membership without trusting a session snapshot.
+        for membership in &memberships {
+            storage.upsert_membership(&user_id, membership).await?;
+        }
     }
 
     // 1 ─ the chat workspace this login came from, when it is bound.
@@ -355,18 +450,13 @@ async fn provision_tenant(
             display_name: display_name.clone(),
             created_at: Utc::now(),
         };
-        if let Err(e) = storage.create_tenant(&tenant).await {
-            tracing::debug!(slug = %tenant.slug, error = %e, "tenant slug taken; trying the next");
-            continue;
-        }
-
-        let membership = Membership {
-            tenant: tenant.id.clone(),
-            tenant_name: tenant.display_name.clone(),
-            // Their own tenant, so: the board of it.
-            roles: vec![Role::Board],
+        let membership = match storage.create_owned_tenant(&tenant, user_id).await {
+            Ok(membership) => membership,
+            Err(e) => {
+                tracing::debug!(slug = %tenant.slug, error = %e, "tenant slug taken; trying the next");
+                continue;
+            }
         };
-        storage.upsert_membership(user_id, &membership).await?;
         tracing::info!(tenant = %tenant.id, "provisioned a tenant for a new sign-in");
         return Ok(membership);
     }

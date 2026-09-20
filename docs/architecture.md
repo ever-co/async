@@ -530,3 +530,4 @@ tier will slot in beside them.
 - Repository: [ever-co/ever-async](https://github.com/ever-co/ever-async)
 - Branches: `develop` → `stage` → `main`. Changes promote along that cascade.
 - `CONTRIBUTING.md` in the repo root has the local workflow and the CI gates.
+- [Contact Ever Co.](https://ever.co/contacts) if you need repository access.

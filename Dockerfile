@@ -41,12 +41,11 @@ ENV COREPACK_ENABLE_DOWNLOAD_PROMPT=0
 RUN corepack enable
 
 WORKDIR /build
-COPY package.json pnpm-workspace.yaml turbo.json ./
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml turbo.json ./
 COPY packages/ packages/
 
-# Switch to `COPY pnpm-lock.yaml ./` + --frozen-lockfile once the lockfile
-# stabilizes.
-RUN pnpm install --no-frozen-lockfile
+# Build the same reviewed dependency graph used by CI and the docs image.
+RUN pnpm install --frozen-lockfile
 RUN pnpm --filter @ever-async/dashboard build
 
 # ── Stage 3: Runtime ──────────────────────────────────────────────────────
