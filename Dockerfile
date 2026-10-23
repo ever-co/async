@@ -34,11 +34,12 @@ COPY crates/ crates/
 RUN cargo build --release --locked -p ever-async-cli
 
 # ── Stage 2: Dashboard builder ────────────────────────────────────────────
-FROM node:22-slim AS web-builder
+FROM node:26.12.1-slim AS web-builder
 
-# corepack provisions the pnpm version pinned in package.json#packageManager.
+# corepack provisions the pnpm version pinned in package.json#packageManager. Node 25+ no
+# longer ships corepack (on node:26 a bare `corepack enable` exits 127), so install it first.
 ENV COREPACK_ENABLE_DOWNLOAD_PROMPT=0
-RUN corepack enable
+RUN npm install -g corepack@0.36.0 && corepack enable
 
 WORKDIR /build
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml turbo.json ./
