@@ -7,11 +7,14 @@
 # Build from the REPO ROOT, not from this directory:
 #   docker build -f .deploy/docker/docs/Dockerfile -t ever-async-docs .
 
-FROM node:24-alpine AS base
+FROM node:26.12.1-alpine AS base
 
 # Pin pnpm to the version in the root package.json's `packageManager` field so
-# the image resolves the lockfile exactly like a developer does.
-RUN corepack enable && \
+# the image resolves the lockfile exactly like a developer does. Node 25+ no longer
+# ships corepack (on node:26-alpine a bare `corepack enable` exits 127), so install
+# it from npm first.
+RUN npm install -g corepack@0.36.0 && \
+    corepack enable && \
     corepack prepare pnpm@10.33.3 --activate && \
     npm install -g turbo@^2
 
