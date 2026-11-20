@@ -4,7 +4,7 @@ import { useThemeConfig } from '@docusaurus/theme-common';
 
 import { SocialLinks } from './SocialLinks';
 import { SystemStatus } from './SystemStatus';
-import { ThemeToggle } from './ThemeToggle';
+import { ThemeSelector } from './ThemeSelector';
 import { FooterLinks, type FooterLinkColumn } from './FooterLinks';
 import EverAsyncMark from './EverAsyncMark';
 
@@ -12,9 +12,10 @@ import EverAsyncMark from './EverAsyncMark';
  * Swizzled footer — the Ever house chrome, ported from `ever-works/apps/docs`.
  *
  * Shape: description + socials + status on the left, link columns on the
- * right, then a lower band with the mark, the legal line and the theme
- * toggle. Content comes from `customFields.footerData` and `themeConfig.footer`
- * in `docusaurus.config.ts`, so no hostname or copyright string is written here.
+ * right, then a lower band with the mark, the legal line and the System /
+ * Light / Dark theme selector. Content comes from `customFields.footerData`
+ * and `themeConfig.footer` in `docusaurus.config.ts`, so no hostname or
+ * copyright string is written here.
  */
 interface FooterData {
 	description: string;
@@ -93,7 +94,7 @@ function Footer(): ReactNode {
 					)}
 
 					<div className="flex col-span-1 col-start-2 gap-1 items-end md:gap-4 sm:items-center sm:justify-center md:col-start-4 md:row-start-1">
-						<ThemeToggle />
+						<ThemeSelector />
 					</div>
 				</div>
 			</div>
