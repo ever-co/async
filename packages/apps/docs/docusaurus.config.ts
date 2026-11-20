@@ -124,8 +124,13 @@ const config: Config = {
 	themeConfig: {
 		image: 'img/ever-async-social.svg',
 
+		// Follow the visitor's OS theme (prefers-color-scheme) until they pick one in the navbar
+		// toggle or the footer's System / Light / Dark selector (src/theme/Footer/ThemeSelector.tsx).
+		// Light is the fallback when the OS theme can't be read, and src/css/custom.css keeps the
+		// page light without JavaScript, when no data-theme attribute is set at all.
 		colorMode: {
-			defaultMode: 'dark',
+			defaultMode: 'light',
+			disableSwitch: false,
 			respectPrefersColorScheme: true
 		},
 
