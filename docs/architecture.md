@@ -34,7 +34,7 @@ you need is here.
 | Workspace MSRV (`Cargo.toml` `rust-version`) | **1.85** | What the code itself needs. Every crate except `ever-async-storage-orm` still compiles on it, and `clippy.toml` pins `msrv = "1.85"` |
 | Edition | 2021 | `rustfmt.toml`: `max_width = 100`, Unix newlines |
 
-The split is deliberate and mirrors `ever-co/ever-os`: **the toolchain tracks
+The split is deliberate and mirrors `ever-co/os`: **the toolchain tracks
 what dependencies need, the MSRV tracks what the code needs.** rustup reads
 `rust-toolchain.toml` on the first `cargo` command, so no manual selection is
 needed.
@@ -527,7 +527,7 @@ tier will slot in beside them.
 
 ## Contributing
 
-- Repository: [ever-co/ever-async](https://github.com/ever-co/ever-async)
+- Repository: [ever-co/async](https://github.com/ever-co/async)
 - Branches: `develop` → `stage` → `main`. Changes promote along that cascade.
 - `CONTRIBUTING.md` in the repo root has the local workflow and the CI gates.
 - [Contact Ever Co.](https://ever.co/contacts) if you need repository access.

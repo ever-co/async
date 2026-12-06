@@ -149,5 +149,5 @@ is wrong. See [Security & authentication](./security.md).
 | Write a plugin | [Architecture](./architecture.md) |
 
 Ever Async uses the Apache License 2.0. Its source repository is
-[ever-co/ever-async](https://github.com/ever-co/ever-async).
+[ever-co/async](https://github.com/ever-co/async).
 [Contact Ever Co.](https://ever.co/contacts) about repository access.

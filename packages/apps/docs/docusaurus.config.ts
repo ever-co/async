@@ -21,7 +21,7 @@ const BASE_DOMAIN = process.env.EVER_ASYNC_BASE_DOMAIN || 'ever.co';
 
 const HOSTS = resolveHosts(BASE_DOMAIN, process.env.EVER_ASYNC_DEPLOY_ENV || 'prod');
 
-const GITHUB_REPO = 'https://github.com/ever-co/ever-async';
+const GITHUB_REPO = 'https://github.com/ever-co/async';
 // Enable only after anonymous readers can access the product repository.
 const PUBLIC_SOURCE = process.env.EVER_ASYNC_PUBLIC_SOURCE === 'true';
 const LICENSE_URL = PUBLIC_SOURCE

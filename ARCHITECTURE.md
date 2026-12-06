@@ -27,7 +27,7 @@ cargo refuses to build them on anything older), the MSRV tracks what the *code*
 needs. `ever-async-storage-orm` is the only crate that needs 1.94, and it says so
 in its own `rust-version`. Edition 2021, `rustfmt.toml` `max_width = 100`.
 
-## Crate tiers (mirrors ever-co/ever-os)
+## Crate tiers (mirrors ever-co/os)
 
 ```
 Tier 0  crates/core          ever-async-core      types · traits · pipeline · policy ·
@@ -78,7 +78,7 @@ middle, only when sensitivity is `balanced` or `high`.
 - `AuthProvider` — `authenticate(Credential) -> Principal`, plus an optional
   `login` for providers that issue sessions. Optional: with none configured the
   server stays in `AuthMode::LocalTrusted` and every caller is the local board
-  principal. This is the trait `ever-co/ever-os` specifies in
+  principal. This is the trait `ever-co/os` specifies in
   `docs/spec/15-auth-and-deployment.md` but never implemented; the shape is kept
   identical so an ever-os provider lifts across unchanged.
 
