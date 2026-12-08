@@ -31,7 +31,7 @@ const LICENSE_URL = PUBLIC_SOURCE
 /**
  * Repo-root `docs/` relative to THIS app (`packages/apps/docs`).
  *
- * Three levels up, not two — the reference implementation (`cloc-co/zero`)
+ * Three levels up, not two — the reference implementation (`ever-co/zero`)
  * lives at `apps/docs` and therefore uses `../../docs`. Getting this wrong
  * produces a build with zero pages rather than an error, so it is spelled out
  * once here and reused by both the docs plugin and the search indexer.

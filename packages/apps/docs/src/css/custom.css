@@ -7,7 +7,7 @@
  * BASE = the Ever Works docs stylesheet (apps/docs/src/css/custom.css), copied
  * so this site inherits the house chrome verbatim. The Ever Async brand
  * override block is APPENDED at the bottom of this file — same pattern as
- * cloc-co/zero, which appends its own block to this same base.
+ * ever-co/zero, which appends its own block to this same base.
  *
  * One deliberate deviation from the base: the Inter @import is gone. The Ever
  * Works design system specifies a SYSTEM font stack and no webfont, and this
@@ -1246,7 +1246,7 @@ html[data-theme='dark'] body,
 
 /* CONTENT links ONLY.
    A bare `a { color: ... }` rule also repaints the logo, the navbar items, the
-   left sidebar and the right-hand TOC anchors - cloc-co/zero shipped exactly
+   left sidebar and the right-hand TOC anchors - ever-co/zero shipped exactly
    that bug and had to scope it back. Scope link colour to the rendered
    Markdown and nowhere else. */
 [data-theme='dark'] .theme-doc-markdown a,
