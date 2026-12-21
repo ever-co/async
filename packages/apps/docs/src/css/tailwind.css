@@ -2,7 +2,7 @@
 
 /*
  * Tailwind v4, CSS-based configuration — same setup as the Ever Works and
- * Cloc docs apps.
+ * Ever Zero docs apps.
  *
  * `layer(utilities)` disables Preflight on purpose: Preflight would fight
  * Docusaurus/Infima's own base styles (headings, lists, tables all lose their

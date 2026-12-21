@@ -21,7 +21,7 @@ const BASE_DOMAIN = process.env.EVER_ASYNC_BASE_DOMAIN || 'ever.co';
 
 const HOSTS = resolveHosts(BASE_DOMAIN, process.env.EVER_ASYNC_DEPLOY_ENV || 'prod');
 
-const GITHUB_REPO = 'https://github.com/ever-co/ever-async';
+const GITHUB_REPO = 'https://github.com/ever-co/async';
 // Enable only after anonymous readers can access the product repository.
 const PUBLIC_SOURCE = process.env.EVER_ASYNC_PUBLIC_SOURCE === 'true';
 const LICENSE_URL = PUBLIC_SOURCE
@@ -31,7 +31,7 @@ const LICENSE_URL = PUBLIC_SOURCE
 /**
  * Repo-root `docs/` relative to THIS app (`packages/apps/docs`).
  *
- * Three levels up, not two — the reference implementation (`cloc-co/zero`)
+ * Three levels up, not two — the reference implementation (`ever-co/zero`)
  * lives at `apps/docs` and therefore uses `../../docs`. Getting this wrong
  * produces a build with zero pages rather than an error, so it is spelled out
  * once here and reused by both the docs plugin and the search indexer.

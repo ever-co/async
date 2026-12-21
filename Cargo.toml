@@ -1,6 +1,6 @@
 # Cargo.toml — Ever Async workspace manifest.
 #
-# Layout mirrors ever-co/ever-os conventions: tiered members compiled in
+# Layout mirrors ever-co/os conventions: tiered members compiled in
 # dependency order, with everything beyond the minimal core living in
 # crates/plugins/<name>/. Principle: the core knows about *traits*, never
 # about Slack, Jira, or any concrete platform.
@@ -61,7 +61,7 @@ members = [
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
-repository = "https://github.com/ever-co/ever-async"
+repository = "https://github.com/ever-co/async"
 homepage = "https://async.ever.co"
 authors = ["Ever Co. LTD <ever@ever.co>"]
 rust-version = "1.85"

@@ -41,7 +41,7 @@ acceptable across one.
 
 ## And why not the Ever Teams pattern either
 
-[Ever Teams](https://github.com/ever-co/ever-teams) is the closest analogue —
+[Ever Teams](https://github.com/ever-co/teams) is the closest analogue —
 a genuinely separate app authenticating against Gauzy — and it proves the most
 important point: **it needs no Gauzy secret at all.** Its entire Gauzy-facing
 contract is two URLs (`GAUZY_API_SERVER_URL`, `NEXT_PUBLIC_GAUZY_API_SERVER_URL`).
