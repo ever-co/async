@@ -89,7 +89,7 @@ The public Apache license and the local security reporting page remain linked.
 
 - [`src/css/custom.css`](./src/css/custom.css) — the Ever Works docs stylesheet
   as the base, with the **Ever Async brand override block appended at the
-  bottom** (same pattern as `cloc-co/zero`).
+  bottom** (same pattern as `ever-co/zero`).
 - [`src/theme/Footer`](./src/theme/Footer) — the swizzled house footer.
 - Search is [`@easyops-cn/docusaurus-search-local`](https://github.com/easyops-cn/docusaurus-search-local):
   the index is built at compile time and shipped with the site, so the deployed

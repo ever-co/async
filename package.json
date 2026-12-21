@@ -6,7 +6,7 @@
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
-    "url": "https://github.com/ever-co/ever-async.git"
+    "url": "https://github.com/ever-co/async.git"
   },
   "engines": {
     "node": ">=22"

@@ -76,7 +76,7 @@ mode = "local_trusted"   # the default; the whole block may be omitted
 | `authenticated` | Yes, on every route outside the [public allowlist](#what-stays-public-and-why) | Whoever the configured provider says it is |
 
 `"strict"` is accepted as a synonym for `"authenticated"`, because that is the
-word `ever-co/ever-os` uses for the same state and operators should not have to
+word `ever-co/os` uses for the same state and operators should not have to
 relearn it.
 
 ### Why `local_trusted` is the right default
@@ -824,5 +824,5 @@ upstream repair when one is published.
 
 Email **security@ever.co** with the affected component, reproduction steps,
 and impact. Do not open a public GitHub issue. Contributors with access can see
-[`SECURITY.md`](https://github.com/ever-co/ever-async/blob/main/SECURITY.md) for
+[`SECURITY.md`](https://github.com/ever-co/async/blob/main/SECURITY.md) for
 the disclosure process and what is in scope.
