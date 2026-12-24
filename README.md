@@ -101,13 +101,15 @@ OpenRouter puts hundreds of models one config line away and the dashboard lists 
 
 ```bash
 cargo build --release
-./target/release/everasync init          # writes a commented everasync.toml
-./target/release/everasync doctor        # assemble everything, health-check it,
-                                         #   and say whether the API is exposed
-./target/release/everasync serve         # http://0.0.0.0:8100
+./target/release/async init          # writes a commented everasync.toml
+./target/release/async doctor        # assemble everything, health-check it,
+                                     #   and say whether the API is exposed
+./target/release/async serve         # http://0.0.0.0:8100
 ```
 
-A fourth subcommand, `everasync auth`, mints the credentials `[auth]` consumes (`auth token`, `auth hash`). It is offline — it never touches a server.
+The command has four names for one program: `async` is the short one, and `ever-async`, `ever async` (through the `ever` launcher) and `everasync` do exactly the same.
+
+A fourth subcommand, `async auth`, mints the credentials `[auth]` consumes (`auth token`, `auth hash`). It is offline — it never touches a server.
 
 Point your Slack app's Events API at `POST /ingress/slack/events`, the `/async` command at `/ingress/slack/commands`, and interactivity at `/ingress/slack/interactions`. Full setup: [docs/channels/slack.md](docs/channels/slack.md).
 
@@ -132,7 +134,7 @@ crates/core/                 # the kernel: types, traits, pipeline, policy, metr
 crates/plugins/<name>/       # 2 channels, 3 connectors, 7 LLM providers + llm-shared,
                              #   1 notify, 3 auth, 2 storage backends
 crates/server/               # axum HTTP surface (webhooks + dashboard API + /metrics + SSO)
-crates/cli/                  # the `everasync` binary (feature-gated plugin assembly)
+crates/cli/                  # the `async` / `ever-async` / `everasync` binary (feature-gated plugin assembly)
 packages/apps/dashboard/     # SolidJS admin dashboard
 packages/apps/docs/          # Docusaurus documentation site
 docs/                        # documentation content

@@ -203,5 +203,5 @@ every error message and log line.
 | `missing_scope` in the logs | Reinstall the app after editing scopes; scope changes need a fresh install |
 | Nothing at all, `plugins: []` | `[channels.slack]` absent or misspelled — an absent section silently disables its plugin |
 
-Run `everasync doctor` to health-check the token in one step: it calls
+Run `async doctor` to health-check the token in one step: it calls
 `auth.test` and exits non-zero on failure.

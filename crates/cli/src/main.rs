@@ -1,4 +1,5 @@
-//! `everasync` — the single entry point of Ever Async.
+//! `everasync` — the single entry point of Ever Async. The same program is also
+//! built as `ever-async` and `async`; help shows the name it was started by.
 //!
 //! Four subcommands:
 //! - `serve`  — assemble plugins from config + features, run the HTTP server.

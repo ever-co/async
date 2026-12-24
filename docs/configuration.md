@@ -6,7 +6,7 @@ description: The complete everasync.toml reference — every section, every key,
 
 # Configuration reference
 
-One file. `everasync init` writes a fully commented starter; this page is the
+One file. `async init` writes a fully commented starter; this page is the
 complete reference for what is in it.
 
 Two rules govern the whole file:
@@ -156,7 +156,7 @@ cards are unaffected.
 ### `[nudges]` — optional
 
 How a nudge that fell due while the process was stopped is treated when
-`everasync serve` restores the schedule at boot.
+`async serve` restores the schedule at boot.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
@@ -260,7 +260,7 @@ store, no sessions, no login form.
 The variable holds `user_id:role:secret` entries separated by commas or
 whitespace, with an optional fourth `:workspace\|workspace` field (absent = all
 workspaces). `role` is `viewer`, `operator` or `board`. Mint an entry with
-`everasync auth token --user ci --role operator`; a secret may not contain `:`.
+`async auth token --user ci --role operator`; a secret may not contain `:`.
 
 ```toml
 [auth]
@@ -283,7 +283,7 @@ Supports login, so the dashboard renders a password form.
 
 The variable holds `email:role:argon2-phc-hash` entries separated by commas or
 newlines. Mint an entry with
-`everasync auth hash --user alice@example.com --role board`, which prompts for
+`async auth hash --user alice@example.com --role board`, which prompts for
 the password without echoing it — never write a plaintext password anywhere.
 
 ```toml
@@ -539,13 +539,13 @@ export JIRA_API_TOKEN=...
 ## Validating a config
 
 ```bash
-everasync doctor --config ./everasync.toml
+async doctor --config ./everasync.toml
 ```
 
 Loads the file, assembles every plugin exactly as `serve` does, then
 health-checks each channel and connector. It exits non-zero if any check fails,
 which makes it the right thing to run in CI and after every credential
-rotation. See [Operations](./operations.md#everasync-doctor).
+rotation. See [Operations](./operations.md#async-doctor).
 
 Common startup errors and what they mean:
 

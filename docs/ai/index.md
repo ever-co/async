@@ -181,5 +181,5 @@ or over HTTP:
 curl -s localhost:8100/api/v1/status | jq '.plugins[] | select(.kind=="llm")'
 ```
 
-`everasync doctor` reports each member of the chain individually — the router
+`async doctor` reports each member of the chain individually — the router
 presents itself as one provider, so `doctor` is the way to see all the rungs.

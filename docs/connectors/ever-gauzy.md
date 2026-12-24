@@ -108,7 +108,7 @@ The static server pairing is an operator setup step:
    the Gauzy tenant. `channel = "slack"` means the platform plugin; `workspace`
    is the Slack team ID, not a conversation/channel ID.
 4. Configure the connector, restart the Async server to load it, and run
-   `everasync doctor` using the same configuration and secret environment.
+   `async doctor` using the same configuration and secret environment.
 
 ```toml
 [connectors.gauzy]
@@ -140,7 +140,7 @@ replaces any tenant claimed in an inbound event.
 
 Changing employee mappings or project selection in Gauzy does not require
 editing or restarting Async. Rotating the key does: update the referenced
-secret environment, restart the Async process, and rerun `everasync doctor`.
+secret environment, restart the Async process, and rerun `async doctor`.
 Revoked credentials stop working; the connector does not retry through a
 personal token or a static mapping.
 
@@ -159,7 +159,7 @@ Integration requests carry these headers:
 | `X-API-KEY` | Integration API secret |
 | `X-INTEGRATION-ID` | Configured Gauzy integration tenant ID |
 
-Before each resolution, and for `everasync doctor`, Async calls:
+Before each resolution, and for `async doctor`, Async calls:
 
 ```http
 GET /api/integration/ever-async/connector/status
@@ -286,7 +286,7 @@ fallback and is not used by integration mode.
 ## Health check and troubleshooting
 
 ```bash
-everasync doctor
+async doctor
 ```
 
 Integration mode checks the authenticated status response and its exact scope.

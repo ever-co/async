@@ -115,7 +115,7 @@ port are all ignored.
 ## Health check
 
 ```bash
-everasync doctor
+async doctor
 ```
 
 Calls `GET /rest/api/3/myself`. Two useful signals:
