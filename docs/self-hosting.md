@@ -6,7 +6,7 @@ description: Binary, Docker, compose and Kubernetes — the four storage drivers
 
 # Self-hosting
 
-One static binary, one TOML file, embedded SQLite **by default**. `everasync
+One static binary, one TOML file, embedded SQLite **by default**. `async
 serve` is a complete deployment — no database to provision, no queue, no external
 service required. If you would rather it used Postgres (or MySQL), that is one
 config line: see [Choosing a storage backend](#choosing-a-storage-backend).
@@ -54,10 +54,10 @@ https://api-async.ever.co/ingress/slack/interactions
 
 ```bash
 cargo build --release              # rustup installs the pinned toolchain
-./target/release/everasync init    # writes everasync.toml into the CURRENT directory
+./target/release/async init        # writes everasync.toml into the CURRENT directory
 $EDITOR everasync.toml             # enable channels/connectors, set the *_env keys
 cp .env.example .env               # fill in secrets, export them into the env
-./target/release/everasync serve   # reads ./everasync.toml, listens on 0.0.0.0:8100
+./target/release/async serve       # reads ./everasync.toml, listens on 0.0.0.0:8100
 ```
 
 ### Trimming the binary
@@ -88,7 +88,7 @@ features — they live in the core and are always available.
 
 A config that names a provider whose feature was compiled out fails at startup
 with a message listing what the binary *does* support — never silently. Two of
-the auth features additionally back an `everasync auth` subcommand: `auth token`
+the auth features additionally back an `async auth` subcommand: `auth token`
 needs `auth-token`, `auth hash` needs `auth-local`, and each says so by name if
 you trimmed it out. `auth-oauth` backs no subcommand — the credentials it
 consumes are issued by Slack, Discord, GitHub, Google or Ever Gauzy, not by this
@@ -190,7 +190,7 @@ The config is mounted **read-only** and holds no secrets — those arrive throug
 
 ```bash
 cp .env.example .env    # fill in secrets
-everasync init          # or write everasync.toml by hand
+async init              # or write everasync.toml by hand
 docker compose up -d
 ```
 
@@ -262,7 +262,7 @@ tokens_env = "EVERASYNC_API_TOKENS"
 ```
 
 `EVERASYNC_API_TOKENS` goes in the same `Secret` as everything else — the
-`*_env` rule is unchanged. Mint the values with `everasync auth token`. The
+`*_env` rule is unchanged. Mint the values with `async auth token`. The
 `token` provider is stateless, unlike the `local` and `oauth` providers'
 in-memory sessions, so it is also the one that survives a pod restart cleanly.
 
@@ -400,7 +400,7 @@ two are not:
    stateless and unaffected.
 4. **The digest loop.** ⚠️ **Still open.** `spawn_digest_loop` is a plain
    per-process `tokio::time::interval`, so N replicas deliver N digests per
-   interval. `everasync serve` starts it — but only when
+   interval. `async serve` starts it — but only when
    `[digest] enabled = true`, and the default is `false`, so a scaled-out
    deployment that never enabled it is unaffected. Keep it disabled while
    `replicas > 1`, or trigger digests from a single external cron against
@@ -415,7 +415,7 @@ it. With `driver = "sqlite"` it is still one replica, because the file is.
 
 A nudge sits out its grace period on an in-process timer, so a restart in the
 middle of that window used to lose it: the row was persisted, and nothing read it
-back. `everasync serve` now re-arms the whole pending set at boot, and the
+back. `async serve` now re-arms the whole pending set at boot, and the
 delivery claim keeps that safe at any replica count — every replica restores
 every nudge, exactly one delivers.
 

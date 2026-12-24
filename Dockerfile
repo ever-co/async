@@ -27,11 +27,12 @@ WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ crates/
 
-# -p ever-async-cli builds the `everasync` bin with all default plugin features.
+# --bin everasync builds the server with all default plugin features. `ever-async`
+# and `async` are the same program; the runtime stage links them to this one file.
 # --locked: build the exact dependency graph in Cargo.lock. Without it cargo may
 # silently re-resolve and ship a different set of crates than CI tested, and a
 # Cargo.lock that has drifted from Cargo.toml fails here instead of in production.
-RUN cargo build --release --locked -p ever-async-cli
+RUN cargo build --release --locked -p ever-async-cli --bin everasync
 
 # ── Stage 2: Dashboard builder ────────────────────────────────────────────
 FROM node:26.12.1-slim AS web-builder
@@ -65,6 +66,9 @@ RUN apt-get update \
 
 WORKDIR /app
 COPY --from=rust-builder /build/target/release/everasync /usr/local/bin/everasync
+# The same program under its other two names (see crates/cli/Cargo.toml).
+RUN ln -s everasync /usr/local/bin/ever-async \
+    && ln -s everasync /usr/local/bin/async
 
 # Keep the dist path relative to WORKDIR (/app) — the server's static fallback
 # resolves DASHBOARD_DIST = "packages/apps/dashboard/dist" against the process

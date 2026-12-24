@@ -16,7 +16,7 @@ keeping installed.
 | `GET /api/v1/status` | What is registered? |
 | `GET /api/v1/digest` | Was it worth it this week? |
 | `GET /api/v1/auth/mode` | Is anything actually being enforced? |
-| `everasync doctor` | Are the credentials still good — and is the API exposed? |
+| `async doctor` | Are the credentials still good — and is the API exposed? |
 
 Every `curl` on this page is written for the default `[auth] mode =
 "local_trusted"`, where no credential is required. Under
@@ -223,7 +223,7 @@ This uses the `[digest]` settings for the window, the channel and the recipient
 list.
 
 :::caution The scheduled loop starts, and it is still the per-process piece
-`everasync serve` calls `Pipeline::start_background` once — from
+`async serve` calls `Pipeline::start_background` once — from
 `run_with_sso`, which `run` delegates to, so both entry points get it exactly
 once. It does two things, and they have very different multi-replica stories.
 
@@ -276,11 +276,11 @@ Zero is the normal reading. Anything else says a restart took longer than
 `max_overdue_secs` and names how many messages went unanswered because of it —
 after an incident, this is the number that says what the outage cost in nudges.
 
-## `everasync doctor`
+## `async doctor`
 
 ```bash
-everasync doctor
-everasync doctor --config /etc/everasync.toml
+async doctor
+async doctor --config /etc/everasync.toml
 ```
 
 Loads the config, assembles **every** plugin exactly the way `serve` does, then
@@ -355,7 +355,7 @@ curl -s http://localhost:8100/api/v1/status | jq
 
 An empty `plugins` array means no section matched — the most common cause of
 "it does nothing". The LLM entry reports the **router**, so a chain shows as
-its primary plus a fallback count; `everasync doctor` lists the rungs
+its primary plus a fallback count; `async doctor` lists the rungs
 individually.
 
 ## The rest of the API
@@ -403,8 +403,8 @@ platform's request signature, which is why it stays anonymous.
 the ecosystem at `info`.
 
 ```bash
-RUST_LOG=info everasync serve
-RUST_LOG=ever_async_core::pipeline=debug,info everasync serve
+RUST_LOG=info async serve
+RUST_LOG=ever_async_core::pipeline=debug,info async serve
 ```
 
 Warnings worth alerting on:

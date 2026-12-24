@@ -54,7 +54,7 @@ simply not been built yet, and *"keep it on a private network"* was a sentence
 in the documentation rather than a check in the code.
 
 An **ingress-level basic-auth gate** went in as the immediate stop-gap. The
-`[auth]` block on this page is the real fix, and `everasync serve` now
+`[auth]` block on this page is the real fix, and `async serve` now
 [warns at startup](#misconfiguration-fails-closed) when auth is off and the bind
 is not loopback — so the sentence is a check now.
 
@@ -117,7 +117,7 @@ say so:
                        in any channel and rewrite the charter. …
 ```
 
-`everasync doctor` prints the auth row **last**, so the answer to "is this thing
+`async doctor` prints the auth row **last**, so the answer to "is this thing
 exposed?" is the line left on your screen. It is a warning and not an error
 because `0.0.0.0` is also what a container publishes behind a private ingress —
 the tool cannot know which one you meant.
@@ -144,7 +144,7 @@ goes to a `tracing` event at `debug` level, where the operator can see it and
 the caller cannot:
 
 ```bash
-RUST_LOG=info,ever_async=debug everasync serve
+RUST_LOG=info,ever_async=debug async serve
 ```
 
 Three details worth knowing:
@@ -220,12 +220,12 @@ works).
 Minting one:
 
 ```bash
-everasync auth token --user ci --role operator
+async auth token --user ci --role operator
 # optionally: --workspace T0123,T0456
 ```
 
 The command prints **the entry, and only the entry, on stdout** — every word of
-explanation goes to stderr — so `everasync auth token --user ci --role operator
+explanation goes to stderr — so `async auth token --user ci --role operator
 > entry.txt` captures exactly the line you have to paste. It talks to no server
 and writes no file: the secret exists for one instant in one terminal, and
 Ever Async keeps no copy. Lose it and you mint another.
@@ -286,7 +286,7 @@ Emails are matched case-insensitively; a duplicate user is a startup error.
 Minting a hash — **never write a plaintext password anywhere**:
 
 ```bash
-everasync auth hash --user alice@example.com --role board
+async auth hash --user alice@example.com --role board
 # Password:            (prompts twice, without echoing)
 # Confirm password:
 # alice@example.com:board:$argon2id$v=19$m=19456,t=2,p=1$…$…
@@ -714,7 +714,7 @@ A short, ordered checklist. Steps 1–4 take about ten minutes.
 the line left on screen:
 
 ```bash
-everasync doctor --config ./everasync.toml
+async doctor --config ./everasync.toml
 ```
 
 A `WARNING: no credential is required and the server is bound to …` row is the
@@ -731,9 +731,9 @@ anonymous `PUT /api/v1/charter` works too.
 the fastest path from exposed to closed:
 
 ```bash
-everasync auth token --user alice --role board
-everasync auth token --user ci    --role operator
-everasync auth token --user prom  --role viewer
+async auth token --user alice --role board
+async auth token --user ci    --role operator
+async auth token --user prom  --role viewer
 ```
 
 ```toml

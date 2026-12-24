@@ -184,7 +184,7 @@ messages exactly like the dedicated ones do**. A chain of
 | Replies truncate mid-JSON | `max_tokens` too low; 512 is the default for a reason |
 
 Errors carry the status and a body excerpt — never a credential.
-`everasync doctor` will not exercise the LLM chain (it health-checks channels
+`async doctor` will not exercise the LLM chain (it health-checks channels
 and connectors), so the fastest test is to set
 `sensitivity = "balanced"`, post an ambiguous message, and watch
 `ever_async_llm_calls_total` on [`/metrics`](../operations.md).
