@@ -1,7 +1,7 @@
 # Ever Async — Docusaurus documentation site (docs-async.ever.co)
 #
 # Multi-stage: prune the monorepo -> install -> build the static site -> serve
-# it from nginx. Mirrors the ever-works / cloc-co/zero docs image pattern
+# it from nginx. Mirrors the ever-works / ever-co/zero docs image pattern
 # (.deploy/docker/docs in both).
 #
 # Build from the REPO ROOT, not from this directory:

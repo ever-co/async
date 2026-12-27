@@ -158,7 +158,7 @@ ordinary multi-replica outcome, logged at `debug` and counted in
 ### A restart does not drop the queue
 
 The timer lives in the process; the `PendingNudge` lives in storage. When
-`everasync serve` starts it re-arms everything still pending — one call to
+`async serve` starts it re-arms everything still pending — one call to
 `Pipeline::start_background`, from `run_with_sso`, which `run` delegates to.
 `load_pending_nudges` is global, so **every replica restores every nudge**; all
 those timers fire and the claim above elects the one that delivers. That is also

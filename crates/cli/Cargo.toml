@@ -1,6 +1,6 @@
 [package]
 name = "ever-async-cli"
-description = "The `everasync` binary: assembles plugins from config + features, runs the server."
+description = "The `everasync` binary, also built as `ever-async` and `async`: assembles plugins from config + features, runs the server."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,10 +8,27 @@ repository.workspace = true
 homepage.workspace = true
 authors.workspace = true
 rust-version.workspace = true
+# Three binaries below: `cargo run -p ever-async-cli` keeps meaning `everasync`.
+default-run = "everasync"
 
 [[bin]]
 name = "everasync"
 path = "src/main.rs"
+
+# The same program under two more names: `async`, the short one, and
+# `ever-async`, the one `ever async` starts. Cargo notes that the file belongs
+# to several targets; that is meant. Its unit tests run once, as `everasync`'s.
+[[bin]]
+name = "ever-async"
+path = "src/main.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "async"
+path = "src/main.rs"
+test = false
+doc = false
 
 [features]
 # Every plugin ships in the default binary; a section that is absent from the

@@ -4,7 +4,7 @@
 	"description": "Ever Async documentation — Docusaurus site for docs-async.ever.co",
 	"author": {
 		"name": "Ever Co. LTD",
-		"url": "https://github.com/ever-co/ever-async"
+		"url": "https://github.com/ever-co/async"
 	},
 	"license": "Apache-2.0",
 	"private": true,

@@ -105,7 +105,7 @@ a hand edit, it will silently let it drift.
 ### Option A — put it on the shared CNPG cluster `pg`
 
 Add a role and a `Database` CR next to the ones already there
-(`apps/databases/database-cloc.yaml` is the template: `owner`, `cluster.name: pg`,
+(`apps/databases/database-app-ever-tech-prod.yaml` is the template: `owner`, `cluster.name: pg`,
 `ensure: present`, `databaseReclaimPolicy: retain`).
 
 **For:**
@@ -121,8 +121,8 @@ Add a role and a `Database` CR next to the ones already there
 - **Zero new operational surface.** No second cluster to upgrade across major
   versions, no second backup destination to prove, no second set of alerts, no second
   thing that is nobody's job at 2 a.m.
-- **It matches how every other app on this fleet gets a database** — `cloc`,
-  `trigger`, `githands`, `ever_works` and the CMS fleet all live here. A one-off
+- **It matches how every other app on this fleet gets a database** — `trigger`,
+  `githands`, `ever_works`, `ever_traduora_*` and the CMS fleet all live here. A one-off
   arrangement for Ever Async is a thing future maintainers have to discover.
 
 **Against — and this is the real risk:**
@@ -480,7 +480,7 @@ and the test below is what proves it rather than asserting it.
 
 ### Step 2 — create the role and the database
 
-In `ever-co/k8s-gitops`, `apps/databases/`, following `database-cloc.yaml`:
+In `ever-co/k8s-gitops`, `apps/databases/`, following `database-app-ever-tech-prod.yaml`:
 
 - a role `ever_async` with a generated password, and
 - `database-ever-async.yaml` — `owner: ever_async`, `cluster.name: pg`,

@@ -144,7 +144,7 @@ connector owns it.
 ## Health check
 
 ```bash
-everasync doctor
+async doctor
 ```
 
 Verifies the token reaches the API. A failure here is almost always an expired

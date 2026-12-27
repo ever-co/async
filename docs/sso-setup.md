@@ -80,7 +80,7 @@ Three decisions, made once, that every section below assumes.
 3. **Have the environment variable names ready.** No client secret is ever
    written into `everasync.toml`; the file names a variable and the variable
    holds the value — the [`*_env` rule](./configuration.md#the-_env-secret-indirection-rule).
-   The names used throughout this page are the ones `everasync init` already
+   The names used throughout this page are the ones `async init` already
    writes:
 
    ```
@@ -776,7 +776,7 @@ free probe. The discriminator goes to `tracing` at `debug` and nowhere else.
 So the second half of every diagnosis is the server log:
 
 ```bash
-RUST_LOG=info,ever_async=debug everasync serve
+RUST_LOG=info,ever_async=debug async serve
 # on Kubernetes: set RUST_LOG in the Deployment and read `kubectl logs`
 ```
 
