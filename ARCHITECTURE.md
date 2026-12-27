@@ -6,7 +6,7 @@
 ## Design priorities (in order)
 
 1. **Extreme speed / easy to run** — one static binary, one TOML file,
-   embedded SQLite by default, zero external services required. `everasync
+   embedded SQLite by default, zero external services required. `async
    serve` is a complete deployment. LLM, Novu and auth are all optional; the
    heuristic path costs microseconds and no tokens.
 2. **Extreme modularity** — the core crate never names Slack, GitHub, or any

@@ -41,21 +41,25 @@ connection storage; see [Manage connections](./connections.md).
 
 ## Prerequisites
 
-- A build of the `everasync` binary — see [Self-hosting](./self-hosting.md) for
+- A build of the `async` binary — see [Self-hosting](./self-hosting.md) for
   the source, Docker and compose paths. From source it is one command:
 
   ```bash
-  cargo build --release   # produces ./target/release/everasync
+  cargo build --release   # produces ./target/release/async
   ```
+
+  The command has four names for one program: these pages use `async`, and
+  `ever-async`, `ever async` (through the `ever` launcher) and `everasync` do
+  exactly the same. The Docker image has all of them but the launcher.
 
 - A **public HTTPS URL** that reaches the server. Slack refuses plain HTTP and
   refuses to talk to `localhost`. For local development a tunnel is enough
   (`cloudflared tunnel --url http://localhost:8100`, ngrok, tailscale funnel).
 
-## 1. `everasync init`
+## 1. `async init`
 
 ```bash
-everasync init
+async init
 ```
 
 This writes a fully commented **`everasync.toml`** into the current directory
@@ -102,11 +106,11 @@ If `everasync.toml` names a variable that is not set, startup fails with
 with a server that quietly rejects every webhook.
 :::
 
-## 3. `everasync serve`
+## 3. `async serve`
 
 ```bash
-everasync serve                      # reads ./everasync.toml
-everasync serve --config /etc/everasync.toml
+async serve                      # reads ./everasync.toml
+async serve --config /etc/everasync.toml
 ```
 
 The server listens on `[server] bind` (default `0.0.0.0:8100`) and exposes:
@@ -200,13 +204,13 @@ told off.
 ## Verify the whole install
 
 ```bash
-everasync doctor
+async doctor
 ```
 
 `doctor` loads the config, assembles every plugin exactly as `serve` does, then
 health-checks each channel and connector concurrently and exits non-zero if any
 check fails. Use it in CI and after every credential rotation — see
-[Operations](./operations.md#everasync-doctor).
+[Operations](./operations.md#async-doctor).
 
 ## Next
 

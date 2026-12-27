@@ -16,7 +16,7 @@ you need is here.
 ## Design priorities, in order
 
 1. **Extreme speed / easy to run.** One static binary, one TOML file, embedded
-   SQLite by default, zero external services. `everasync serve` is a complete
+   SQLite by default, zero external services. `async serve` is a complete
    deployment. The heuristic path costs microseconds and no tokens.
 2. **Extreme modularity.** The core crate never names Slack, GitHub or any
    platform. **Five object-safe traits are the entire extension surface.**
